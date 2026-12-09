@@ -18,7 +18,7 @@ final class Perf {
 
     static String mode(Context c) {
         String m = Prefs.device(c).getString(KEY, "auto");
-        return java.util.Arrays.asList(MODES).contains(m) ? m : "auto";
+        return "on".equals(m) || "off".equals(m) ? m : "auto";
     }
 
     /** Light mode set to {@code mode} (one of {@link #MODES}); the screens apply it themselves. */
@@ -32,6 +32,7 @@ final class Perf {
     }
 
     private static volatile Boolean low;
+    private static volatile Boolean tight;
 
     /**
      * About 1.5 GB of memory or less, fewer than four cores, Android's own low-RAM flag, or an
@@ -44,6 +45,25 @@ final class Perf {
         return l;
     }
 
+    /**
+     * Tight enough on memory (low-end, or any ~2 GB TV under 2300 MiB total RAM) to prefer 16-bit
+     * wallpapers and shed background bitmaps even when Light mode is switched off.
+     */
+    static boolean tightRam(Context c) {
+        if (lowEnd(c)) return true;
+        Boolean t = tight;
+        if (t == null) tight = t = readTightRam(c);
+        return t;
+    }
+
+    private static boolean readTightRam(Context c) {
+        ActivityManager am = Compat.svc(c, ActivityManager.class);
+        if (am == null) return false;
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        am.getMemoryInfo(mi);
+        return mi.totalMem > 0 && mi.totalMem < (2300L << 20);
+    }
+
     private static boolean readLowEnd(Context c) {
         ActivityManager am = Compat.svc(c, ActivityManager.class);
         if (am == null) return false;
@@ -54,5 +74,41 @@ final class Perf {
         ConfigurationInfo ci = am.getDeviceConfigurationInfo();
         if (ci != null && ci.reqGlEsVersion > 0 && ci.reqGlEsVersion < 0x30000) return true;
         return Runtime.getRuntime().availableProcessors() < 4;
+    }
+
+    /**
+     * Whether Aura's own windows are drawn at QHD/4K. Most 4K TVs draw apps at 1080p and only video
+     * reaches the panel's full size, so photographs are sized by this, not by {@link #physical4k}:
+     * pixels past the window's would be scaled away and only cost memory.
+     */
+    static boolean uiAbove1080p(Context c) {
+        if (c == null || light(c)) return false;
+        android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
+        return Math.max(dm.widthPixels, dm.heightPixels) >= 2560;
+    }
+
+    /**
+     * Whether this TV outputs QHD/4K physically, even when Android TV runs the UI framebuffer at 1080p.
+     * Video surfaces (which reach the panel at its own size) check this rather than DisplayMetrics alone.
+     */
+    static boolean physical4k(Context c) {
+        if (c == null || light(c)) return false;
+        if (uiAbove1080p(c)) return true;
+        if (android.os.Build.VERSION.SDK_INT >= 23) {
+            try {
+                android.hardware.display.DisplayManager mgr = Compat.svc(c, android.hardware.display.DisplayManager.class);
+                android.view.Display d = mgr != null ? mgr.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+                if (d == null) {
+                    android.view.WindowManager wm = Compat.svc(c, android.view.WindowManager.class);
+                    d = wm != null ? wm.getDefaultDisplay() : null;
+                }
+                if (d != null) {
+                    android.view.Display.Mode mode = d.getMode();
+                    if (mode != null && Math.max(mode.getPhysicalWidth(), mode.getPhysicalHeight()) >= 2560) return true;
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return false;
     }
 }

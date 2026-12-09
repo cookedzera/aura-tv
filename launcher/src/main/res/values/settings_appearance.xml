@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_appearance">Appearance</string>
+    <string name="home_appearance_light">Light</string>
+    <string name="home_appearance_dark">Dark</string>
+    <string name="help_home_appearance">Sets the tint of the glass on your Home screen.</string>
+</resources>

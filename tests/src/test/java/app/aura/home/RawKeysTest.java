@@ -172,4 +172,24 @@ public class RawKeysTest {
         // through a pipe its output would be held back in 4 KB blocks: presses would come dozens at a time
         Assert.assertFalse(RawKeys.COMMAND.contains("|"));
     }
+
+    @Test
+    public void mediaTekVolumeButtonsAreToldApartByScanCode() {
+        String[] lines = {
+                "/dev/input/event4: EV_MSC       MSC_SCAN             000c0080",
+                "/dev/input/event4: EV_KEY       KEY_UNKNOWN          DOWN",
+                "/dev/input/event4: EV_MSC       MSC_SCAN             000c0080",
+                "/dev/input/event4: EV_KEY       KEY_UNKNOWN          UP",
+                "/dev/input/event4: EV_MSC       MSC_SCAN             000c0081",
+                "/dev/input/event4: EV_KEY       KEY_UNKNOWN          DOWN",
+                "/dev/input/event4: EV_MSC       MSC_SCAN             000c0081",
+                "/dev/input/event4: EV_KEY       KEY_UNKNOWN          UP",
+        };
+        for (String l : lines) {
+            RawKeys.Key k = RawKeys.parse(l);
+            if (k != null) learner.key(k.name, k.down);
+        }
+        after(500);
+        Assert.assertEquals(Arrays.asList("up pressed", "up released", "down pressed", "down released"), out);
+    }
 }

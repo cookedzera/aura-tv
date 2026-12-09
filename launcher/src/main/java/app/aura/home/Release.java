@@ -13,9 +13,17 @@ import android.content.Intent;
 public class Release extends BroadcastReceiver {
     @Override
     public void onReceive(Context c, Intent i) {
+        if (i != null && "pair".equals(i.getStringExtra("cmd"))) {
+            AuraLink.pairDirect(c, i.getStringExtra("deviceId"), i.getStringExtra("deviceName"), i.getStringExtra("key"));
+            AuraLink.apply(c);
+            return;
+        }
         Power.setSleep(c, 0);
-        DevicePolicyManager dpm = Compat.svc(c, DevicePolicyManager.class);
-        ComponentName admin = new ComponentName(c, SleepAdmin.class);
-        if (dpm != null && dpm.isAdminActive(admin)) dpm.removeActiveAdmin(admin);
+        try {
+            DevicePolicyManager dpm = Compat.svc(c, DevicePolicyManager.class);
+            ComponentName admin = new ComponentName(c, SleepAdmin.class);
+            if (dpm != null && dpm.isAdminActive(admin)) dpm.removeActiveAdmin(admin);
+        } catch (RuntimeException ignored) {
+        }
     }
 }

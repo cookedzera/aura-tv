@@ -326,7 +326,7 @@ public class CardConsistencyTest {
         Prefs.of(c).edit()
                 .putString(Prefs.LAYOUT, "tvos")
                 .putBoolean(Prefs.DOCK_WIDGETS, false)
-                .putStringSet(Prefs.WIDGETS_HIDDEN, new HashSet<>(Arrays.asList("sky", "stack", "today")))
+                .putStringSet(Prefs.WIDGETS_HIDDEN, new HashSet<>(Arrays.asList(HomeActivity.WIDGET_IDS)))
                 .commit();
         TvStub.watchNext.add(wnRow(APP_A, "WN No Art", 900_000L, 1_800_000L, null, null, null, null, now));
         Continue.clearCache();
@@ -359,7 +359,7 @@ public class CardConsistencyTest {
         Prefs.of(c).edit()
                 .putString(Prefs.LAYOUT, "tvos")
                 .putBoolean(Prefs.DOCK_WIDGETS, false)
-                .putStringSet(Prefs.WIDGETS_HIDDEN, new HashSet<>(Arrays.asList("sky", "stack", "today")))
+                .putStringSet(Prefs.WIDGETS_HIDDEN, new HashSet<>(Arrays.asList(HomeActivity.WIDGET_IDS)))
                 .commit();
 
         // Kids' SmartTube previews must not see cached YouTube rows from parent profile
@@ -427,7 +427,7 @@ public class CardConsistencyTest {
         Prefs.of(c).edit()
                 .putString(Prefs.LAYOUT, "tvos")
                 .putBoolean(Prefs.DOCK_WIDGETS, false)
-                .putStringSet(Prefs.WIDGETS_HIDDEN, new HashSet<>(Arrays.asList("sky", "stack", "today")))
+                .putStringSet(Prefs.WIDGETS_HIDDEN, new HashSet<>(Arrays.asList(HomeActivity.WIDGET_IDS)))
                 .putBoolean(Prefs.PICKS, true)
                 .commit();
         TopShelf.clearCache();

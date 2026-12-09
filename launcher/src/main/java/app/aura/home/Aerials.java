@@ -25,14 +25,19 @@ final class Aerials {
             R.string.scene_space, R.string.scene_underwater};
 
     static final class Video {
-        final String label, kind, time, url, hevc;
+        final String label, kind, time, url, hevc, hevc4k;
 
         Video(String label, String kind, String time, String url, String hevc) {
+            this(label, kind, time, url, hevc, null);
+        }
+
+        Video(String label, String kind, String time, String url, String hevc, String hevc4k) {
             this.label = label;
             this.kind = kind;
             this.time = time;
             this.url = url;
             this.hevc = hevc;
+            this.hevc4k = hevc4k;
         }
 
         /** The copy to stream: HEVC (a third smaller, so it starts sooner) where the TV decodes it in hardware. */
@@ -40,16 +45,43 @@ final class Aerials {
             return usesHevc() ? hevc : url;
         }
 
+        /** On non-Light 4K displays with hardware 4K HEVC decoding, prefers the optional 4K stream. */
+        String stream(Context c) {
+            return usesHevc4k(c) ? hevc4k : stream();
+        }
+
         boolean usesHevc() {
             return hevc != null && !hevcFailed && hevcInHardware();
+        }
+
+        boolean usesHevc4k(Context c) {
+            if (hevc4k == null || hevcFailed || hevc4kFailed || !Perf.physical4k(c)) return false;
+            return hevc4kInHardware();
         }
     }
 
     private static List<Video> all;
-    private static volatile boolean hevcFailed;
+    private static volatile boolean hevcFailed, hevc4kFailed;
 
     static void disableHevc() {
         hevcFailed = true;
+    }
+
+    static void disableHevc4k() {
+        hevc4kFailed = true;
+    }
+
+    private static boolean trustedUrl(String url) {
+        if (url == null || !url.startsWith("https://")) return false;
+        try {
+            String host = android.net.Uri.parse(url).getHost();
+            if (host == null) return false;
+            host = host.toLowerCase(java.util.Locale.ROOT);
+            // every flyover in aerials.json is Apple's own: nothing else is let through
+            return "sylvan.apple.com".equals(host);
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private Aerials() { }
@@ -65,11 +97,13 @@ final class Aerials {
             for (int i = 0; i < list.length(); i++) {
                 JSONObject o = list.getJSONObject(i);
                 String url = o.optString("url");
-                // only Apple's own server: the one the network rule lets through, checked
-                String hevc = o.optString("hevc", null);
-                if (hevc != null && !hevc.startsWith("https://sylvan.apple.com/")) hevc = null;
-                if (url.startsWith("https://sylvan.apple.com/")) {
-                    out.add(new Video(o.optString("label"), o.optString("type"), o.optString("time"), url, hevc));
+                // trusted standard-TLS HTTPS hosts only
+                String hevc = o.isNull("hevc") ? null : o.optString("hevc", null);
+                if (!trustedUrl(hevc)) hevc = null;
+                String hevc4k = o.isNull("hevc4k") ? null : o.optString("hevc4k", null);
+                if (!trustedUrl(hevc4k)) hevc4k = null;
+                if (trustedUrl(url)) {
+                    out.add(new Video(o.optString("label"), o.optString("type"), o.optString("time"), url, hevc, hevc4k));
                 }
             }
         } catch (Exception e) {
@@ -79,15 +113,19 @@ final class Aerials {
         return all;
     }
 
-    private static Boolean hevc;
+    private static Boolean hevc, hevc4k;
 
-    /**
-     * Whether a hardware decoder plays HEVC here. Android's own software decoders are left out: one
-     * would play it, but on the TV's processor, which is exactly the load scenes are meant to spare.
-     */
-    static synchronized boolean hevcInHardware() {
-        if (hevc != null) return hevc;
-        boolean found = false;
+    /** Pre-loads the video list and hardware HEVC capabilities off the main thread so screensaver/aerial entry never stalls UI. */
+    static void warm(Context c) {
+        if (c == null) return;
+        all(c);
+        probeHevc();
+    }
+
+    /** Single MediaCodecList binder scan populating both 1080p and 4K hardware HEVC flags. */
+    private static synchronized void probeHevc() {
+        if (hevc != null && hevc4k != null) return;
+        boolean found = false, found4k = false;
         try {
             for (android.media.MediaCodecInfo info : new android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
                 if (info.isEncoder()) continue;
@@ -101,12 +139,28 @@ final class Aerials {
                     android.media.MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType(t);
                     android.media.MediaCodecInfo.VideoCapabilities vc = caps != null ? caps.getVideoCapabilities() : null;
                     if (vc == null || vc.areSizeAndRateSupported(1920, 1080, 24)) found = true;
+                    if (vc != null && vc.areSizeAndRateSupported(3840, 2160, 30)) found4k = true;
                 }
             }
         } catch (RuntimeException ignored) {
         }
         hevc = found;
-        return found;
+        hevc4k = found4k;
+    }
+
+    /**
+     * Whether a hardware decoder plays HEVC here. Android's own software decoders are left out: one
+     * would play it, but on the TV's processor, which is exactly the load scenes are meant to spare.
+     */
+    static synchronized boolean hevcInHardware() {
+        if (hevc == null) probeHevc();
+        return hevc;
+    }
+
+    /** Whether a hardware decoder handles 4K HEVC (3840x2160 at 30 fps) without falling back to software. */
+    static synchronized boolean hevc4kInHardware() {
+        if (hevc4k == null) probeHevc();
+        return hevc4k;
     }
 
     /** The kind kept to (Settings, or left and right on the player), "mix" when it's unknown. */

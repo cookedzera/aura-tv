@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_appearance">Görünüm</string>
+    <string name="home_appearance_light">Açık</string>
+    <string name="home_appearance_dark">Koyu</string>
+    <string name="help_home_appearance">Ana ekrandaki cam yüzeylerin tonunu ayarlar.</string>
+</resources>

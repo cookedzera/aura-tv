@@ -8,8 +8,12 @@
 # Your TMDB key for the Watch tab (tools/build.ps1 reads it; see the comment there)
 /tmdb.key
 
+# Your fanart.tv project key for the Movies & Anime wallpapers (tools/build.ps1 reads it too)
+/fanart.key
+
 # Build output
 /launcher/build/
+/companion/build/
 *.apk
 *.idsig
 

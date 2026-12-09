@@ -34,6 +34,8 @@ final class SpeedSheet extends FrameLayout {
         setVisibility(GONE);
         setClipChildren(false);
         dim = new HomeActivity.Shade(c, 0xB3000000);
+        dim.setClickable(true);
+        dim.setFocusable(false);
         addView(dim, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         card = new GlassFrame(c, b, 28, 0.55f);
@@ -87,10 +89,20 @@ final class SpeedSheet extends FrameLayout {
 
         LinearLayout row = new LinearLayout(c);
         row.setClipChildren(false);
-        first = button(c);
+        first = button(c, 0x32FFFFFF);
+        first.setId(View.generateViewId());
         firstText = (TextView) first.getChildAt(0);
-        second = button(c);
+        second = button(c, 0x18FFFFFF);
+        second.setId(View.generateViewId());
         secondText = (TextView) second.getChildAt(0);
+        first.setNextFocusLeftId(first.getId());
+        first.setNextFocusRightId(second.getId());
+        first.setNextFocusUpId(first.getId());
+        first.setNextFocusDownId(first.getId());
+        second.setNextFocusLeftId(first.getId());
+        second.setNextFocusRightId(second.getId());
+        second.setNextFocusUpId(second.getId());
+        second.setNextFocusDownId(second.getId());
         row.addView(first, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(40)));
         LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(40));
         sl.leftMargin = Ui.dp(12);
@@ -100,19 +112,21 @@ final class SpeedSheet extends FrameLayout {
         col.addView(row, rl);
 
         card.addView(col, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        addView(card, new LayoutParams(Ui.dp(470), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        addView(card, new LayoutParams(Ui.dp(Ui.clampW(470)), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
     }
 
     /** A glass button: white with dark words while it has the focus, as every button on Aura. */
-    private static Pad button(Context c) {
+    private static Pad button(Context c, int fill) {
         Pad p = new Pad(c, null, 20, 0f);
-        p.plainColor = 0x24FFFFFF;
+        p.plainColor = fill;
         p.edgeLight = false;
         p.focusScale = 1.06f;
         TextView t = p.tint(Ui.text(c, 12.5f, Ui.semibold, 0xFFFFFFFF), 1f);
         t.setSingleLine(true);
         t.setGravity(Gravity.CENTER);
+        t.setMaxWidth(Ui.dp(195));
         t.setPadding(Ui.dp(20), 0, Ui.dp(20), 0);
+        Ui.shrinkToWidth(t, 10.5f);
         p.addView(t, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
         return p;
     }
@@ -145,10 +159,11 @@ final class SpeedSheet extends FrameLayout {
         change = onChange;
         before = getRootView().findFocus();
         shown = true;
+        setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
         setVisibility(VISIBLE);
         // a TV that has just stuttered (the offer), or one that's small: the card simply fades in,
         // nothing grows, travels or casts a shadow; elsewhere it rises into place
-        boolean calm = Ui.light || changeIsFirst || Perf.lowEnd(getContext());
+        boolean calm = Ui.calm() || changeIsFirst || Perf.lowEnd(getContext());
         badge.setElevation(calm ? 0f : Ui.dpf(8));
         dim.animate().cancel();
         card.animate().cancel();
@@ -170,7 +185,7 @@ final class SpeedSheet extends FrameLayout {
     boolean key(KeyEvent e) {
         int code = e.getKeyCode();
         if (e.getAction() != KeyEvent.ACTION_DOWN) return !Pad.isConfirm(code);
-        if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
+        if (Pad.isBack(code)) {
             choose(false);
             return true;
         }
@@ -194,6 +209,7 @@ final class SpeedSheet extends FrameLayout {
     /** Fades out, then leaves the screen's layers altogether (the glass stops following the photograph). */
     private void close() {
         shown = false;
+        setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
         card.animate().cancel();
         card.animate().alpha(0f).setDuration(160).setStartDelay(0).setInterpolator(Ui.SOFT).start();
         dim.animate().cancel();
@@ -202,5 +218,12 @@ final class SpeedSheet extends FrameLayout {
             setVisibility(GONE);
             if (getParent() instanceof ViewGroup) ((ViewGroup) getParent()).removeView(this);
         }).start();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        card.animate().cancel();
+        dim.animate().cancel();
+        super.onDetachedFromWindow();
     }
 }

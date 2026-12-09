@@ -80,12 +80,13 @@ public class LightModePerfTest {
         c = RuntimeEnvironment.getApplication();
         prevLight = Ui.light;
         Ui.init(c);
+        HomeTestSupport.resetHomeCache();
     }
 
     @After
     public void tearDown() {
         for (org.robolectric.android.controller.ActivityController<HomeActivity> ac : controllers) {
-            try { ac.pause().stop().destroy(); } catch (Throwable ignored) {}
+            HomeTestSupport.destroyQuietly(ac);
         }
         controllers.clear();
         Ui.light = prevLight;
@@ -1182,6 +1183,7 @@ public class LightModePerfTest {
             controllers.add(ac);
             HomeActivity home = ac.get();
             run(300);
+            HomeTestSupport.awaitAppsRead(home);
 
             String[] cats = {"video", "music", "games"};
             int[] pmCats = {ApplicationInfo.CATEGORY_VIDEO, ApplicationInfo.CATEGORY_AUDIO, ApplicationInfo.CATEGORY_GAME};

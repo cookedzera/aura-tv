@@ -80,17 +80,41 @@ public class Cast extends Activity implements Renderer.Player {
         image.setVisibility(View.GONE);
         root.addView(image, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         buildBar();
+        root.setClickable(true);
+        root.setOnClickListener(v -> {
+            if (photo) {
+                if (bar.getAlpha() > 0.5f) {
+                    main.removeCallbacks(hideBar);
+                    hideBar.run();
+                } else {
+                    showBar();
+                    main.removeCallbacks(hideBar);
+                    main.postDelayed(hideBar, BAR_MS);
+                }
+            } else if (bar.getAlpha() < 0.5f) {
+                showBar();
+                main.removeCallbacks(hideBar);
+                if (isVideoPlaying()) main.postDelayed(hideBar, BAR_MS);
+            } else {
+                if (isVideoPlaying()) pause();
+                else play();
+            }
+        });
         setContentView(root);
         video.setOnPreparedListener(m -> {
             if (videoGen != loadGen) return;
             mp = m;
             prepared = true;
-            Renderer.durMs = Math.max(0, video.getDuration());
+            int dur = videoDuration();
+            Renderer.durMs = dur;
             long seek = Renderer.pendingSeekMs;
             if (seek >= 0) {
                 Renderer.pendingSeekMs = -1;
-                long to = Math.max(0, Math.min(seek, Math.max(0, video.getDuration() - 1000)));
-                video.seekTo((int) to);
+                long to = dur > 0 ? Math.max(0, Math.min(seek, Math.max(0, dur - 1000L))) : Math.min(Integer.MAX_VALUE, Math.max(0, seek));
+                try {
+                    video.seekTo((int) to);
+                } catch (IllegalStateException ignored) {
+                }
                 Renderer.posMs = to;
             }
             if (playWhenReady) play();
@@ -108,6 +132,14 @@ public class Cast extends Activity implements Renderer.Player {
             fail(getString(R.string.this_cant_be_played_here));
             return true;
         });
+        Renderer.player = this;
+        load(true);
+    }
+
+    @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
         Renderer.player = this;
         load(true);
     }
@@ -140,17 +172,22 @@ public class Cast extends Activity implements Renderer.Player {
     @Override
     public void load(boolean play) {
         final int gen = ++loadGen;
+        main.removeCallbacks(hideBar);
         playWhenReady = play;
         prepared = false;
         mp = null;
         // what was playing stops now, not once the next is checked and ready to take its place
-        video.stopPlayback();
+        try {
+            video.stopPlayback();
+        } catch (IllegalStateException ignored) {
+        }
         closeRelay();
-        String uri = Renderer.uri;
-        photo = Renderer.mime.startsWith("image/");
-        boolean audio = Renderer.mime.startsWith("audio/");
+        Renderer.Media media = Renderer.mediaSnapshot();
+        String uri = media.uri;
+        photo = media.mime.startsWith("image/");
+        boolean audio = media.mime.startsWith("audio/");
         kicker.setText(photo ? getString(R.string.photo_from_your_phone) : audio ? getString(R.string.playing_from_your_phone) : getString(R.string.cast_from_your_phone));
-        titleText.setText(Renderer.by.isEmpty() ? Renderer.title : Renderer.title + "  ·  " + Renderer.by);
+        titleText.setText(media.by.isEmpty() ? media.title : media.title + "  ·  " + media.by);
         timeText.setText("");
         progress.set(0f);
         showBar();
@@ -198,12 +235,14 @@ public class Cast extends Activity implements Renderer.Player {
         }
     }
 
-    /** Whether an http(s) URL resolves to the TV itself or a link-local address. Off the main thread. */
+    /** Whether a URL uses a non-http(s) scheme or resolves to the TV itself or a link-local address. Off the main thread. */
     private static boolean pointsAtTv(String url) {
         try {
             URL u = new URL(url);
-            if (!"http".equals(u.getProtocol()) && !"https".equals(u.getProtocol())) return false;
-            java.net.InetAddress at = java.net.InetAddress.getByName(u.getHost());
+            if (!"http".equalsIgnoreCase(u.getProtocol()) && !"https".equalsIgnoreCase(u.getProtocol())) return true;
+            String host = u.getHost();
+            if (host == null || host.isEmpty()) return true;
+            java.net.InetAddress at = java.net.InetAddress.getByName(host);
             return at.isLoopbackAddress() || at.isLinkLocalAddress() || at.isAnyLocalAddress();
         } catch (IOException | RuntimeException e) {
             return true;
@@ -220,7 +259,10 @@ public class Cast extends Activity implements Renderer.Player {
             playWhenReady = true;
             return;
         }
-        video.start();
+        try {
+            video.start();
+        } catch (IllegalStateException ignored) {
+        }
         Renderer.setState("PLAYING");
         showBar();
         main.removeCallbacks(hideBar);
@@ -229,7 +271,12 @@ public class Cast extends Activity implements Renderer.Player {
 
     @Override
     public void pause() {
-        if (prepared && video.isPlaying()) video.pause();
+        if (isVideoPlaying()) {
+            try {
+                video.pause();
+            } catch (IllegalStateException ignored) {
+            }
+        }
         playWhenReady = false;
         Renderer.setState("PAUSED_PLAYBACK");
         showBar();
@@ -250,14 +297,45 @@ public class Cast extends Activity implements Renderer.Player {
             showTime();
             return;
         }
-        long to = Math.max(0, Math.min(ms, Math.max(0, video.getDuration() - 1000)));
-        video.seekTo((int) to);
+        int dur = videoDuration();
+        long to = dur > 0 ? Math.max(0, Math.min(ms, Math.max(0, dur - 1000L))) : Math.min(Integer.MAX_VALUE, Math.max(0, ms));
+        try {
+            video.seekTo((int) to);
+        } catch (IllegalStateException ignored) {
+        }
         Renderer.posMs = to;
         showTime();
         showBar();
         main.removeCallbacks(hideBar);
-        if (video.isPlaying()) main.postDelayed(hideBar, BAR_MS);
+        if (isVideoPlaying()) main.postDelayed(hideBar, BAR_MS);
         Renderer.changed();
+    }
+
+    private boolean isVideoPlaying() {
+        if (!prepared || video == null) return false;
+        try {
+            return video.isPlaying();
+        } catch (IllegalStateException ignored) {
+            return false;
+        }
+    }
+
+    private int videoDuration() {
+        if (video == null) return 0;
+        try {
+            return Math.max(0, video.getDuration());
+        } catch (IllegalStateException ignored) {
+            return 0;
+        }
+    }
+
+    private long videoPosition() {
+        if (video == null) return Renderer.posMs;
+        try {
+            return video.getCurrentPosition();
+        } catch (IllegalStateException ignored) {
+            return Renderer.posMs;
+        }
     }
 
     // ---- the remote --------------------------------------------------------------------------
@@ -267,8 +345,10 @@ public class Cast extends Activity implements Renderer.Player {
         switch (code) {
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_BUTTON_A:
+            case KeyEvent.KEYCODE_SPACE:
             case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
-                if (prepared && video.isPlaying()) pause();
+                if (isVideoPlaying()) pause();
                 else play();
                 return true;
             case KeyEvent.KEYCODE_MEDIA_PLAY:
@@ -279,17 +359,17 @@ public class Cast extends Activity implements Renderer.Player {
                 return true;
             case KeyEvent.KEYCODE_DPAD_LEFT:
             case KeyEvent.KEYCODE_MEDIA_REWIND:
-                if (prepared) seek(video.getCurrentPosition() - SKIP_MS);
+                if (prepared) seek(videoPosition() - SKIP_MS);
                 return true;
             case KeyEvent.KEYCODE_DPAD_RIGHT:
             case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
-                if (prepared) seek(video.getCurrentPosition() + SKIP_MS);
+                if (prepared) seek(videoPosition() + SKIP_MS);
                 return true;
             case KeyEvent.KEYCODE_DPAD_UP:
             case KeyEvent.KEYCODE_DPAD_DOWN:
                 showBar();
                 main.removeCallbacks(hideBar);
-                if (prepared && video.isPlaying() || photo) main.postDelayed(hideBar, BAR_MS);
+                if (isVideoPlaying() || photo) main.postDelayed(hideBar, BAR_MS);
                 return true;
             case KeyEvent.KEYCODE_MEDIA_STOP:
                 stop();
@@ -324,7 +404,10 @@ public class Cast extends Activity implements Renderer.Player {
     @Override
     protected void onDestroy() {
         main.removeCallbacksAndMessages(null);
-        video.stopPlayback();
+        try {
+            video.stopPlayback();
+        } catch (IllegalStateException ignored) {
+        }
         closeRelay();
         if (Renderer.player == this) Renderer.player = null;
         if (!"STOPPED".equals(Renderer.state) && !"NO_MEDIA_PRESENT".equals(Renderer.state)) Renderer.setState("STOPPED");
@@ -390,7 +473,9 @@ public class Cast extends Activity implements Renderer.Player {
             o.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(data, 0, data.length, o);
             int sample = 1;
-            while (o.outWidth / (sample * 2) >= w && o.outHeight / (sample * 2) >= h) sample *= 2;
+            if (w > 0 && h > 0 && o.outWidth > 0 && o.outHeight > 0) {
+                while (o.outWidth / (sample * 2) >= w && o.outHeight / (sample * 2) >= h) sample *= 2;
+            }
             o.inJustDecodeBounds = false;
             o.inSampleSize = sample;
             return BitmapFactory.decodeByteArray(data, 0, data.length, o);

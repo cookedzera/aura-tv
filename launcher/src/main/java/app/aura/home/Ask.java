@@ -5,6 +5,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
@@ -31,17 +32,24 @@ final class Ask extends FrameLayout {
     private final EditText field;
     private final LinearLayout chips;
     private Done done;
+    Runnable onCancel;
     private boolean shown;
 
     Ask(Context c, Backdrop b) {
         super(c);
         setVisibility(GONE);
+        setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
         setClipChildren(false);
         View dim = new View(c);
         dim.setBackgroundColor(0x99000000);
+        dim.setOnClickListener(v -> cancel());
+        dim.setFocusable(false);
         addView(dim, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         card = new GlassFrame(c, b, 24, 0.5f);
+        if (b == null) card.plainColor = Ui.GLASS_OVERLAY;
         card.setClipContent(false);
+        card.setClickable(true);
+        card.setFocusable(false);
         LinearLayout col = new LinearLayout(c);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(Ui.dp(22), Ui.dp(18), Ui.dp(22), Ui.dp(20));
@@ -49,6 +57,8 @@ final class Ask extends FrameLayout {
         kicker = Ui.caps(c, 7.5f, 0x99FFFFFF, 0.26f);
         col.addView(kicker);
         field = new EditText(c);
+        field.setId(View.generateViewId());
+        field.setNextFocusUpId(field.getId());
         field.setSingleLine(true);
         field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
         field.setImeOptions(EditorInfo.IME_ACTION_DONE);
@@ -58,12 +68,17 @@ final class Ask extends FrameLayout {
         field.setTextSize(17);
         field.setTypeface(Ui.semibold);
         field.setPadding(Ui.dp(16), Ui.dp(8), Ui.dp(16), Ui.dp(8));
-        GradientDrawable box = new GradientDrawable();
+        final GradientDrawable box = new GradientDrawable();
         box.setColor(0x1FFFFFFF);
         box.setCornerRadius(Ui.dpf(14));
         box.setStroke(Math.max(1, Ui.hair()), 0x40FFFFFF);
         field.setBackground(box);
+        field.setOnFocusChangeListener((v, has) -> {
+            box.setStroke(has ? Math.max(1, Ui.dp(1.5f)) : Math.max(1, Ui.hair()), has ? 0xE6FFFFFF : 0x40FFFFFF);
+            field.invalidate();
+        });
         field.setOnEditorActionListener((v, id, e) -> {
+            if (e != null && e.getAction() != KeyEvent.ACTION_DOWN) return true;
             finish(field.getText().toString());
             return true;
         });
@@ -76,7 +91,7 @@ final class Ask extends FrameLayout {
         cl.topMargin = Ui.dp(14);
         col.addView(chips, cl);
         card.addView(col, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        LayoutParams l = new LayoutParams(Ui.dp(560), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        LayoutParams l = new LayoutParams(Ui.dp(Ui.clampW(560)), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         l.topMargin = Ui.dp(56);
         addView(card, l);
     }
@@ -113,6 +128,7 @@ final class Ask extends FrameLayout {
         for (String s : suggestions) {
             if (chips.getChildCount() >= 4) break;
             Pad p = new Pad(getContext(), null, 14, 0f);
+            p.setId(View.generateViewId());
             p.plainColor = 0x1FFFFFFF;
             p.edgeLight = false;
             p.focusScale = 1.06f;
@@ -120,7 +136,7 @@ final class Ask extends FrameLayout {
             t.setText(s);
             t.setSingleLine(true);
             t.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            t.setMaxWidth(Ui.dp(122));
+            t.setMaxWidth(Ui.dp(114));
             t.setPadding(Ui.dp(12), 0, Ui.dp(12), 0);
             t.setGravity(Gravity.CENTER);
             p.addView(t, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -129,14 +145,32 @@ final class Ask extends FrameLayout {
             if (chips.getChildCount() > 0) pl.leftMargin = Ui.dp(8);
             chips.addView(p, pl);
         }
-        chips.setVisibility(chips.getChildCount() > 0 ? VISIBLE : GONE);
+        int chipCount = chips.getChildCount();
+        chips.setVisibility(chipCount > 0 ? VISIBLE : GONE);
+        field.setNextFocusDownId(chipCount > 0 ? chips.getChildAt(0).getId() : field.getId());
+        for (int i = 0; i < chipCount; i++) {
+            View chip = chips.getChildAt(i);
+            int self = chip.getId();
+            chip.setNextFocusLeftId(i == 0 ? self : chips.getChildAt(i - 1).getId());
+            chip.setNextFocusRightId(i == chipCount - 1 ? self : chips.getChildAt(i + 1).getId());
+            chip.setNextFocusUpId(field.getId());
+            chip.setNextFocusDownId(self);
+        }
         shown = true;
+        setDescendantFocusability(FOCUS_AFTER_DESCENDANTS);
         setVisibility(VISIBLE);
+        boolean calm = Ui.calm();
         animate().cancel();
         setAlpha(0f);
-        animate().alpha(1f).setDuration(220).setStartDelay(0).setInterpolator(Ui.SOFT).withEndAction(null).start();
-        card.setTranslationY(-Ui.dp(14));
-        card.animate().translationY(0f).setDuration(420).setStartDelay(0).setInterpolator(Ui.EMPHASIZED).start();
+        animate().alpha(1f).setDuration(calm ? Ui.LOW_FOCUS_IN : 220).setStartDelay(0)
+                .setInterpolator(calm ? Ui.EASE_DECEL : Ui.SOFT).withEndAction(null).start();
+        card.animate().cancel();
+        if (calm) {
+            card.setTranslationY(0f);
+        } else {
+            card.setTranslationY(-Ui.dp(14));
+            card.animate().translationY(0f).setDuration(420).setStartDelay(0).setInterpolator(Ui.EMPHASIZED).start();
+        }
         field.requestFocus();
         field.post(() -> {
             // shut again before this ran: a keyboard now would take the remote over home
@@ -147,24 +181,34 @@ final class Ask extends FrameLayout {
 
     /** Back: nothing changes. */
     void cancel() {
+        boolean was = shown;
         done = null;
         hide();
+        if (was && onCancel != null) onCancel.run();
     }
 
     private void finish(String text) {
+        if (!shown) return;
         Done d = done;
         done = null;
         hide();
-        String t = text.trim().replaceAll("\\s+", " ");
-        if (d != null && !t.isEmpty()) d.got(t);
+        String t = text == null ? "" : text.trim().replaceAll("\\s+", " ");
+        if (d != null && !t.isEmpty()) {
+            d.got(t);
+        } else if (onCancel != null) {
+            onCancel.run();
+        }
     }
 
     private void hide() {
         if (!shown) return;
         shown = false;
+        setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
         Compat.keyboard(field, false);
         field.clearFocus();
-        animate().alpha(0f).setDuration(180).setStartDelay(0).setInterpolator(Ui.SOFT).withEndAction(() -> {
+        card.animate().cancel();
+        animate().cancel();
+        animate().alpha(0f).setDuration(Ui.calm() ? Ui.CLOSE : 180).setStartDelay(0).setInterpolator(Ui.SOFT).withEndAction(() -> {
             if (!shown) setVisibility(GONE);
         }).start();
     }

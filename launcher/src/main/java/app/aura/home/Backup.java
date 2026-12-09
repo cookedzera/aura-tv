@@ -27,12 +27,22 @@ final class Backup {
     private static final int VERSION = 1;
     /** This TV's own state, never carried to another: its debugging link, crash history, caches and sign-ins. */
     private static final Set<String> LOCAL = new HashSet<>(Arrays.asList(
-            "adb_ok", "adb_open", "keys_lag", "keys_healing", "keys_list", "logs_revoked", "crashes", "safe_at", "setup_note", "welcome_resume",
-            "update_ver", "update_seen", "update_told", "listings_asked", "tmdb_session", "tmdb_account", "tmdb_user",
-            "pick_made_for", "pick_count", "pick_at", "geo_at", "wx_at", "wx", "saver_prev", "sleepAt", "sleepVol", "sleepSet",
-            "sleepEnd", "known_pkgs", "new_pkgs", "welcomed", "keys_wanted", "adb_paired", "adb_tls_port", "set_light",
-            "watched", "wx_json", "wx_temp", "wx_code", "wx_day", "wx_f", "tidied_76",
-            "home_choice_ignored", "retired_home", "debloated", "orig_home"));
+            "adb_ok", "adb_open", "keys_lag", "keys_healing", "keys_list", "logs_revoked", "crashes", "saver_crashes",
+            "safe_at", "setup_note", "welcome_resume", "news_seen",
+            "update_ver", "update_seen", "update_told", "listings_asked", "tmdb_session", "tmdb_account", "tmdb_user", "tmdb_alt",
+            "pick_made_for", "pick_count", "pick_at", "geo_at", "geo_way", "wx_at", "wx", "saver_prev", "saver_turn",
+            "sleepAt", "sleepVol", "sleepSet", "sleepEnd",
+            "known_pkgs", "new_pkgs", "welcomed", "keys_wanted", "adb_paired", "adb_tls_port", "set_light",
+            "game_mode", "gm_prev_perf", "gm_prev_parallax", "gm_prev_flyovers", "gm_prev_scenes", "gm_profile",
+            "bedtime_prev_profile", "bedtime_switched_to", "shield_prev_mode", "shield_prev_host",
+            "wall", "daily_seen", "wall_deck", "wall_known", "wall_recent",
+            "focus_key", "focus_at", "focus_time", "speed_asked", "warm_at", "warm_n", "warm_self",
+            "watched", "wx_json", "wx_temp", "wx_code", "wx_day", "wx_f", "tidied_76", "widgets_80",
+            "media_pkg", "media_engine", "media_title", "media_by", "media_uri", "media_prog", "media_at",
+            "home_choice_ignored", "retired_home", "debloated", "orig_home",
+            "companion_peers", "companion_code", "companion_code_at", "companion_code_shown", "companion_night_vol",
+            "dlna_uuid", "trouble_starts", "trouble_exit_seen", "trouble_bg_kills",
+            "gallery_nasa", "gallery_market", "gallery_rr", "photos_keep", "saver_safe_msg"));
 
     private Backup() { }
 
@@ -136,9 +146,11 @@ final class Backup {
             }
             ed.commit();
         }
-        // the profile in use and the remote buttons are read once and kept: read afresh
+        // the profile in use, remote buttons and shelf caches are read once and kept: read afresh
         Profiles.forget();
         HomeKeys.forgetKeys();
+        Continue.clearCache();
+        TopShelf.clearCache();
         return n;
     }
 }

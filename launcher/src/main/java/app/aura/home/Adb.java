@@ -106,10 +106,10 @@ final class Adb {
                 try { s.close(); } catch (IOException ignored) { }
                 throw e;
             }
+            boolean signed = false, offered = false, asked = false;
             try {
                 s.setSoTimeout(REPLY_MS);
                 l.send(CNXN, VERSION, MAX_DATA, "host::\0".getBytes(UTF8));
-                boolean signed = false, offered = false, asked = false;
                 while (true) {
                     Msg m = l.read();
                     if (m.cmd == CNXN) {
@@ -143,8 +143,8 @@ final class Adb {
                 }
             } catch (SocketTimeoutException | EOFException e) {
                 l.close();
-                // only an unanswered prompt is a refusal; a background call that timed out keeps the key trusted
-                throw mayAsk ? new Denied("no answer") : e;
+                // only an unanswered prompt is a refusal; a non-ADB listener closing/timing out before AUTH isn't
+                throw mayAsk && offered ? new Denied("no answer") : e;
             } catch (IOException | RuntimeException e) {
                 l.close();
                 throw e;
@@ -222,6 +222,9 @@ final class Adb {
             m.arg0 = b.getInt();
             m.arg1 = b.getInt();
             int n = b.getInt();
+            b.getInt(); // data_check
+            int magic = b.getInt();
+            if (magic != ~m.cmd) throw new IOException("bad adb header");
             if (n < 0 || n > MAX_DATA * 4) throw new IOException("bad length " + n);
             m.data = new byte[n];
             in.readFully(m.data);
@@ -232,7 +235,7 @@ final class Adb {
         public void close() {
             try {
                 socket.close();
-            } catch (IOException ignored) {
+            } catch (IOException | RuntimeException ignored) {
             }
         }
     }
@@ -332,8 +335,20 @@ final class Adb {
     }
 
     private static void writeAll(File f, byte[] d) throws IOException {
-        try (FileOutputStream o = new FileOutputStream(f)) {
-            o.write(d);
+        File tmp = new File(f.getPath() + ".tmp");
+        boolean ok = false;
+        try {
+            try (FileOutputStream o = new FileOutputStream(tmp)) {
+                o.write(d);
+                o.getFD().sync();
+            }
+            if (!tmp.renameTo(f) && (!f.delete() || !tmp.renameTo(f))) {
+                throw new IOException("couldn't move " + f.getName());
+            }
+            ok = true;
+        } finally {
+            if (!ok) //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
         }
     }
 
@@ -347,32 +362,60 @@ final class Adb {
         return "Aura@" + Build.MODEL.replace(' ', '_');
     }
 
+    private static final int[] OEM_PORTS = {1127, 5114, 7896, 30105, 31015};
+
     /**
      * Probes candidate loopback ADB ports in parallel with a non-blocking NIO {@link java.nio.channels.Selector}.
      * Returns the first open port, or -1 as soon as all candidates refuse or {@code timeoutMs} elapses.
      */
     static int probeLocalPort(int timeoutMs, int... ports) {
-        if (ports == null || ports.length == 0) return -1;
+        List<Integer> open = probeLocalPorts(timeoutMs, true, ports);
+        return open.isEmpty() ? -1 : open.get(0);
+    }
+
+    /**
+     * Probes candidate loopback ADB ports in parallel, returning all open ports in candidate order
+     * (or just the first open port when {@code firstOnly} is true).
+     */
+    static List<Integer> probeLocalPorts(int timeoutMs, int... ports) {
+        return probeLocalPorts(timeoutMs, false, ports);
+    }
+
+    private static List<Integer> probeLocalPorts(int timeoutMs, boolean firstOnly, int... ports) {
+        List<Integer> open = new ArrayList<>();
+        if (ports == null || ports.length == 0) return open;
         java.nio.channels.Selector sel = null;
         List<java.nio.channels.SocketChannel> chans = new ArrayList<>(ports.length);
+        Set<Integer> found = new HashSet<>();
+        int pending = 0;
         try {
             sel = java.nio.channels.Selector.open();
             for (int port : ports) {
                 if (port <= 0) continue;
+                java.nio.channels.SocketChannel ch = null;
                 try {
-                    java.nio.channels.SocketChannel ch = java.nio.channels.SocketChannel.open();
+                    ch = java.nio.channels.SocketChannel.open();
                     ch.configureBlocking(false);
                     if (ch.connect(new InetSocketAddress("127.0.0.1", port))) {
                         ch.close();
-                        return port;
+                        if (firstOnly) {
+                            open.add(port);
+                            return open;
+                        }
+                        found.add(port);
+                        continue;
                     }
                     ch.register(sel, java.nio.channels.SelectionKey.OP_CONNECT, port);
                     chans.add(ch);
-                } catch (IOException ignored) {
+                    pending++;
+                } catch (IOException | RuntimeException ignored) {
+                    if (ch != null) {
+                        try { ch.close(); } catch (IOException ignored2) { }
+                    }
                 }
             }
             long deadline = android.os.SystemClock.uptimeMillis() + Math.max(20, timeoutMs);
-            while (!sel.keys().isEmpty()) {
+            while (pending > 0) {
                 long wait = deadline - android.os.SystemClock.uptimeMillis();
                 if (wait <= 0 || sel.select(wait) == 0) break;
                 java.util.Iterator<java.nio.channels.SelectionKey> it = sel.selectedKeys().iterator();
@@ -383,13 +426,20 @@ final class Adb {
                     java.nio.channels.SocketChannel ch = (java.nio.channels.SocketChannel) k.channel();
                     int p = (Integer) k.attachment();
                     try {
-                        if (ch.finishConnect()) return p;
+                        if (ch.finishConnect()) {
+                            k.cancel();
+                            pending--;
+                            try { ch.close(); } catch (IOException ignored) { }
+                            if (firstOnly) {
+                                open.add(p);
+                                return open;
+                            }
+                            found.add(p);
+                        }
                     } catch (IOException refused) {
                         k.cancel();
-                        try {
-                            ch.close();
-                        } catch (IOException ignored) {
-                        }
+                        pending--;
+                        try { ch.close(); } catch (IOException ignored) { }
                     }
                 }
             }
@@ -408,21 +458,42 @@ final class Adb {
                 }
             }
         }
-        return -1;
+        for (int port : ports) {
+            if (found.remove(port)) open.add(port);
+        }
+        return open;
     }
 
     /**
-     * Network debugging on port 5555 (or OEM ADB ports) where the TV offers it; else wireless
-     * debugging (Android 11+), once paired, at whatever port it has now: the last one tried first,
-     * then found over mDNS.
+     * Network debugging on port 5555 first, then OEM ADB ports where the TV offers them; else
+     * wireless debugging (Android 11+), once paired, at whatever port it has now: the last one
+     * tried first, then found over mDNS.
      */
     private static Link link(Context c, boolean mayAsk) throws IOException {
-        int localPort = probeLocalPort(250, PORT, 1127, 5114, 7896, 30105, 31015);
-        try {
-            if (localPort < 0) throw new ConnectException("local adb off");
-            return Link.open("127.0.0.1", localPort, key(dir(c)), name(), mayAsk);
-        } catch (IOException e) {
-            if (Build.VERSION.SDK_INT < 30 || !Prefs.device(c).getBoolean("adb_paired", false)) throw e;
+        Denied denied = null;
+        int std = probeLocalPort(250, PORT);
+        if (std > 0) {
+            try {
+                return Link.open("127.0.0.1", std, key(dir(c)), name(), mayAsk);
+            } catch (Denied e) {
+                denied = e;
+            } catch (IOException ignored) {
+            }
+        }
+        if (denied == null) {
+            for (int port : probeLocalPorts(250, OEM_PORTS)) {
+                try {
+                    return Link.open("127.0.0.1", port, key(dir(c)), name(), mayAsk);
+                } catch (Denied e) {
+                    denied = e;
+                    break;
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        boolean canTls = Build.VERSION.SDK_INT >= 30 && Prefs.device(c).getBoolean("adb_paired", false);
+        if (!canTls || (mayAsk && denied != null)) {
+            throw denied != null ? denied : new ConnectException("local adb off");
         }
         int last = Prefs.device(c).getInt("adb_tls_port", 0);
         if (last > 0) {
@@ -432,22 +503,54 @@ final class Adb {
             }
         }
         InetSocketAddress at = AdbTls.find(c, AdbTls.CONNECT, 4000);
-        if (at == null) throw new ConnectException("wireless debugging is off");
+        if (at == null) throw denied != null ? denied : new ConnectException("wireless debugging is off");
         Prefs.device(c).edit().putInt("adb_tls_port", at.getPort()).apply();
         return Link.open(at.getAddress().getHostAddress(), at.getPort(), key(dir(c)), name(), false);
     }
 
     /**
      * Pairs with the TV's wireless debugging while its "Pair device with pairing code" dialog is
-     * open, with the code it shows (typed on the phone: the dialog closes if you leave it). Off the
-     * main thread. Then connects, as {@link #connect} does.
+     * open, with the code it shows (typed on the phone: the dialog closes if you leave it), or
+     * {@code code:port} when the user also typed the pairing port. Off the main thread. Then
+     * connects, as {@link #connect} does.
      */
     static String pair(Context c, String code) {
+        int colon = code.indexOf(':');
+        if (colon >= 0) {
+            String digits = code.substring(0, colon).trim();
+            String portText = code.substring(colon + 1).trim();
+            int port;
+            try {
+                port = Integer.parseInt(portText);
+            } catch (NumberFormatException e) {
+                return FAILED;
+            }
+            if (port < 1 || port > 65535) return FAILED;
+            return pair(c, digits, port);
+        }
+        return pair(c, code, 0);
+    }
+
+    /** Pairs with wireless debugging using an explicit {@code port} when {@code port > 0}, else mDNS. */
+    static String pair(Context c, String code, int port) {
         if (Build.VERSION.SDK_INT < 30 || !code.matches("[0-9]{6}")) return FAILED;
-        InetSocketAddress at = AdbTls.find(c, AdbTls.PAIRING, 6000);
-        if (at == null) return OFF;
+        if (port < 0 || port > 65535) return FAILED;
         try {
-            AdbTls.pair(at, code, key(dir(c)), name());
+            if (port > 0) {
+                try {
+                    AdbTls.pair(new InetSocketAddress("127.0.0.1", port), code, key(dir(c)), name());
+                } catch (ConnectException refused) {
+                    String ip = Drop.address(c);
+                    if (ip == null) return OFF;
+                    AdbTls.pair(new InetSocketAddress(ip, port), code, key(dir(c)), name());
+                }
+            } else {
+                InetSocketAddress at = AdbTls.find(c, AdbTls.PAIRING, 6000);
+                if (at == null) return OFF;
+                AdbTls.pair(at, code, key(dir(c)), name());
+            }
+        } catch (ConnectException e) {
+            return OFF;
         } catch (Denied e) {
             return DENIED;
         } catch (IOException | RuntimeException | LinkageError e) {
@@ -546,12 +649,19 @@ final class Adb {
     static Link quietLink(Context c) {
         if (!on(c)) return null;
         try {
-            return link(c, false);
+            Link l = link(c, false);
+            failures = 0;
+            return l;
         } catch (Denied e) {
             // Android forgot Aura's key: as with run(), settings offer to connect again
+            failures = 0;
             Prefs.device(c).edit().putBoolean("adb_ok", false).apply();
             return null;
         } catch (IOException | RuntimeException e) {
+            if (++failures >= FAILURES_BEFORE_OFF) {
+                failures = 0;
+                Prefs.device(c).edit().putBoolean("adb_ok", false).apply();
+            }
             return null;
         }
     }
@@ -560,32 +670,51 @@ final class Adb {
     private static volatile int failures;
     private static final int FAILURES_BEFORE_OFF = 5;
 
+    private static boolean hasPermissionDeclared(Context c, String perm) {
+        try {
+            return c.getPackageManager().getPermissionInfo(perm, 0) != null;
+        } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException e) {
+            return false;
+        }
+    }
+
     /** What setup-aura.ps1 does from a PC, minus installing: each step with what it switches on. */
     static String[][] setup(Context c) {
         String p = c.getPackageName();
         List<String[]> s = new ArrayList<>();
+        // only the preferred home activity: setup leaves Home's role alone, the owner keeps that choice
         if (Build.VERSION.SDK_INT >= 24) s.add(new String[]{c.getString(R.string.home), "cmd package set-home-activity " + p + "/" + HomeActivity.class.getName()});
-        // Google TV and Fire TV keep Home for their own launcher regardless: the Home button service takes it
-        if (HomeRole.keepsHome(c) && !HomeKeys.on(c)) s.add(new String[]{c.getString(R.string.home_button), HomeKeys.enableCommand(c)});
         // Android 13+ greys out the Accessibility switch of an app installed from a file ("restricted
-        // setting"); this lifts it, so the Home button can be switched by hand later too
+        // setting"); lifting it first lets the Home button service turn on right after
         if (Build.VERSION.SDK_INT >= 33) s.add(new String[]{c.getString(R.string.accessibility), "appops set " + p + " ACCESS_RESTRICTED_SETTINGS allow"});
+        if (Build.VERSION.SDK_INT >= 33) s.add(new String[]{c.getString(R.string.notifications), "pm grant " + p + " android.permission.POST_NOTIFICATIONS"});
+        // Google TV, Fire TV and others that keep Home for their own launcher: the Home button service takes it
+        if (HomeRole.keepsHome(c) && !HomeKeys.on(c)) s.add(new String[]{c.getString(R.string.home_button), HomeKeys.enableCommand(c)});
         s.add(new String[]{c.getString(R.string.block_ads_animations), "pm grant " + p + " android.permission.WRITE_SECURE_SETTINGS"});
+        if (Build.VERSION.SDK_INT >= 23) s.add(new String[]{c.getString(R.string.settings), "appops set " + p + " WRITE_SETTINGS allow"});
         s.add(new String[]{c.getString(R.string.wi_fi_name), "pm grant " + p + " android.permission.DUMP"});
         // the firmware takes the remote's profile button and accessibility key filter swallows TV volume repeats: the log is how Aura knows
         s.add(new String[]{c.getString(R.string.profile_button), "pm grant " + p + " android.permission.READ_LOGS"});
         s.add(new String[]{c.getString(R.string.memory), "pm grant " + p + " android.permission.PACKAGE_USAGE_STATS"});
         s.add(new String[]{c.getString(R.string.smart_stack_today), "appops set " + p + " GET_USAGE_STATS allow"});
         if (Build.VERSION.SDK_INT >= 23) s.add(new String[]{c.getString(R.string.wi_fi_sheet), "pm grant " + p + " android.permission.ACCESS_FINE_LOCATION"});
-        if (Build.VERSION.SDK_INT >= 23) s.add(new String[]{c.getString(R.string.continue_watching), "pm grant " + p + " android.permission.READ_TV_LISTINGS"});
+        if (Build.VERSION.SDK_INT >= 23 && hasPermissionDeclared(c, "android.permission.READ_TV_LISTINGS")) {
+            s.add(new String[]{c.getString(R.string.continue_watching), "pm grant " + p + " android.permission.READ_TV_LISTINGS"});
+        }
         // the beat glow reads the TV's sound (Music scenes): granted here so Android needn't ask
         if (Build.VERSION.SDK_INT >= 23) s.add(new String[]{c.getString(R.string.beat_glow), "pm grant " + p + " android.permission.RECORD_AUDIO"});
         // "cmd notification allow_listener" arrived in Android 8.1: before it (Fire OS 6 is 7.1) this
         // step always failed and Now playing never came on. There, Aura joins the list itself
         if (Build.VERSION.SDK_INT >= 27) s.add(new String[]{c.getString(R.string.now_playing), "cmd notification allow_listener " + p + "/" + MediaWatch.class.getName()});
         else s.add(new String[]{c.getString(R.string.now_playing), MediaWatch.enableCommand(c)});
-        s.add(new String[]{c.getString(R.string.standby), "dpm set-active-admin --user 0 " + p + "/" + SleepAdmin.class.getName()});
-        s.add(new String[]{c.getString(R.string.screensaver), "settings put secure screensaver_components " + p + "/" + Ambient.class.getName()});
+        if (Compat.hasDeviceAdmin(c)) {
+            s.add(new String[]{c.getString(R.string.standby), "dpm set-active-admin --user 0 " + p + "/" + SleepAdmin.class.getName()});
+        }
+        s.add(new String[]{c.getString(R.string.screensaver),
+                "settings put secure screensaver_components " + p + "/" + Ambient.class.getName()
+                        + " && settings put secure screensaver_enabled 1"
+                        + " && settings put secure screensaver_activate_on_sleep 1"
+                        + " && settings put secure screensaver_activate_on_dock 1"});
         // the slowest: Aura compiled ahead of time opens and scrolls quicker
         if (Build.VERSION.SDK_INT >= 31) s.add(new String[]{c.getString(R.string.bluetooth), "pm grant " + p + " android.permission.BLUETOOTH_CONNECT"});
         if (Build.VERSION.SDK_INT >= 24) s.add(new String[]{c.getString(R.string.adb_speed), "cmd package compile -m speed -f " + p});

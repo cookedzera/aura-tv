@@ -67,6 +67,15 @@ final class Profiles {
         return MAIN.equals(id) ? "aura" : "aura_" + id;
     }
 
+    /** Profile {@code id} is still on this TV. */
+    static boolean exists(Context c, String id) {
+        if (id == null || id.isEmpty()) return false;
+        for (Profile p : cachedAll != null ? cachedAll : all(c)) {
+            if (id.equals(p.id)) return true;
+        }
+        return false;
+    }
+
     static List<Profile> all(Context c) {
         List<Profile> known = cachedAll;
         if (known != null) {
@@ -102,6 +111,13 @@ final class Profiles {
 
     static String name(Context c) {
         return active(c).name;
+    }
+
+    /** Number of configured profiles, without deep-copying the cached list. */
+    static int count(Context c) {
+        List<Profile> list = cachedAll;
+        if (list == null) list = all(c);
+        return list.size();
     }
 
     static Profile active(Context c) {
@@ -144,9 +160,13 @@ final class Profiles {
 
     /** The profile in use is a kids' one: grown-up things ask for the PIN. */
     static boolean kids(Context c) {
+        return isKids(c, current(c));
+    }
+
+    static boolean isKids(Context c, String id) {
+        if (id == null || id.isEmpty()) return false;
         List<Profile> list = cachedAll != null ? cachedAll : all(c);
-        String cur = current(c);
-        for (Profile p : list) if (p.id.equals(cur)) return p.kids;
+        for (Profile p : list) if (p.id.equals(id)) return p.kids;
         return false;
     }
 
@@ -188,6 +208,7 @@ final class Profiles {
         c.getSharedPreferences("aura_" + id, Context.MODE_PRIVATE).edit().clear().apply();
         // its Most used counts go with it (see Categories.usage)
         c.getSharedPreferences("aura_" + id + "_launches", Context.MODE_PRIVATE).edit().clear().apply();
+        Watch.dropProfile(c, id);
         if (id.equals(current(c))) use(c, MAIN);
     }
 }

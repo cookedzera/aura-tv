@@ -42,24 +42,45 @@ final class Vpn {
         return false;
     }
 
-    private static List<String> kept;
+    private static final Object CACHE_LOCK = new Object(), SCAN_LOCK = new Object();
+    private static volatile List<String> kept;
     private static long keptAt;
+    private static int scanGen;
 
     /** Apps were installed or removed: the list is read again next time. */
-    static synchronized void forget() {
-        kept = null;
+    static void forget() {
+        synchronized (CACHE_LOCK) {
+            scanGen++;
+            kept = null;
+        }
     }
 
     /**
      * The VPN apps on this TV: every app offering Android's VPN service, by package. Asking Android
      * is a search of every app's services: kept for a minute, and dropped when apps change.
      */
-    static synchronized List<String> apps(Context c) {
+    static List<String> apps(Context c) {
         long now = android.os.SystemClock.elapsedRealtime();
-        if (kept != null && now - keptAt < 60_000) return new ArrayList<>(kept);
-        kept = read(c);
-        keptAt = now;
-        return new ArrayList<>(kept);
+        synchronized (CACHE_LOCK) {
+            if (kept != null && now - keptAt < 60_000) return new ArrayList<>(kept);
+        }
+        synchronized (SCAN_LOCK) {
+            now = android.os.SystemClock.elapsedRealtime();
+            int gen;
+            synchronized (CACHE_LOCK) {
+                if (kept != null && now - keptAt < 60_000) return new ArrayList<>(kept);
+                gen = scanGen;
+            }
+            List<String> fresh = read(c);
+            long done = android.os.SystemClock.elapsedRealtime();
+            synchronized (CACHE_LOCK) {
+                if (scanGen == gen) {
+                    keptAt = done;
+                    kept = fresh;
+                }
+            }
+            return new ArrayList<>(fresh);
+        }
     }
 
     private static List<String> read(Context c) {

@@ -1,10 +1,13 @@
 package app.aura.home;
 
 import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -25,14 +28,22 @@ import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * "From your phone": a tiny web server inside Aura, open only while its page is on screen. The phone
@@ -77,6 +88,27 @@ final class Drop {
 
         /** Too many requests came with the wrong code: the page closed, and a new code is needed. */
         default void onShut() {
+        }
+
+        /** Grid order, folders, or hidden apps were updated from the phone. */
+        default void onLayoutChanged() {
+        }
+
+        /** Quick Actions or Game Mode were updated from the phone. */
+        default void onActionsChanged() {
+        }
+
+        /** Bedtime / Schedule settings were updated from the phone. */
+        default void onScheduleChanged() {
+        }
+
+        /** Screensaver or wallpaper preferences were updated from the phone. */
+        default void onScreensaverChanged(boolean sourcesChanged, boolean blackChanged) {
+        }
+
+        /** A remote-control action was sent from the phone; returns true when handled. */
+        default boolean onRemoteAction(String action, JSONObject payload) {
+            return false;
         }
     }
 
@@ -129,6 +161,7 @@ final class Drop {
     private final Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService pool = Compat.pool("phone-link", 3);
+    private final Object lifecycleLock = new Object();
     private final String token;
     private volatile ServerSocket server;
     private String url;
@@ -182,8 +215,19 @@ final class Drop {
             while (server == s) {
                 try {
                     Socket c = s.accept();
-                    if (pool.isShutdown()) close(c);
-                    else pool.execute(() -> serve(c));
+                    if (busy.incrementAndGet() > 6) {
+                        busy.decrementAndGet();
+                        close(c);
+                        continue;
+                    }
+                    synchronized (lifecycleLock) {
+                        if (server != s || pool.isShutdown()) {
+                            busy.decrementAndGet();
+                            close(c);
+                            break;
+                        }
+                        pool.execute(() -> serve(c));
+                    }
                 } catch (IOException e) {
                     break;
                 }
@@ -196,10 +240,14 @@ final class Drop {
 
     /** Stops taking new connections; an upload already under way still finishes. */
     void stop() {
-        ServerSocket s = server;
-        server = null;
+        ServerSocket s;
+        synchronized (lifecycleLock) {
+            s = server;
+            server = null;
+            pool.shutdown();
+        }
         close(s);
-        pool.shutdown();
+        main.removeCallbacksAndMessages(null);
     }
 
     // ---- requests ----------------------------------------------------------------------------
@@ -208,11 +256,6 @@ final class Drop {
     private final java.util.concurrent.atomic.AtomicInteger busy = new java.util.concurrent.atomic.AtomicInteger();
 
     private void serve(Socket s) {
-        if (busy.incrementAndGet() > 4) {
-            busy.decrementAndGet();
-            close(s);
-            return;
-        }
         try {
             // the request line and headers must arrive promptly, and a short request be whole soon
             // after (a connection that trickles it in would hold one of the few threads); a photo or
@@ -257,6 +300,12 @@ final class Drop {
                 send(s, 403, "text/plain", new byte[0]);
                 return;
             }
+            // In a Kids profile, no phone POST endpoint (API, APK sideloading, delete, backup restore,
+            // custom tile art, typing, or photo filter) may mutate the TV.
+            if (method.equals("POST") && Profiles.kids(app) && !rest.equals("/pair")) {
+                sendJson(s, 403, "{\"ok\":false,\"error\":\"kids_profile\"}");
+                return;
+            }
             Map<String, String> args = args(query);
             java.util.Set<String> allowed = only;
             if (allowed != null && !rest.isEmpty() && !allowed.contains(rest)) {
@@ -268,7 +317,12 @@ final class Drop {
             } else if (rest.equals("/")) {
                 send(s, 200, "text/html; charset=utf-8", asset("drop.html"));
             } else if (rest.equals("/list")) {
-                JSONObject o = new JSONObject().put("items", Mine.list(app)).put("only", Prefs.on(app, Prefs.MINE_ONLY)).put("keep", Mine.keep(app));
+                JSONObject o = new JSONObject()
+                        .put("items", Mine.list(app))
+                        .put("only", Prefs.on(app, Prefs.MINE_ONLY))
+                        .put("keep", Mine.keep(app))
+                        .put("black", Prefs.on(app, Prefs.BLACK))
+                        .put("kids", Profiles.kids(app));
                 send(s, 200, "application/json", o.toString().getBytes(StandardCharsets.UTF_8));
             } else if (rest.startsWith("/t/")) {
                 File f = Mine.thumb(app, rest.substring(3));
@@ -287,7 +341,11 @@ final class Drop {
                     main.post(() -> listener.onKey(text));
                     send(s, 200, "application/json", "{\"ok\":true}".getBytes(StandardCharsets.UTF_8));
                 } else {
-                    String page = unsplashKey ? KEY_PAGE.replace("TMDB key", "Unsplash key")
+                    String page = fanartKey ? KEY_PAGE.replace("TMDB key", "fanart.tv key")
+                            .replace("<p>On <a href=\"https://www.themoviedb.org/settings/api\"", "<p>On <a href=\"https://fanart.tv/profile/\"")
+                            .replace("themoviedb.org → Settings → API</a> (a free account), copy the <b>API Key</b> or the <b>API Read Access Token</b>",
+                                    "fanart.tv → your profile → API</a> (a free account), copy your <b>personal API key</b>")
+                            : unsplashKey ? KEY_PAGE.replace("TMDB key", "Unsplash key")
                             .replace("<p>On <a href=\"https://www.themoviedb.org/settings/api\"", "<p>On <a href=\"https://unsplash.com/oauth/applications\"")
                             .replace("themoviedb.org → Settings → API</a> (a free account), copy the <b>API Key</b> or the <b>API Read Access Token</b>",
                                     "unsplash.com → Your apps</a> (a free account), create an app and copy its <b>Access Key</b>") : KEY_PAGE;
@@ -295,18 +353,44 @@ final class Drop {
                 }
             } else if (rest.equals("/pair")) {
                 if (method.equals("POST")) {
-                    String code = new String(body(in, head, 64), StandardCharsets.UTF_8).replaceAll("[^0-9]", "");
-                    boolean ok = code.length() == 6;
-                    if (ok) main.post(() -> listener.onPairCode(code));
+                    String raw = new String(body(in, head, 64), StandardCharsets.UTF_8).trim();
+                    int colon = raw.indexOf(':');
+                    String codePart = colon >= 0 ? raw.substring(0, colon) : raw;
+                    String portPart = colon >= 0 ? raw.substring(colon + 1).trim() : "";
+                    String code = codePart.replaceAll("[^0-9]", "");
+                    int port = 0;
+                    boolean portOk = true;
+                    if (!portPart.isEmpty()) {
+                        String pd = portPart.replaceAll("[^0-9]", "");
+                        if (pd.isEmpty() || !pd.equals(portPart)) {
+                            portOk = false;
+                        } else {
+                            try {
+                                port = Integer.parseInt(pd);
+                                portOk = port >= 1 && port <= 65535;
+                            } catch (NumberFormatException e) {
+                                portOk = false;
+                            }
+                        }
+                    }
+                    boolean ok = code.length() == 6 && portOk;
+                    if (ok) {
+                        final String payload = port > 0 ? code + ":" + port : code;
+                        main.post(() -> listener.onPairCode(payload));
+                    }
                     send(s, 200, "application/json", ("{\"ok\":" + ok + "}").getBytes(StandardCharsets.UTF_8));
                 } else {
                     send(s, 200, "text/html; charset=utf-8", page("The pairing code", "On the TV: Developer options, Wireless debugging, Pair device with pairing code. Leave that open, and type the six digits it shows here.",
                             "<input id=\"k\" inputmode=\"numeric\" autocomplete=\"one-time-code\" maxlength=\"6\" placeholder=\"123456\" style=\"width:100%;box-sizing:border-box;font:600 34px/1 ui-monospace,monospace;"
                                     + "letter-spacing:.3em;text-align:center;padding:16px;border-radius:18px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.07);color:#fff\">"
+                                    + "<input id=\"p\" inputmode=\"numeric\" maxlength=\"5\" placeholder=\"Port (optional, e.g. 37123)\" style=\"width:100%;box-sizing:border-box;margin-top:12px;font:500 18px/1 ui-monospace,monospace;"
+                                    + "letter-spacing:.08em;text-align:center;padding:14px;border-radius:18px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.05);color:#fff\">"
                                     + "<button class=\"b\" id=\"b\" style=\"border:0\">Pair</button>",
-                            "b.onclick=async()=>{const v=k.value.replace(/[^0-9]/g,'');if(v.length!=6){s.textContent='Six digits, as the TV shows them.';return}"
-                                    + "s.textContent='Pairing… look at the TV.';try{const r=await fetch('pair',{method:'POST',headers:{'X-Aura':'1'},body:v});const j=await r.json();"
-                                    + "s.textContent=j.ok?'Sent. The TV takes it from here.':'Six digits, as the TV shows them.'}catch(e){s.textContent='Could not reach the TV.'}}"));
+                            "b.onclick=async()=>{const v=k.value.replace(/[^0-9]/g,'');const pv=p.value.replace(/[^0-9]/g,'');"
+                                    + "if(v.length!=6){s.textContent='Six digits, as the TV shows them.';return}"
+                                    + "const pn=pv?parseInt(pv,10):0;if(pv&&(pn<1||pn>65535)){s.textContent='Port must be between 1 and 65535.';return}"
+                                    + "s.textContent='Pairing… look at the TV.';try{const r=await fetch('pair',{method:'POST',headers:{'X-Aura':'1'},body:pn?v+':'+pn:v});const j=await r.json();"
+                                    + "s.textContent=j.ok?'Sent. The TV takes it from here.':'Check the six digits and port.'}catch(e){s.textContent='Could not reach the TV.'}}"));
                 }
             } else if (rest.equals("/backup")) {
                 send(s, 200, "text/html; charset=utf-8", page("Your Aura setup", "Save a copy of your profiles, app order, folders, tiles and choices to this phone, or bring one back. Photos stay where they are.",
@@ -352,13 +436,50 @@ final class Drop {
                 boolean ok = !text.isEmpty() && typeToTv(text);
                 send(s, 200, "application/json", ("{\"ok\":" + ok + "}").getBytes(StandardCharsets.UTF_8));
             } else if (method.equals("POST") && rest.equals("/only")) {
-                Prefs.set(app, Prefs.MINE_ONLY, "1".equals(args.get("on")));
+                boolean on = "1".equals(args.get("on"));
+                Prefs.set(app, Prefs.MINE_ONLY, on);
+                boolean blackCleared = on && Prefs.on(app, Prefs.BLACK);
+                if (blackCleared) Prefs.set(app, Prefs.BLACK, false);
                 main.post(listener::onChanged);
-                send(s, 200, "application/json", "{\"ok\":true}".getBytes(StandardCharsets.UTF_8));
+                send(s, 200, "application/json", new JSONObject()
+                        .put("ok", true)
+                        .put("blackCleared", blackCleared)
+                        .toString().getBytes(StandardCharsets.UTF_8));
+            } else if (method.equals("GET") && rest.equals("/layout")) {
+                send(s, 200, "text/html; charset=utf-8", asset("layout.html"));
+            } else if (method.equals("GET") && rest.equals("/layout/")) {
+                send(s, 302, "text/plain", new byte[0], "Location: " + base + "/layout\r\n");
+            } else if (method.equals("POST") && rest.startsWith("/api/") && Profiles.kids(app)) {
+                // a kids' profile can look but not change: layout, actions, schedule and the remote
+                sendJson(s, 403, "{\"ok\":false,\"error\":\"kids_profile\"}");
+            } else if (method.equals("GET") && rest.equals("/api/info")) {
+                handleApiInfo(s);
+            } else if (rest.equals("/api/layout")) {
+                if (method.equals("POST")) handleLayoutPost(s, in, head);
+                else if (method.equals("GET")) handleLayoutGet(s);
+                else sendJson(s, 405, "{\"ok\":false,\"error\":\"method_not_allowed\"}");
+            } else if (rest.equals("/api/actions")) {
+                if (method.equals("POST")) handleActionsPost(s, in, head);
+                else if (method.equals("GET")) handleActionsGet(s);
+                else sendJson(s, 405, "{\"ok\":false,\"error\":\"method_not_allowed\"}");
+            } else if (method.equals("POST") && rest.equals("/api/actions/run")) {
+                handleActionsRun(s, in, head);
+            } else if (rest.equals("/api/schedule")) {
+                if (method.equals("POST")) handleSchedulePost(s, in, head);
+                else if (method.equals("GET")) handleScheduleGet(s);
+                else sendJson(s, 405, "{\"ok\":false,\"error\":\"method_not_allowed\"}");
+            } else if (rest.equals("/api/screensaver")) {
+                if (method.equals("POST")) handleScreensaverPost(s, in, head);
+                else if (method.equals("GET")) handleScreensaverGet(s);
+                else sendJson(s, 405, "{\"ok\":false,\"error\":\"method_not_allowed\"}");
+            } else if (method.equals("POST") && rest.equals("/api/remote")) {
+                handleRemotePost(s, in, head);
             } else {
                 send(s, 404, "text/plain", new byte[0]);
             }
         } catch (IOException | JSONException | RuntimeException ignored) {
+        } catch (OutOfMemoryError e) {
+            Trouble.caught("drop (memory)", e);
         } finally {
             busy.decrementAndGet();
             close(s);
@@ -368,24 +489,477 @@ final class Drop {
     /** A short request body, up to {@code max} bytes. */
     /** Routes text typed on the phone to Aura's active field/search first, then to Android's ADB input shell. */
     private boolean typeToTv(String text) {
-        final boolean[] handled = new boolean[1];
-        final Object lock = new Object();
+        final AtomicBoolean handled = new AtomicBoolean();
+        final CountDownLatch latch = new CountDownLatch(1);
         main.post(() -> {
             try {
-                handled[0] = listener.onType(text);
+                handled.set(listener.onType(text));
             } finally {
-                synchronized (lock) {
-                    lock.notifyAll();
-                }
+                latch.countDown();
             }
         });
-        synchronized (lock) {
-            try {
-                lock.wait(1500);
-            } catch (InterruptedException ignored) {
+        try {
+            latch.await(1500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (server == null) return false;
+        return handled.get() || Adb.type(app, text);
+    }
+
+    // ---- Aura Companion API v1 ---------------------------------------------------------------
+
+    private void handleApiInfo(Socket s) throws IOException, JSONException {
+        Profiles.Profile active = Profiles.active(app);
+        JSONObject activeJson = new JSONObject()
+                .put("id", active.id)
+                .put("name", active.name)
+                .put("kids", active.kids);
+        JSONArray profilesJson = new JSONArray();
+        for (Profiles.Profile p : Profiles.all(app)) {
+            profilesJson.put(new JSONObject()
+                    .put("id", p.id)
+                    .put("name", p.name)
+                    .put("kids", p.kids));
+        }
+        MediaWatch.Playing playing = null;
+        try {
+            playing = MediaWatch.now(app);
+        } catch (RuntimeException ignored) {
+        }
+        Object nowPlaying = JSONObject.NULL;
+        if (playing != null && playing.title != null && !playing.title.isEmpty()) {
+            nowPlaying = new JSONObject()
+                    .put("title", playing.title)
+                    .put("artist", playing.by != null ? playing.by : "")
+                    .put("pkg", playing.pkg != null ? playing.pkg : "")
+                    .put("playing", playing.playing);
+        }
+        JSONObject o = new JSONObject()
+                .put("apiVersion", 1)
+                .put("app", "Aura TV")
+                .put("model", Build.MODEL != null ? Build.MODEL : "")
+                .put("sdk", Build.VERSION.SDK_INT)
+                .put("profile", activeJson)
+                .put("profiles", profilesJson)
+                .put("gameMode", QuickActions.gameModeOn(app))
+                .put("sleepLeftMs", Power.sleepLeftMs(app))
+                .put("capabilities", new JSONArray(Arrays.asList(
+                        "photos", "apk", "type", "layout", "folders", "actions", "wol", "schedule", "screensaver", "remote", "backup")))
+                .put("nowPlaying", nowPlaying);
+        sendJson(s, 200, o.toString());
+    }
+
+    private void handleLayoutGet(Socket s) throws IOException, JSONException {
+        SharedPreferences sp = Prefs.of(app);
+        Set<String> hiddenSet = Prefs.hidden(app);
+        List<AppRepo.App> installed = AppRepo.load(app);
+        JSONArray appsJson = new JSONArray();
+        for (AppRepo.App a : installed) {
+            appsJson.put(new JSONObject()
+                    .put("pkg", a.pkg)
+                    .put("label", a.label != null ? a.label : a.pkg)
+                    .put("hidden", hiddenSet.contains(a.pkg)));
+        }
+        JSONArray wOrder = new JSONArray();
+        for (int idx : Prefs.widgetOrder(app)) {
+            if (idx >= 0 && idx < HomeActivity.WIDGET_IDS.length) wOrder.put(HomeActivity.WIDGET_IDS[idx]);
+        }
+        JSONObject wLabels = new JSONObject();
+        for (int i = 0; i < HomeActivity.WIDGET_IDS.length; i++) {
+            wLabels.put(HomeActivity.WIDGET_IDS[i], app.getString(HomeActivity.WIDGET_NAMES[i]));
+        }
+        JSONObject widgetsJson = new JSONObject()
+                .put("order", wOrder)
+                .put("hidden", new JSONArray(Prefs.hiddenWidgets(app)))
+                .put("labels", wLabels);
+        JSONObject o = new JSONObject()
+                .put("profile", Profiles.current(app))
+                .put("kids", Profiles.kids(app))
+                .put("apps", appsJson)
+                .put("order", new JSONArray(AppRepo.order(sp)))
+                .put("dock", new JSONArray(AppRepo.dock(sp, installed)))
+                .put("folders", Folders.toJsonArray(app))
+                .put("hidden", new JSONArray(hiddenSet))
+                .put("widgets", widgetsJson)
+                .put("layout", Prefs.tvos(app) ? "tvos" : "aura")
+                .put("gridCols", Prefs.gridCols(app));
+        sendJson(s, 200, o.toString());
+    }
+
+    private void handleLayoutPost(Socket s, InputStream in, Map<String, String> head) throws IOException {
+        JSONObject obj = readJsonBody(s, in, head, 128 * 1024);
+        if (obj == null) return;
+        // the page sends whose layout it loaded: one loaded for another profile (the TV switched
+        // since) would replace this profile's grid, folders and hidden apps with that one's
+        String wantProfile = obj.optString("profile", null);
+        if (wantProfile == null || !wantProfile.equals(Profiles.current(app))) {
+            sendJson(s, 409, "{\"ok\":false,\"error\":\"profile_changed\"}");
+            return;
+        }
+
+        Map<String, Folders.Folder> newFolders = null;
+        if (obj.has("folders") && !obj.isNull("folders")) {
+            JSONArray fa = obj.optJSONArray("folders");
+            if (fa == null) {
+                sendJson(s, 400, "{\"ok\":false,\"error\":\"bad_folders\"}");
+                return;
+            }
+            newFolders = new LinkedHashMap<>();
+            long t = System.currentTimeMillis();
+            for (int i = 0; i < fa.length(); i++) {
+                JSONObject fo = fa.optJSONObject(i);
+                if (fo == null) continue;
+                String id = fo.optString("id", "").trim().replace(",", "");
+                while (id.isEmpty() || newFolders.containsKey(id)) id = Long.toString(t++, 36);
+                String name = fo.optString("name", "").trim();
+                Folders.Folder f = new Folders.Folder(id, name);
+                JSONArray appsArr = fo.optJSONArray("apps");
+                if (appsArr != null) {
+                    for (int j = 0; j < appsArr.length(); j++) {
+                        String pkg = appsArr.optString(j, "").trim();
+                        if (!pkg.isEmpty()) f.apps.add(pkg);
+                    }
+                }
+                newFolders.put(id, f);
             }
         }
-        return handled[0] || Adb.type(app, text);
+
+        List<String> newOrder = null;
+        if (obj.has("order") && !obj.isNull("order")) {
+            JSONArray oa = obj.optJSONArray("order");
+            if (oa == null) {
+                sendJson(s, 400, "{\"ok\":false,\"error\":\"bad_order\"}");
+                return;
+            }
+            newOrder = extractTags(oa);
+        } else if (obj.has("dock") && !obj.isNull("dock")) {
+            JSONArray da = obj.optJSONArray("dock");
+            if (da == null) {
+                sendJson(s, 400, "{\"ok\":false,\"error\":\"bad_dock\"}");
+                return;
+            }
+            newOrder = extractTags(da);
+        }
+
+        Set<String> newHidden = null;
+        if (obj.has("hidden") && !obj.isNull("hidden")) {
+            JSONArray ha = obj.optJSONArray("hidden");
+            if (ha == null) {
+                sendJson(s, 400, "{\"ok\":false,\"error\":\"bad_hidden\"}");
+                return;
+            }
+            newHidden = new HashSet<>();
+            for (int i = 0; i < ha.length(); i++) {
+                String pkg = ha.optString(i, "").trim();
+                if (!pkg.isEmpty()) newHidden.add(pkg);
+            }
+        }
+
+        List<Integer> newWidgetOrder = null;
+        Set<String> newWidgetHidden = null;
+        if (obj.has("widgets") && !obj.isNull("widgets")) {
+            JSONObject wo = obj.optJSONObject("widgets");
+            if (wo == null) {
+                sendJson(s, 400, "{\"ok\":false,\"error\":\"bad_widgets\"}");
+                return;
+            }
+            List<String> validIds = Arrays.asList(HomeActivity.WIDGET_IDS);
+            JSONArray ordArr = wo.optJSONArray("order");
+            if (ordArr != null) {
+                newWidgetOrder = new ArrayList<>();
+                for (int i = 0; i < ordArr.length(); i++) {
+                    int idx = validIds.indexOf(ordArr.optString(i, "").trim());
+                    if (idx >= 0 && !newWidgetOrder.contains(idx)) newWidgetOrder.add(idx);
+                }
+                for (int i : new int[]{1, 3, 2, 0}) {
+                    if (i < validIds.size() && !newWidgetOrder.contains(i)) newWidgetOrder.add(i);
+                }
+            }
+            JSONArray hidArr = wo.optJSONArray("hidden");
+            if (hidArr != null) {
+                newWidgetHidden = new HashSet<>();
+                for (int i = 0; i < hidArr.length(); i++) {
+                    String id = hidArr.optString(i, "").trim();
+                    if (validIds.contains(id)) newWidgetHidden.add(id);
+                }
+            }
+        }
+
+        synchronized (Profiles.class) {
+            if (!wantProfile.equals(Profiles.current(app))) {
+                sendJson(s, 409, "{\"ok\":false,\"error\":\"profile_changed\"}");
+                return;
+            }
+            SharedPreferences sp = Prefs.of(app, wantProfile);
+            if (newFolders != null) Folders.replaceAll(app, newFolders);
+            if (newOrder != null) AppRepo.saveDock(sp, newOrder);
+            if (newHidden != null) sp.edit().putStringSet(Prefs.HIDDEN, newHidden).apply();
+            if (newWidgetOrder != null) {
+                StringBuilder wb = new StringBuilder();
+                for (int i : newWidgetOrder) wb.append(wb.length() > 0 ? "," : "").append(i);
+                sp.edit().putString(Prefs.WIDGET_ORDER, wb.toString()).apply();
+            }
+            if (newWidgetHidden != null) sp.edit().putStringSet(Prefs.WIDGETS_HIDDEN, newWidgetHidden).apply();
+        }
+        main.post(listener::onLayoutChanged);
+        sendJson(s, 200, "{\"ok\":true}");
+    }
+
+    private void handleActionsGet(Socket s) throws IOException, JSONException {
+        JSONArray actions = QuickActions.exportJson(app);
+        JSONObject o = new JSONObject()
+                .put("gameMode", QuickActions.gameModeOn(app))
+                .put("actions", actions != null ? actions : new JSONArray());
+        sendJson(s, 200, o.toString());
+    }
+
+    private void handleActionsPost(Socket s, InputStream in, Map<String, String> head) throws IOException, JSONException {
+        JSONObject obj = readJsonBody(s, in, head, 32 * 1024);
+        if (obj == null) return;
+        boolean ok = true;
+        if (obj.has("actions") && !obj.isNull("actions")) {
+            JSONArray arr = obj.optJSONArray("actions");
+            if (arr == null) {
+                sendJson(s, 400, "{\"ok\":false,\"error\":\"bad_actions\"}");
+                return;
+            }
+            ok = QuickActions.importJson(app, arr);
+        }
+        if (obj.has("gameMode") && !obj.isNull("gameMode")) {
+            QuickActions.setGameMode(app, obj.optBoolean("gameMode", false));
+        }
+        main.post(listener::onActionsChanged);
+        JSONArray exported = QuickActions.exportJson(app);
+        JSONObject resp = new JSONObject()
+                .put("ok", ok)
+                .put("actions", exported != null ? exported : new JSONArray())
+                .put("gameMode", QuickActions.gameModeOn(app));
+        sendJson(s, 200, resp.toString());
+    }
+
+    private void handleActionsRun(Socket s, InputStream in, Map<String, String> head) throws IOException, JSONException {
+        JSONObject obj = readJsonBody(s, in, head, 4096);
+        if (obj == null) return;
+        String kind = obj.optString("kind", "").trim();
+        if ("gamemode".equalsIgnoreCase(kind)) {
+            boolean on = obj.has("on") && !obj.isNull("on")
+                    ? obj.optBoolean("on")
+                    : !QuickActions.gameModeOn(app);
+            QuickActions.setGameMode(app, on);
+            main.post(listener::onActionsChanged);
+            JSONObject resp = new JSONObject()
+                    .put("ok", true)
+                    .put("gameMode", QuickActions.gameModeOn(app));
+            sendJson(s, 200, resp.toString());
+            return;
+        }
+        String id = obj.optString("id", "").trim();
+        QuickActions.Action action = id.isEmpty() ? null : QuickActions.find(app, id);
+        if (action == null) {
+            sendJson(s, 404, "{\"ok\":false}");
+            return;
+        }
+        final AtomicBoolean ok = new AtomicBoolean(false);
+        final AtomicReference<String> msg = new AtomicReference<>("");
+        final CountDownLatch latch = new CountDownLatch(1);
+        QuickActions.trigger(app, action, (resOk, resMsg) -> {
+            ok.set(resOk);
+            msg.set(resMsg != null ? resMsg : "");
+            latch.countDown();
+        });
+        boolean done = false;
+        try {
+            done = latch.await(5000, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (done && ok.get() && QuickActions.KIND_GAME.equals(action.kind)) {
+            main.post(listener::onActionsChanged);
+        }
+        JSONObject resp = new JSONObject()
+                .put("ok", done && ok.get())
+                .put("gameMode", QuickActions.gameModeOn(app))
+                .put("message", done ? msg.get() : "Timed out");
+        sendJson(s, 200, resp.toString());
+    }
+
+    private void handleScheduleGet(Socket s) throws IOException {
+        JSONObject sched = Bedtime.toJson(app);
+        sendJson(s, 200, (sched != null ? sched : new JSONObject()).toString());
+    }
+
+    private void handleSchedulePost(Socket s, InputStream in, Map<String, String> head) throws IOException, JSONException {
+        JSONObject obj = readJsonBody(s, in, head, 8192);
+        if (obj == null) return;
+        boolean ok = Bedtime.fromJson(app, obj);
+        main.post(listener::onScheduleChanged);
+        JSONObject sched = Bedtime.toJson(app);
+        JSONObject resp = new JSONObject()
+                .put("ok", ok)
+                .put("schedule", sched != null ? sched : new JSONObject());
+        sendJson(s, 200, resp.toString());
+    }
+
+    private JSONObject screensaverJson() throws JSONException {
+        return new JSONObject()
+                .put("saver", Prefs.saver(app))
+                .put("aerialsAuto", Prefs.on(app, Prefs.AERIALS_AUTO))
+                .put("sceneKind", Aerials.kind(app))
+                .put("saverClock", Prefs.on(app, Prefs.SAVER_CLOCK))
+                .put("musicScenes", Prefs.on(app, Prefs.SCENES))
+                .put("tvosWallMode", Prefs.tvosWallMode(app))
+                .put("sourcePreset", Gallery.currentPreset(app))
+                .put("black", Prefs.on(app, Prefs.BLACK))
+                .put("systemChosen", Ambient.chosen(app))
+                .put("sdk", Build.VERSION.SDK_INT)
+                .put("light", Perf.light(app))
+                .put("tvos", Prefs.tvos(app));
+    }
+
+    private void handleScreensaverGet(Socket s) throws IOException, JSONException {
+        sendJson(s, 200, screensaverJson().toString());
+    }
+
+    private void handleScreensaverPost(Socket s, InputStream in, Map<String, String> head) throws IOException, JSONException {
+        JSONObject obj = readJsonBody(s, in, head, 8192);
+        if (obj == null) return;
+        boolean sourcesChanged = false;
+        boolean blackChanged = false;
+        if (obj.has("saver") && !obj.isNull("saver")) {
+            String v = obj.optString("saver", "").trim();
+            if (Arrays.asList(Prefs.SAVERS).contains(v) && (Build.VERSION.SDK_INT >= 24 || !v.startsWith("aerial"))) {
+                Prefs.of(app).edit().putString(Prefs.SAVER, v).apply();
+            }
+        }
+        if (obj.has("aerialsAuto") && !obj.isNull("aerialsAuto")) {
+            Prefs.set(app, Prefs.AERIALS_AUTO, obj.optBoolean("aerialsAuto"));
+        }
+        if (obj.has("sceneKind") && !obj.isNull("sceneKind")) {
+            String v = obj.optString("sceneKind", "").trim();
+            if (Arrays.asList(Aerials.KINDS).contains(v)) {
+                Prefs.of(app).edit().putString(Prefs.SCENE_KIND, v).apply();
+            }
+        }
+        if (obj.has("saverClock") && !obj.isNull("saverClock")) {
+            Prefs.set(app, Prefs.SAVER_CLOCK, obj.optBoolean("saverClock"));
+        }
+        if (obj.has("musicScenes") && !obj.isNull("musicScenes")) {
+            Prefs.set(app, Prefs.SCENES, obj.optBoolean("musicScenes"));
+        }
+        if (obj.has("tvosWallMode") && !obj.isNull("tvosWallMode")) {
+            String v = obj.optString("tvosWallMode", "").trim();
+            if (Arrays.asList(Prefs.TVOS_WALL_MODES).contains(v)
+                    && (!"aerial".equals(v) || (Build.VERSION.SDK_INT >= 24 && !Perf.light(app)))) {
+                Prefs.of(app).edit().putString(Prefs.TVOS_WALL_MODE, v).apply();
+            }
+        }
+        if (obj.has("sourcePreset") && !obj.isNull("sourcePreset")) {
+            String v = obj.optString("sourcePreset", "").trim();
+            if (Gallery.presets(app).contains(v)) {
+                Gallery.applyPreset(app, v);
+                sourcesChanged = true;
+            }
+        }
+        if (obj.has("black") && !obj.isNull("black")) {
+            boolean want = obj.optBoolean("black");
+            if (want != Prefs.on(app, Prefs.BLACK)) {
+                Prefs.set(app, Prefs.BLACK, want);
+                blackChanged = true;
+            }
+        }
+        final boolean sc = sourcesChanged, bc = blackChanged;
+        main.post(() -> listener.onScreensaverChanged(sc, bc));
+        sendJson(s, 200, screensaverJson().put("ok", true).toString());
+    }
+
+    private void handleRemotePost(Socket s, InputStream in, Map<String, String> head) throws IOException, JSONException {
+        JSONObject obj = readJsonBody(s, in, head, 4096);
+        if (obj == null) return;
+        String action = obj.optString("action", "").trim();
+        if (action.isEmpty()) {
+            sendJson(s, 400, "{\"ok\":false,\"error\":\"missing_action\"}");
+            return;
+        }
+        boolean handled = remoteToTv(action, obj);
+        if (!handled && "sleep".equals(action) && obj.has("minutes") && !obj.isNull("minutes")) {
+            int minutes = obj.optInt("minutes", -1);
+            if (minutes >= 0 && minutes <= Power.MAX_SLEEP_MIN) {
+                Power.setSleep(app, minutes);
+                handled = true;
+            }
+        } else if (!handled && "photo".equals(action)) {
+            try {
+                app.startActivity(HomeActivity.intentFor(app).putExtra("aura_photo", true));
+                handled = true;
+            } catch (RuntimeException ignored) {
+            }
+        }
+        sendJson(s, 200, new JSONObject().put("ok", handled).toString());
+    }
+
+    private boolean remoteToTv(String action, JSONObject payload) {
+        final AtomicBoolean handled = new AtomicBoolean();
+        final CountDownLatch latch = new CountDownLatch(1);
+        main.post(() -> {
+            try {
+                handled.set(listener.onRemoteAction(action, payload));
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(1500, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return handled.get();
+    }
+
+    private JSONObject readJsonBody(Socket s, InputStream in, Map<String, String> head, int max) throws IOException {
+        String cl = head.get("content-length");
+        if (cl != null) {
+            long parsed;
+            try {
+                parsed = Long.parseLong(cl.trim());
+            } catch (NumberFormatException e) {
+                sendJson(s, 400, "{\"ok\":false,\"error\":\"bad_length\"}");
+                return null;
+            }
+            if (parsed < 0) {
+                sendJson(s, 400, "{\"ok\":false,\"error\":\"bad_length\"}");
+                return null;
+            }
+            if (parsed > max) {
+                sendJson(s, 413, "{\"ok\":false,\"error\":\"too_large\"}");
+                return null;
+            }
+        }
+        String raw = new String(body(in, head, max), StandardCharsets.UTF_8).trim();
+        if (raw.isEmpty()) {
+            sendJson(s, 400, "{\"ok\":false,\"error\":\"empty_body\"}");
+            return null;
+        }
+        try {
+            return new JSONObject(raw);
+        } catch (JSONException e) {
+            sendJson(s, 400, "{\"ok\":false,\"error\":\"bad_json\"}");
+            return null;
+        }
+    }
+
+    private static List<String> extractTags(JSONArray arr) {
+        List<String> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < arr.length(); i++) {
+            String tag = arr.optString(i, "").trim();
+            if (!tag.isEmpty() && !tag.contains(",") && seen.add(tag)) out.add(tag);
+        }
+        return out;
+    }
+
+    private static void sendJson(Socket s, int code, String json) throws IOException {
+        send(s, code, "application/json", json.getBytes(StandardCharsets.UTF_8));
     }
 
     private static byte[] body(InputStream in, Map<String, String> head, int max) throws IOException {
@@ -395,15 +969,18 @@ final class Drop {
         } catch (NumberFormatException e) {
             len = 0;
         }
-        len = Math.max(0, Math.min(len, max));
-        byte[] b = new byte[len];
-        int done = 0;
-        while (done < len) {
-            int n = in.read(b, done, len - done);
+        if (len <= 0) return new byte[0];
+        if (len > max) throw new IOException("payload too large");
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(len, 16 * 1024));
+        byte[] buf = new byte[8192];
+        int rem = len;
+        while (rem > 0) {
+            int n = in.read(buf, 0, Math.min(buf.length, rem));
             if (n < 0) break;
-            done += n;
+            out.write(buf, 0, n);
+            rem -= n;
         }
-        return done == len ? b : Arrays.copyOf(b, done);
+        return out.toByteArray();
     }
 
     /** A small page for the phone in Aura's look: a title, a line, its buttons, a status line and a script. */
@@ -487,6 +1064,9 @@ final class Drop {
     /** The key page asks for an Unsplash key rather than a TMDB one (Settings → Wallpaper sources). */
     boolean unsplashKey;
 
+    /** The key page asks for a fanart.tv personal key (Settings → Wallpaper sources, beside Movies & Anime). */
+    boolean fanartKey;
+
     /** The phone's page for a TMDB key: paste it (copied from TMDB's own settings page), send it to the TV. */
     private static final String KEY_PAGE = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"theme-color\" content=\"#070a12\">"
@@ -552,9 +1132,14 @@ final class Drop {
         }
         try {
             JSONObject e = Mine.add(app, part, name, args.containsKey("title") ? args.get("title") : "");
-            main.post(() -> listener.onAdded(e, index, count));
+            boolean blackCleared = Prefs.on(app, Prefs.BLACK);
+            if (blackCleared) Prefs.set(app, Prefs.BLACK, false);
+            main.post(() -> {
+                if (blackCleared) listener.onScreensaverChanged(false, true);
+                listener.onAdded(e, index, count);
+            });
             send(s, 200, "application/json", new JSONObject().put("ok", true).put("id", e.optString("id"))
-                    .put("title", e.optString("place")).toString().getBytes(StandardCharsets.UTF_8));
+                    .put("title", e.optString("place")).put("blackCleared", blackCleared).toString().getBytes(StandardCharsets.UTF_8));
         } catch (Mine.Full e) {
             // the page stops its queue on this, rather than sending on and on into a full TV
             fail(s, name, 409, e.getMessage());
@@ -564,6 +1149,11 @@ final class Drop {
             //noinspection ResultOfMethodCallIgnored
             part.delete();
             fail(s, name, 413, app.getString(R.string.too_big_for_the_tv));
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            part.delete();
+            boolean mem = e.getCause() instanceof OutOfMemoryError || "not enough memory".equals(e.getMessage());
+            fail(s, name, mem ? 413 : 500, mem ? app.getString(R.string.too_big_for_the_tv) : app.getString(R.string.the_upload_stopped_part_way));
         }
     }
 
@@ -799,8 +1389,9 @@ final class Drop {
     }
 
     private static void send(Socket s, int code, String type, byte[] body, String extra) throws IOException {
-        String reason = code == 200 ? "OK" : code == 302 ? "Found" : code == 404 ? "Not Found"
-                : code == 403 ? "Forbidden" : code == 409 ? "Conflict" : code == 413 ? "Payload Too Large" : code == 415 ? "Unsupported Media Type" : "Error";
+        String reason = code == 200 ? "OK" : code == 302 ? "Found" : code == 400 ? "Bad Request"
+                : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 405 ? "Method Not Allowed"
+                : code == 409 ? "Conflict" : code == 413 ? "Payload Too Large" : code == 415 ? "Unsupported Media Type" : "Error";
         String h = "HTTP/1.1 " + code + " " + reason + "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.length
                 + "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n" + extra + "\r\n";
         OutputStream o = s.getOutputStream();

@@ -11,6 +11,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.widget.FrameLayout;
 
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -48,6 +49,13 @@ import static org.robolectric.Shadows.shadowOf;
 public class HeldKeysTest {
     private Context c;
     private final List<AppRepo.App> fake = new ArrayList<>();
+    private final List<ActivityController<?>> controllers = new ArrayList<>();
+
+    @After
+    public void tearDown() {
+        for (ActivityController<?> ac : controllers) HomeTestSupport.destroyQuietly(ac);
+        controllers.clear();
+    }
 
     /** {@code ms} of a TV's time, a frame at a time: one long idle runs a single frame, which only starts an animator. */
     private static void run(long ms) {
@@ -130,7 +138,7 @@ public class HeldKeysTest {
         org.robolectric.shadows.ShadowChoreographer.setFrameDelay(Duration.ofMillis(16));
         setStatic(HomeActivity.class, "warm", true);
         // the apps a test fills in place are the process's cache too: each test starts with none
-        setStatic(HomeActivity.class, "cache", null);
+        HomeTestSupport.resetHomeCache();
         HomeActivity.lastKeyAt = 0;
     }
 
@@ -141,11 +149,15 @@ public class HeldKeysTest {
         for (int i = 0; i < 2; i++) install("com.example.game" + i, "Game " + i, ApplicationInfo.CATEGORY_GAME);
         for (int i = 0; i < 2; i++) install("com.example.news" + i, "News " + i, ApplicationInfo.CATEGORY_NEWS);
         ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
         // with frames paused, the window attaches on the first frame: focus can only be given after it
         run(50);
         ac.windowFocusChanged(true);
         run(1500);
         HomeActivity a = ac.get();
+        // the real app list is read on its own thread: landing after the fake one below, it would
+        // empty the grid again (it's slow when the whole suite runs at once)
+        HomeTestSupport.awaitAppsRead(a);
         List<AppRepo.App> apps = field(a, "apps");
         apps.clear();
         apps.addAll(fake);
@@ -224,12 +236,13 @@ public class HeldKeysTest {
             // the apps this process still holds, as when home is built again for a new language
             setStatic(HomeActivity.class, "cache", new ArrayList<>(fake));
             ActivityController<HomeActivity> again = Robolectric.buildActivity(HomeActivity.class).create(saved);
+            controllers.add(again);
             HomeActivity b = again.get();
             List<Cell> after = field(b, "cells");
             Assert.assertEquals("back on the tile it left", key, after.get(gridAt(b)).key());
             again.destroy();
         } finally {
-            setStatic(HomeActivity.class, "cache", null);
+            HomeTestSupport.resetHomeCache();
         }
     }
 

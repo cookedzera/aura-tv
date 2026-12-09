@@ -211,6 +211,36 @@ public class RestingFrameTest {
     }
 
     @Test
+    public void backdropSkipsRepeatedParallaxAndSettlesOnALateFrame() throws Exception {
+        Activity act = Robolectric.buildActivity(Activity.class).setup().get();
+        boolean was = Backdrop.calm;
+        Backdrop.calm = true;
+        Backdrop b = new Backdrop(act);
+        set(b, "running", true);
+        try {
+            b.setParallax(8f);
+            long start = field(b, "parallaxStart");
+            ShadowSystemClock.advanceBy(Duration.ofMillis(100));
+            b.setParallax(8f);
+            Assert.assertEquals(start, (long) field(b, "parallaxStart"));
+
+            b.setDefocus(0.45f, 100);
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(1));
+            b.doFrame(0);
+            Assert.assertEquals(8f, (float) field(b, "parallax"), 0f);
+            Assert.assertEquals(0.45f, (float) field(b, "defocus"), 0f);
+
+            int frames = field(b, "frame");
+            b.setParallax(8f);
+            b.doFrame(0);
+            Assert.assertEquals(frames, (int) field(b, "frame"));
+        } finally {
+            Backdrop.calm = was;
+            b.release();
+        }
+    }
+
+    @Test
     public void heldStackKeepsNoClockAndEndsItsFlip() throws Exception {
         Activity act = Robolectric.buildActivity(Activity.class).setup().get();
         FrameLayout root = new FrameLayout(act);

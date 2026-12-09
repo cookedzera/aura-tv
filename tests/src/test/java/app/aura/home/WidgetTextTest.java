@@ -141,11 +141,13 @@ public class WidgetTextTest {
             shot.compress(Bitmap.CompressFormat.PNG, 100, f);
         }
         List<String> out = new ArrayList<>();
-        View fy = field(a, "fyW"), td = field(a, "tdW");
+        View fy = field(a, "fyW"), td = field(a, "tdW"), hub = field(a, "hubW"), sky = field(a, "skyW");
         problems(fy, "pick", out);
-        problems(td, "music", out);
+        problems(hub, "hub", out);
+        if (td.isShown()) problems(td, "music", out);
+        if (sky.isShown()) problems(sky, "sky", out);
         log.append(layout).append(" at ").append(scale).append("x: ").append(fy.getWidth()).append("x").append(fy.getHeight())
-                .append(" stack, ").append(td.getWidth()).append("x").append(td.getHeight()).append(" today\n");
+                .append(" stack, ").append(hub.getWidth()).append("x").append(hub.getHeight()).append(" hub\n");
         for (String s : out) log.append("  ").append(s).append('\n');
 
         // music minimised: the Today card stays as the small player, its own size, button Expand
@@ -159,6 +161,10 @@ public class WidgetTextTest {
         List<?> row = field(a, "widgets");
         Assert.assertTrue("the small player is there (" + layout + ")", row.contains(td));
         Assert.assertEquals(View.VISIBLE, td.getVisibility());
+        List<String> miniOut = new ArrayList<>();
+        problems(td, "music-mini", miniOut);
+        for (String s : miniOut) log.append("  ").append(s).append('\n');
+        out.addAll(miniOut);
         TextView chip = field(a, "tdChipText");
         Assert.assertEquals("Expand", chip.getText().toString());
         if (layout.equals("tvos") && row.size() == 1) Assert.assertEquals("its own size, not stretched", 200f, td.getWidth() / a.getResources().getDisplayMetrics().density, 1f);

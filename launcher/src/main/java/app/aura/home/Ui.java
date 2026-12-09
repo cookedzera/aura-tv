@@ -21,7 +21,32 @@ final class Ui {
     static float density = 1f, scaled = 1f;
     /** Light mode (the LOW tier unless Settings forces it), kept by the home screen for code that runs per frame. */
     static volatile boolean light;
+    /** Text scale multiplier: 1.0 normal, 1.2 when {@link Prefs#LARGE_TEXT} is on. */
+    static volatile float textScale = 1f;
+    /** High-contrast glass outlines and focus rings ({@link Prefs#HIGH_CONTRAST}). */
+    static volatile boolean highContrast;
+    /** Reduced motion: turns off tile sway, parallax tilt, and spring bounce independently of Light mode. */
+    static volatile boolean reduceMotion;
+    /** Current wallpaper RGB accent when adaptive tint is active in HIGH mode, else 0. */
+    static volatile int ambientTint;
+    static volatile int screenWdp = 960, screenHdp = 540, insetLeft, insetTop, insetRight, insetBottom;
     static Typeface thin, lightFace, regular, medium, semibold, bold, heavy;
+
+    static boolean calm() {
+        return light || reduceMotion;
+    }
+
+    static boolean isCompact() {
+        return screenWdp > 0 && screenWdp < 680;
+    }
+
+    static int clampW(int targetDp) {
+        return screenWdp > 0 ? Math.min(targetDp, Math.max(240, screenWdp - insetLeft - insetRight - 32)) : targetDp;
+    }
+
+    static int clampH(int targetDp) {
+        return screenHdp > 0 ? Math.min(targetDp, Math.max(240, screenHdp - insetTop - insetBottom - 32)) : targetDp;
+    }
 
     /** Calm hydraulic spring: quick lift with a gentle, weightless settle. */
     static final TimeInterpolator SPRING = t -> (float) (1 - Math.exp(-6.0 * t) * Math.cos(4.2 * t));
@@ -55,9 +80,7 @@ final class Ui {
     /** Every window over a playing app: opaque glass, nothing sampled from the video behind it. */
     static final int GLASS_OVERLAY = 0xEB161617;
 
-    // Type (sp), weight Medium by default and Semibold for emphasis; radii and safe area (dp).
-    static final float HEADING = 24f, HEADLINE = 19f, CALLOUT = 15.5f, CAPTION = 12.5f, FLOOR = 11.5f;
-    static final float R_TILE = 13f, R_PANEL = 24f, R_TRAY = 24f;
+    // Safe area (dp).
     static final float TEXT_SAFE_Y = 27f;
 
     /** The share of a focus-in duration to use when the last move was {@code dtMs} ago: fast runs shorten it. */
@@ -114,9 +137,9 @@ final class Ui {
      * frosted glass on any wallpaper, between a smoke that holds back bright skies and an ivory frost.
      */
     static final float GLASS_SAT = 0.4f;
-    static final int SMOKE = 0xFF101215, IVORY = 0xFFFFFDF9;
-    /** The focus ring: warm ivory, a touch brighter at the top, as if lit from above. */
-    static final int RING_TOP = 0xFFFBF2E7, RING_BOTTOM = 0xFFEADCCA;
+    static final int SMOKE = 0xFF0C0E12, IVORY = 0xFFF8FAFC;
+    /** The focus ring: optical white titanium, a touch brighter at the top, as if lit from above. */
+    static final int RING_TOP = 0xFFFFFFFF, RING_BOTTOM = 0xFFE2E8F0;
     /** How far a raised pane's shadow ({@link #shadow}) reaches past the pane, in dp. */
     static final float SHADOW_REACH = 24f;
     /** The last sixteen sizes: panes come in few sizes, and one is never asked for again once its size has gone. */
@@ -140,10 +163,26 @@ final class Ui {
         if (android.os.Build.VERSION.SDK_INT < 24) p.setShader(s);
     }
 
+    static void syncPrefs(Context c) {
+        if (c == null) return;
+        try {
+            android.content.SharedPreferences sp = Prefs.of(c);
+            textScale = Prefs.on(sp, Prefs.LARGE_TEXT) ? 1.2f : 1f;
+            highContrast = Prefs.on(sp, Prefs.HIGH_CONTRAST);
+            reduceMotion = Prefs.on(sp, Prefs.REDUCE_MOTION);
+            if (light || !Prefs.on(sp, Prefs.ADAPTIVE_TINT)) ambientTint = 0;
+        } catch (RuntimeException ignored) {
+        }
+    }
+
     static void init(Context c) {
-        density = c.getResources().getDisplayMetrics().density;
-        scaled = c.getResources().getDisplayMetrics().scaledDensity;
-        if (android.os.Build.VERSION.SDK_INT < 26) {
+        android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
+        density = dm.density;
+        scaled = dm.scaledDensity;
+        screenWdp = Math.max(1, Math.round(dm.widthPixels / density));
+        screenHdp = Math.max(1, Math.round(dm.heightPixels / density));
+        syncPrefs(c);
+        if (android.os.Build.VERSION.SDK_INT < 33) {
             Spring.legacyScale = android.provider.Settings.Global.getFloat(c.getContentResolver(),
                     android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
         }
@@ -189,7 +228,7 @@ final class Ui {
 
     static TextView text(Context c, float sp, Typeface tf, int color) {
         TextView t = new TextView(c);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp * textScale);
         t.setTypeface(tf);
         t.setTextColor(color);
         t.setIncludeFontPadding(false);
@@ -216,17 +255,44 @@ final class Ui {
         t.setShadowLayer(dpf(radiusDp), 0, dpf(1), 0x59000000);
     }
 
+    /** Aligns clock, date, and metric digits cleanly so ticking numbers never jitter horizontally. */
+    static void tabular(TextView t) {
+        if (t != null) t.setFontFeatureSettings("tnum");
+    }
+
     /** Shrinks a single-line headline until it fits the given width. */
     static void fit(TextView t, CharSequence s, float maxWidthPx, float maxSp, float minSp) {
+        float scale = textScale > 1f ? Math.min(textScale, 1.25f) : 1f;
+        float hi = maxSp * scale;
+        float lo = scale > 1f ? Math.min(hi, minSp * Math.min(scale, 1.15f)) : minSp;
         Paint p = new Paint(t.getPaint());
-        float sp = maxSp;
-        while (sp > minSp) {
+        float sp = hi;
+        while (sp > lo) {
             p.setTextSize(sp * scaled);
             if (p.measureText(s, 0, s.length()) <= maxWidthPx) break;
             sp -= 2f;
         }
+        if (scale > 1f) {
+            if (sp < lo) sp = lo;
+            while (sp > minSp) {
+                p.setTextSize(sp * scaled);
+                if (p.measureText(s, 0, s.length()) <= maxWidthPx) break;
+                sp -= 1f;
+            }
+            sp = Math.max(sp, minSp);
+        }
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         t.setText(s);
+    }
+
+    private static final android.text.TextPaint FIT_PAINT = new android.text.TextPaint();
+
+    @SuppressWarnings("deprecation")
+    private static boolean fitsLines(CharSequence s, android.text.TextPaint p, int w, int lines,
+                                     float mult, float add, boolean pad, float sp) {
+        p.setTextSize(sp * scaled);
+        return new android.text.StaticLayout(s, p, w, android.text.Layout.Alignment.ALIGN_NORMAL,
+                mult, add, pad).getLineCount() <= lines;
     }
 
     /**
@@ -235,16 +301,28 @@ final class Ui {
      * long even then is shortened at its end.
      */
     static void fitLines(TextView t, CharSequence s, float widthPx, int lines, float maxSp, float minSp) {
-        android.text.TextPaint p = new android.text.TextPaint(t.getPaint());
+        float scale = textScale > 1f ? Math.min(textScale, 1.25f) : 1f;
+        float hi = maxSp * scale;
+        float floor = Math.min(hi, minSp);
         int w = Math.max(1, Math.round(widthPx));
-        float sp = maxSp;
-        while (sp > minSp) {
-            p.setTextSize(sp * scaled);
-            @SuppressWarnings("deprecation")
-            android.text.StaticLayout l = new android.text.StaticLayout(s, p, w, android.text.Layout.Alignment.ALIGN_NORMAL,
-                    t.getLineSpacingMultiplier(), t.getLineSpacingExtra(), t.getIncludeFontPadding());
-            if (l.getLineCount() <= lines) break;
-            sp -= 0.5f;
+        float mult = t.getLineSpacingMultiplier(), add = t.getLineSpacingExtra();
+        boolean pad = t.getIncludeFontPadding();
+        float sp;
+        synchronized (FIT_PAINT) {
+            FIT_PAINT.set(t.getPaint());
+            if (hi <= floor || fitsLines(s, FIT_PAINT, w, lines, mult, add, pad, hi)) {
+                sp = hi;
+            } else if (!fitsLines(s, FIT_PAINT, w, lines, mult, add, pad, floor)) {
+                sp = floor;
+            } else {
+                float bot = floor, top = hi;
+                while (top - bot > 0.5f) {
+                    float mid = (bot + top) * 0.5f;
+                    if (fitsLines(s, FIT_PAINT, w, lines, mult, add, pad, mid)) bot = mid;
+                    else top = mid;
+                }
+                sp = bot;
+            }
         }
         t.setSingleLine(lines == 1);
         t.setMaxLines(lines);
@@ -264,14 +342,17 @@ final class Ui {
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         // every layout pass calls this: the same words in the same room are worked out only once
         final Paint p = new Paint();
-        final String[] last = {null};
+        final int[] lastRoom = {-1};
+        final float[] lastSize = {-1f};
+        final CharSequence[] lastText = {null};
         t.addOnLayoutChangeListener((v, l, top, r, b, ol, ot, or, ob) -> {
             int room = r - l - t.getCompoundPaddingLeft() - t.getCompoundPaddingRight();
             CharSequence s = t.getText();
             if (room <= 0 || s.length() == 0) return;
-            String now = room + "|" + t.getTextSize() + "|" + s;
-            if (now.equals(last[0])) return;
-            last[0] = now;
+            float size = t.getTextSize();
+            if (room == lastRoom[0] && Math.abs(size - lastSize[0]) < 0.5f && android.text.TextUtils.equals(s, lastText[0])) return;
+            lastRoom[0] = room;
+            lastText[0] = s instanceof String ? s : s.toString();
             p.set(t.getPaint());
             float sp = maxSp;
             while (sp > minSp) {
@@ -280,7 +361,8 @@ final class Ui {
                 sp -= 0.5f;
             }
             final float want = Math.max(sp, minSp);
-            if (Math.abs(t.getTextSize() - want * scaled) > 0.5f) t.post(() -> t.setTextSize(TypedValue.COMPLEX_UNIT_SP, want));
+            lastSize[0] = want * scaled;
+            if (Math.abs(size - lastSize[0]) > 0.5f) t.post(() -> t.setTextSize(TypedValue.COMPLEX_UNIT_SP, want));
         });
     }
 
@@ -327,7 +409,50 @@ final class Ui {
                 Math.round((Color.blue(top) * ta + Color.blue(bottom) * ba) / a));
     }
 
-    private static final java.util.Map<String, ColorMatrixColorFilter> GLASS = new java.util.concurrent.ConcurrentHashMap<>();
+    /** Smoked glass tint: deeper in high-contrast mode, subtly warmed/cooled by wallpaper accent in HIGH mode. */
+    static int glassSmoke(float darkness) {
+        int base = !light && !highContrast && ambientTint != 0 ? mix(SMOKE, ambientTint | 0xFF000000, 0.10f) : SMOKE;
+        float d = highContrast ? Math.min(0.88f, darkness + 0.14f) : darkness;
+        return withAlpha(base, Math.round(255 * clamp(d, 0f, 1f)));
+    }
+
+    static int ringTop() {
+        if (highContrast) return 0xFFFFFFFF;
+        if (!light && ambientTint != 0) return mix(RING_TOP, ambientTint | 0xFF000000, 0.12f);
+        return RING_TOP;
+    }
+
+    static int ringBottom() {
+        if (highContrast) return 0xFFF5F5F5;
+        if (!light && ambientTint != 0) return mix(RING_BOTTOM, ambientTint | 0xFF000000, 0.12f);
+        return RING_BOTTOM;
+    }
+
+    static int edgeTop() {
+        if (highContrast) return 0xE6FFFFFF;
+        if (!light && ambientTint != 0) return withAlpha(mix(0xFFFFFFFF, ambientTint | 0xFF000000, 0.14f), 0x99);
+        return 0x99FFFFFF;
+    }
+
+    static int edgeMid() {
+        if (highContrast) return 0xA6FFFFFF;
+        if (!light && ambientTint != 0) return withAlpha(mix(0xFFFFFFFF, ambientTint | 0xFF000000, 0.14f), 0x38);
+        return 0x38FFFFFF;
+    }
+
+    static int edgeBot() {
+        if (highContrast) return 0x80FFFFFF;
+        if (!light && ambientTint != 0) return withAlpha(mix(0xFFFFFFFF, ambientTint | 0xFF000000, 0.14f), 0x24);
+        return 0x24FFFFFF;
+    }
+
+    private static final java.util.LinkedHashMap<String, ColorMatrixColorFilter> GLASS =
+            new java.util.LinkedHashMap<String, ColorMatrixColorFilter>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, ColorMatrixColorFilter> eldest) {
+                    return size() > 64;
+                }
+            };
 
     /**
      * A pane of glass as one colour filter: the photo's colours lifted by {@code saturation}, then
@@ -336,8 +461,10 @@ final class Ui {
      */
     static ColorMatrixColorFilter glass(float saturation, int... layers) {
         String key = Float.floatToIntBits(saturation) + ":" + java.util.Arrays.toString(layers);
-        ColorMatrixColorFilter f = GLASS.get(key);
-        if (f != null) return f;
+        synchronized (GLASS) {
+            ColorMatrixColorFilter f = GLASS.get(key);
+            if (f != null) return f;
+        }
         float k = 1f, r = 0f, g = 0f, b = 0f;
         for (int c : layers) {
             float a = Color.alpha(c) / 255f;
@@ -349,9 +476,13 @@ final class Ui {
         ColorMatrix m = new ColorMatrix();
         m.setSaturation(saturation);
         m.postConcat(new ColorMatrix(new float[]{k, 0, 0, 0, r, 0, k, 0, 0, g, 0, 0, k, 0, b, 0, 0, 0, 1, 0}));
-        f = new ColorMatrixColorFilter(m);
-        GLASS.put(key, f);
-        return f;
+        ColorMatrixColorFilter made = new ColorMatrixColorFilter(m);
+        synchronized (GLASS) {
+            ColorMatrixColorFilter prev = GLASS.get(key);
+            if (prev != null) return prev;
+            GLASS.put(key, made);
+            return made;
+        }
     }
 
     /**
@@ -362,18 +493,24 @@ final class Ui {
      */
     static Bitmap shadow(int w, int h, float radius) {
         String key = w + "x" + h + "r" + Math.round(radius);
-        Bitmap b = SHADOWS.get(key);
-        if (b != null) return b;
+        synchronized (SHADOWS) {
+            Bitmap b = SHADOWS.get(key);
+            if (b != null) return b;
+        }
         float reach = dpf(SHADOW_REACH) / 4f;
-        b = Bitmap.createBitmap(Math.max(1, Math.round(w / 4f + 2 * reach)), Math.max(1, Math.round(h / 4f + 2 * reach)),
+        Bitmap made = Bitmap.createBitmap(Math.max(1, Math.round(w / 4f + 2 * reach)), Math.max(1, Math.round(h / 4f + 2 * reach)),
                 Bitmap.Config.ALPHA_8);
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         p.setMaskFilter(new BlurMaskFilter(Math.max(1f, dpf(10) / 4f), BlurMaskFilter.Blur.NORMAL));
         // a touch narrower than the pane, as beneath a card held up off a table
         float in = dpf(8) / 4f;
-        new Canvas(b).drawRoundRect(reach + in, reach + in / 2f, reach + w / 4f - in, reach + h / 4f, radius / 4f, radius / 4f, p);
-        SHADOWS.put(key, b);
-        return b;
+        new Canvas(made).drawRoundRect(reach + in, reach + in / 2f, reach + w / 4f - in, reach + h / 4f, radius / 4f, radius / 4f, p);
+        synchronized (SHADOWS) {
+            Bitmap prev = SHADOWS.get(key);
+            if (prev != null) return prev;
+            SHADOWS.put(key, made);
+            return made;
+        }
     }
 
     /** Lays {@link #shadow} under a pane {@code w} x {@code h}, dropped {@code drop} px and at {@code alpha}. */
@@ -385,28 +522,52 @@ final class Ui {
         c.drawBitmap(shadow, m, p);
     }
 
+    /** A hardware layer is only safe to build once the view is attached, visible, hardware-accelerated, and has non-zero bounds. */
+    static boolean canLayer(View v) {
+        return !light && v != null && v.isAttachedToWindow() && v.isShown() && v.isHardwareAccelerated()
+                && v.getWidth() > 0 && v.getHeight() > 0;
+    }
+
     static float clamp(float v, float lo, float hi) {
         return v < lo ? lo : v > hi ? hi : v;
     }
 
     /** A picture's average colour, nudged towards something with a little life in it (a cover, a show's art). */
     static int tone(Bitmap b, int fallback) {
-        if (b == null) return fallback;
-        Bitmap one = Bitmap.createScaledBitmap(b, 6, 4, true);
-        long r = 0, g = 0, bl = 0;
-        for (int y = 0; y < 4; y++) {
-            for (int x = 0; x < 6; x++) {
-                int p = one.getPixel(x, y);
-                r += Color.red(p);
-                g += Color.green(p);
-                bl += Color.blue(p);
+        if (b == null || b.isRecycled()) return fallback;
+        Bitmap src = b;
+        boolean copied = false;
+        if (android.os.Build.VERSION.SDK_INT >= 26 && b.getConfig() == Bitmap.Config.HARDWARE) {
+            try {
+                src = b.copy(Bitmap.Config.ARGB_8888, false);
+                if (src == null) return fallback;
+                copied = true;
+            } catch (RuntimeException | OutOfMemoryError e) {
+                return fallback;
             }
         }
-        if (one != b) one.recycle();
-        float[] hsv = new float[3];
-        Color.RGBToHSV((int) (r / 24), (int) (g / 24), (int) (bl / 24), hsv);
-        hsv[1] = Math.min(1f, Math.max(0.35f, hsv[1] * 1.3f));
-        hsv[2] = Math.max(0.45f, hsv[2]);
-        return Color.HSVToColor(hsv);
+        Bitmap one = null;
+        try {
+            one = Bitmap.createScaledBitmap(src, 6, 4, true);
+            long r = 0, g = 0, bl = 0;
+            for (int y = 0; y < 4; y++) {
+                for (int x = 0; x < 6; x++) {
+                    int p = one.getPixel(x, y);
+                    r += Color.red(p);
+                    g += Color.green(p);
+                    bl += Color.blue(p);
+                }
+            }
+            float[] hsv = new float[3];
+            Color.RGBToHSV((int) (r / 24), (int) (g / 24), (int) (bl / 24), hsv);
+            hsv[1] = Math.min(1f, Math.max(0.35f, hsv[1] * 1.3f));
+            hsv[2] = Math.max(0.45f, hsv[2]);
+            return Color.HSVToColor(hsv);
+        } catch (RuntimeException | OutOfMemoryError e) {
+            return fallback;
+        } finally {
+            if (one != null && one != src) one.recycle();
+            if (copied) src.recycle();
+        }
     }
 }

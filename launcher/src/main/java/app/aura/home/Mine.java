@@ -25,9 +25,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
@@ -104,14 +102,15 @@ final class Mine {
     }
 
     /**
-     * How large a stored photo is: the TV's own screen on a TV with the memory to decode it (a
-     * 4K set's interface runs at 1080p or 1440p), and a smaller copy where memory is short.
+     * How large a stored photo is: 2560x1440 where Aura's windows are drawn at QHD/4K (non-low-end),
+     * 1920x1080 at 1080p, and a smaller 1536x864 copy on low-end or 720p TVs where memory is short.
      */
     private static int[] size(Context c) {
+        if (!Perf.lowEnd(c) && Perf.uiAbove1080p(c)) return new int[]{2560, 1440};
         android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
         int w = Math.max(dm.widthPixels, dm.heightPixels);
         if (Perf.lowEnd(c) || w < 1920) return new int[]{1536, 864};
-        return w >= 2560 ? new int[]{2560, 1440} : new int[]{1920, 1080};
+        return new int[]{1920, 1080};
     }
 
     // ---- reading -----------------------------------------------------------------------------
@@ -191,56 +190,88 @@ final class Mine {
             String id = Long.toString(System.currentTimeMillis(), 36) + Integer.toString(RND.nextInt(1296), 36);
             boolean gif = isGif(part);
             int[] wh = size(c);
-            Bitmap still = decode(part, wh[0], wh[1]);
-            // an iPhone's HEIC photo: Android reads those from 9 on; before that, say what to change
-            if (still == null) throw new Unsupported(c.getString(isHeif(part) ? R.string.heic_needs_android_9 : R.string.not_a_photo_the_tv_can_read));
             File out = new File(dir(c), id + (gif ? ".gif" : ".jpg"));
-            Bitmap rotated = gif ? still : rotate(still, orientation(part));
-            if (rotated != still) still.recycle();
-            Bitmap shown = gif ? rotated : compose(rotated, wh[0], wh[1]);
-            if (shown != rotated) rotated.recycle();
-            if (gif) {
-                if (!part.renameTo(out)) {
+            File thFile = thumb(c, id);
+            boolean committed = false;
+            int accentColor;
+            Bitmap still = null, rotated = null, shown = null, th = null, sample = null;
+            try {
+                try {
+                    still = decode(part, wh[0], wh[1]);
+                    // an iPhone's HEIC photo: Android reads those from 9 on; before that, say what to change
+                    if (still == null) throw new Unsupported(c.getString(isHeif(part) ? R.string.heic_needs_android_9 : R.string.not_a_photo_the_tv_can_read));
+                    rotated = gif ? still : rotate(still, orientation(part));
+                    if (rotated != still) {
+                        still.recycle();
+                    }
+                    still = null;
+                    shown = gif ? rotated : compose(rotated, wh[0], wh[1]);
+                    if (shown == null) throw new IOException("not enough memory");
+                    if (shown != rotated) {
+                        rotated.recycle();
+                    }
+                    rotated = null;
+                    if (gif) {
+                        if (!part.renameTo(out)) throw new IOException("couldn't keep the GIF");
+                    } else {
+                        save(shown, out, 90);
+                    }
+                    th = cover(shown, TW, TH);
+                    save(th, thFile, 82);
+                    th.recycle();
+                    th = null;
+                    sample = cover(shown, 96, 54);
+                    accentColor = AppRepo.colorOf(new BitmapDrawable(c.getResources(), sample)) & 0xFFFFFF;
+                    sample.recycle();
+                    sample = null;
                     shown.recycle();
-                    throw new IOException("couldn't keep the GIF");
+                    shown = null;
+                } catch (OutOfMemoryError e) {
+                    Trouble.caught("photo (upload memory)", e);
+                    throw new IOException("not enough memory", e);
+                } finally {
+                    if (sample != null && !sample.isRecycled()) sample.recycle();
+                    if (th != null && !th.isRecycled()) th.recycle();
+                    if (shown != null && !shown.isRecycled()) shown.recycle();
+                    if (rotated != null && !rotated.isRecycled()) rotated.recycle();
+                    if (still != null && !still.isRecycled()) still.recycle();
                 }
-            } else {
-                save(shown, out, 90);
+                JSONObject e = new JSONObject();
+                e.put("id", id);
+                e.put("kind", "mine");
+                e.put("gif", gif);
+                e.put("file", out.getName());
+                e.put("path", out.getAbsolutePath());
+                e.put("day", Daily.today());
+                e.put("added", System.currentTimeMillis());
+                e.put("place", headline(title, name));
+                e.put("region", c.getString(gif ? R.string.your_gif : R.string.your_photo) + " · " + Words.date("d MMMM", System.currentTimeMillis()));
+                e.put("line", "");
+                e.put("mood", "day");
+                e.put("accent", String.format(Locale.ROOT, "#%06X", accentColor));
+                synchronized (LOCK) {
+                    JSONArray index = readIndex(c), next = new JSONArray().put(e);
+                    // two uploads arriving together: the second finds no room after all
+                    if (index.length() >= keep) {
+                        forget(c, e);
+                        throw new Full(c.getString(R.string.the_tv_keeps_n_remove_some, keep));
+                    }
+                    for (int i = 0; i < index.length(); i++) {
+                        JSONObject item = index.optJSONObject(i);
+                        if (item != null) next.put(item);
+                    }
+                    write(c, next);
+                    committed = true;
+                }
+                return e;
+            } finally {
+                if (!committed) {
+                    //noinspection ResultOfMethodCallIgnored
+                    out.delete();
+                    //noinspection ResultOfMethodCallIgnored
+                    thFile.delete();
+                }
             }
-            Bitmap th = cover(shown, TW, TH);
-            save(th, thumb(c, id), 82);
-            th.recycle();
-            Bitmap sample = cover(shown, 96, 54);
-            int accentColor = AppRepo.colorOf(new BitmapDrawable(c.getResources(), sample)) & 0xFFFFFF;
-            sample.recycle();
-            shown.recycle();
-            JSONObject e = new JSONObject();
-            e.put("id", id);
-            e.put("kind", "mine");
-            e.put("gif", gif);
-            e.put("file", out.getName());
-            e.put("path", out.getAbsolutePath());
-            e.put("day", Daily.today());
-            e.put("added", System.currentTimeMillis());
-            e.put("place", headline(title, name));
-            e.put("region", c.getString(gif ? R.string.your_gif : R.string.your_photo) + " · " + Words.date("d MMMM", System.currentTimeMillis()));
-            e.put("line", "");
-            e.put("mood", "day");
-            e.put("accent", String.format(Locale.ROOT, "#%06X", accentColor));
-            synchronized (LOCK) {
-                JSONArray index = readIndex(c), next = new JSONArray().put(e);
-                // two uploads arriving together: the second finds no room after all
-                if (index.length() >= keep) {
-                    forget(c, e);
-                    throw new Full(c.getString(R.string.the_tv_keeps_n_remove_some, keep));
-                }
-                for (int i = 0; i < index.length(); i++) {
-                    JSONObject item = index.optJSONObject(i);
-                    if (item != null) next.put(item);
-                }
-                write(c, next);
-            }
-            return e;
         } catch (JSONException e) {
             throw new IOException(e);
         } finally {
@@ -322,20 +353,31 @@ final class Mine {
         return brand.startsWith("hei") || brand.startsWith("hev") || brand.equals("mif1") || brand.equals("msf1");
     }
 
+    /** Sample power-of-two factor capping extreme panoramas and huge photos to a safe pixel budget. */
+    static int sampleFor(int outW, int outH, int W, int H) {
+        int lo = Math.min(outW, outH), hi = Math.max(outW, outH), sample = 1;
+        long maxPixels = Math.max(4_000_000L, (long) W * H * 2L);
+        int maxDim = Math.max(4096, Math.max(W, H) * 2);
+        while (hi / (sample * 2) >= W && lo / (sample * 2) >= H) sample *= 2;
+        while (((long) (outW / sample) * (outH / sample) > maxPixels || hi / sample > maxDim)
+                && (outW / (sample * 2) >= 1 && outH / (sample * 2) >= 1)) {
+            sample *= 2;
+        }
+        return sample;
+    }
+
     /** Decoded no larger than it needs to be to fill the TV (a GIF gives its first frame). */
-    private static Bitmap decode(File f, int W, int H) {
+    private static Bitmap decode(File f, int W, int H) throws IOException {
         BitmapFactory.Options o = new BitmapFactory.Options();
         o.inJustDecodeBounds = true;
         BitmapFactory.decodeFile(f.getPath(), o);
         if (o.outWidth <= 0 || o.outHeight <= 0) return null;
-        int lo = Math.min(o.outWidth, o.outHeight), hi = Math.max(o.outWidth, o.outHeight), sample = 1;
-        while (hi / (sample * 2) >= W && lo / (sample * 2) >= H) sample *= 2;
         o.inJustDecodeBounds = false;
-        o.inSampleSize = sample;
+        o.inSampleSize = sampleFor(o.outWidth, o.outHeight, W, H);
         try {
             return BitmapFactory.decodeFile(f.getPath(), o);
         } catch (OutOfMemoryError e) {
-            return null;
+            throw new IOException("not enough memory", e);
         }
     }
 
@@ -359,13 +401,18 @@ final class Mine {
 
     /** {@code b} turned the way its camera said it was held ({@code orientation}, an Exif value); {@code b} itself when it's upright. */
     static Bitmap rotate(Bitmap b, int orientation) {
+        if (b == null) return null;
         int deg = orientation == ExifInterface.ORIENTATION_ROTATE_90 ? 90
                 : orientation == ExifInterface.ORIENTATION_ROTATE_180 ? 180
                 : orientation == ExifInterface.ORIENTATION_ROTATE_270 ? 270 : 0;
         if (deg == 0) return b;
         Matrix m = new Matrix();
         m.setRotate(deg);
-        return Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true);
+        try {
+            return Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true);
+        } catch (OutOfMemoryError e) {
+            return b;
+        }
     }
 
     /**
@@ -373,41 +420,53 @@ final class Mine {
      * shadow, on a blurred and dimmed copy of itself, the way photos are framed on Apple TV.
      */
     private static Bitmap compose(Bitmap b, int W, int H) {
-        float aspect = b.getWidth() / (float) b.getHeight();
-        if (aspect >= 1.45f) return cover(b, W, H);
-        Bitmap out = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
-        Canvas cv = new Canvas(out);
-        Paint p = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
-        Bitmap cov = cover(b, 384, 216);
-        Bitmap bg = Backdrop.blur(cov);
-        if (cov != bg) cov.recycle();
-        p.setColorFilter(new LightingColorFilter(0x7A7A7A, 0));
-        Matrix m = new Matrix();
-        m.setScale(W / (float) bg.getWidth(), H / (float) bg.getHeight());
-        cv.drawBitmap(bg, m, p);
-        bg.recycle();
-        p.setColorFilter(null);
+        Bitmap out = null, cov = null, bg = null;
+        try {
+            float aspect = b.getWidth() / (float) b.getHeight();
+            if (aspect >= 1.45f) return cover(b, W, H);
+            out = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
+            Canvas cv = new Canvas(out);
+            Paint p = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+            cov = cover(b, 384, 216);
+            bg = Backdrop.blur(cov);
+            if (cov != bg) {
+                cov.recycle();
+                cov = null;
+            }
+            p.setColorFilter(new LightingColorFilter(0x7A7A7A, 0));
+            Matrix m = new Matrix();
+            m.setScale(W / (float) bg.getWidth(), H / (float) bg.getHeight());
+            cv.drawBitmap(bg, m, p);
+            bg.recycle();
+            bg = null;
+            p.setColorFilter(null);
 
-        // small enough that the backdrop's slow zoom never crops it
-        float fh = H * 0.8f, fw = fh * aspect;
-        if (fw > W * 0.86f) {
-            fw = W * 0.86f;
-            fh = fw / aspect;
+            // small enough that the backdrop's slow zoom never crops it
+            float fh = H * 0.8f, fw = fh * aspect;
+            if (fw > W * 0.86f) {
+                fw = W * 0.86f;
+                fh = fw / aspect;
+            }
+            RectF r = new RectF((W - fw) / 2f, (H - fh) / 2f, (W + fw) / 2f, (H + fh) / 2f);
+            float radius = 22f;
+            Paint shadow = new Paint(Paint.ANTI_ALIAS_FLAG);
+            shadow.setColor(0x73000000);
+            shadow.setMaskFilter(new BlurMaskFilter(36f, BlurMaskFilter.Blur.NORMAL));
+            cv.drawRoundRect(r.left, r.top + 14f, r.right, r.bottom + 14f, radius, radius, shadow);
+            BitmapShader sh = new BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+            Matrix sm = new Matrix();
+            sm.setScale(fw / b.getWidth(), fh / b.getHeight());
+            sm.postTranslate(r.left, r.top);
+            sh.setLocalMatrix(sm);
+            p.setShader(sh);
+            cv.drawRoundRect(r, radius, radius, p);
+            return out;
+        } catch (OutOfMemoryError e) {
+            if (bg != null && !bg.isRecycled()) bg.recycle();
+            if (cov != null && !cov.isRecycled()) cov.recycle();
+            if (out != null && !out.isRecycled()) out.recycle();
+            return null;
         }
-        RectF r = new RectF((W - fw) / 2f, (H - fh) / 2f, (W + fw) / 2f, (H + fh) / 2f);
-        float radius = 22f;
-        Paint shadow = new Paint(Paint.ANTI_ALIAS_FLAG);
-        shadow.setColor(0x73000000);
-        shadow.setMaskFilter(new BlurMaskFilter(36f, BlurMaskFilter.Blur.NORMAL));
-        cv.drawRoundRect(r.left, r.top + 14f, r.right, r.bottom + 14f, radius, radius, shadow);
-        BitmapShader sh = new BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-        Matrix sm = new Matrix();
-        sm.setScale(fw / b.getWidth(), fh / b.getHeight());
-        sm.postTranslate(r.left, r.top);
-        sh.setLocalMatrix(sm);
-        p.setShader(sh);
-        cv.drawRoundRect(r, radius, radius, p);
-        return out;
     }
 
     private static Bitmap cover(Bitmap b, int w, int h) {

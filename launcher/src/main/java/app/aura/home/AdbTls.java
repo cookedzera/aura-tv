@@ -29,6 +29,7 @@ import java.util.Locale;
 import java.util.TimeZone;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.crypto.Cipher;
@@ -66,19 +67,22 @@ final class AdbTls {
         NsdManager nsd = (NsdManager) c.getSystemService(Context.NSD_SERVICE);
         if (nsd == null) return null;
         final AtomicReference<InetSocketAddress> found = new AtomicReference<>();
-        final CountDownLatch done = new CountDownLatch(1);
+        final AtomicBoolean done = new AtomicBoolean();
+        final CountDownLatch latch = new CountDownLatch(1);
         // Android 11 allows only one active resolveService at a time (FAILURE_ALREADY_ACTIVE)
         final java.util.ArrayDeque<NsdServiceInfo> queue = new java.util.ArrayDeque<>();
         final boolean[] busy = {false};
         NsdManager.DiscoveryListener l = new NsdManager.DiscoveryListener() {
             @Override
             public void onServiceFound(NsdServiceInfo info) {
+                if (done.get()) return;
                 synchronized (queue) {
+                    if (done.get()) return;
                     queue.add(info);
                     if (busy[0]) return;
                     busy[0] = true;
                 }
-                resolveNext(nsd, queue, busy, found, done);
+                resolveNext(nsd, queue, busy, found, done, latch);
             }
 
             @Override
@@ -95,7 +99,8 @@ final class AdbTls {
 
             @Override
             public void onStartDiscoveryFailed(String t, int error) {
-                done.countDown();
+                done.set(true);
+                latch.countDown();
             }
 
             @Override
@@ -104,9 +109,12 @@ final class AdbTls {
         };
         try {
             nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, l);
-            done.await(ms, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException | RuntimeException ignored) {
+            latch.await(ms, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (RuntimeException ignored) {
         } finally {
+            done.set(true);
             synchronized (queue) {
                 queue.clear();
             }
@@ -119,10 +127,10 @@ final class AdbTls {
     }
 
     private static void resolveNext(NsdManager nsd, java.util.ArrayDeque<NsdServiceInfo> queue, boolean[] busy,
-                                    AtomicReference<InetSocketAddress> found, CountDownLatch done) {
+                                    AtomicReference<InetSocketAddress> found, AtomicBoolean done, CountDownLatch latch) {
         final NsdServiceInfo next;
         synchronized (queue) {
-            if (found.get() != null || queue.isEmpty()) {
+            if (done.get() || found.get() != null || queue.isEmpty()) {
                 busy[0] = false;
                 return;
             }
@@ -133,20 +141,23 @@ final class AdbTls {
             nsd.resolveService(next, new NsdManager.ResolveListener() {
                 @Override
                 public void onResolveFailed(NsdServiceInfo i, int error) {
-                    resolveNext(nsd, queue, busy, found, done);
+                    resolveNext(nsd, queue, busy, found, done, latch);
                 }
 
                 @Override
                 public void onServiceResolved(NsdServiceInfo i) {
-                    if (ownHost(i.getHost())) {
-                        found.compareAndSet(null, new InetSocketAddress(i.getHost(), i.getPort()));
-                        done.countDown();
+                    int port = i.getPort();
+                    if (!done.get() && port > 0 && port <= 65535 && ownHost(i.getHost())) {
+                        if (found.compareAndSet(null, new InetSocketAddress(i.getHost(), port))) {
+                            done.set(true);
+                            latch.countDown();
+                        }
                     }
-                    resolveNext(nsd, queue, busy, found, done);
+                    resolveNext(nsd, queue, busy, found, done, latch);
                 }
             });
         } catch (RuntimeException e) {
-            resolveNext(nsd, queue, busy, found, done);
+            resolveNext(nsd, queue, busy, found, done, latch);
         }
     }
 
@@ -325,6 +336,7 @@ final class AdbTls {
         try (SSLSocket s = tls) {
             // the password is the code, bound to this very TLS session
             byte[] ekm = keyingMaterial(s, "adb-label\0", 64);
+            if (ekm == null) throw new IOException("TLS EKM unavailable");
             byte[] codeBytes = code.getBytes(StandardCharsets.US_ASCII), pw = Arrays.copyOf(codeBytes, codeBytes.length + ekm.length);
             System.arraycopy(ekm, 0, pw, codeBytes.length, ekm.length);
             Spake2 spake = new Spake2(true, CLIENT, SERVER, pw, new SecureRandom());

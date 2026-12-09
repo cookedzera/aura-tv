@@ -12,6 +12,7 @@ import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -19,6 +20,7 @@ import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.GraphicsMode;
 import org.robolectric.annotation.LooperMode;
@@ -47,6 +49,24 @@ import java.util.concurrent.TimeUnit;
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class WatchTest {
     private Context c;
+    private final java.util.List<ActivityController<HomeActivity>> started = new java.util.ArrayList<>();
+
+    private HomeActivity startHome() {
+        ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        started.add(ac);
+        return ac.get();
+    }
+
+    @After
+    public void tearDown() {
+        for (ActivityController<HomeActivity> ac : started) {
+            try {
+                ac.pause().stop().destroy();
+            } catch (Throwable ignored) {
+            }
+        }
+        started.clear();
+    }
 
     private static void run(long ms) {
         for (long t = 0; t < ms; t += 16) ShadowLooper.idleMainLooper(16, TimeUnit.MILLISECONDS);
@@ -193,7 +213,7 @@ public class WatchTest {
     @Test
     public void aShelfKeptOnTheTvShowsAndThePosterInFocusSaysWhatItIs() throws Exception {
         keep("any", 9);
-        HomeActivity a = Robolectric.buildActivity(HomeActivity.class).setup().get();
+        HomeActivity a = startHome();
         run(1500);
         final Intent[] opened = new Intent[1];
         WatchScreen pane = new WatchScreen(a, (intent, from) -> opened[0] = intent);
@@ -304,7 +324,7 @@ public class WatchTest {
     public void aGenreComeBackToIsShownAgainWithoutOk() throws Exception {
         keep("any", 3);
         keep("action", 3);
-        HomeActivity a = Robolectric.buildActivity(HomeActivity.class).setup().get();
+        HomeActivity a = startHome();
         run(1500);
         WatchScreen pane = new WatchScreen(a, (intent, from) -> { });
         a.addContentView(pane, new FrameLayout.LayoutParams(1920, 1080));
@@ -338,7 +358,7 @@ public class WatchTest {
     public void inBetaItIsOffUntilAskedFor() throws Exception {
         Prefs.of(c).edit().remove(Prefs.WATCH).commit();
         Assert.assertFalse(Prefs.watch(c));
-        HomeActivity a = Robolectric.buildActivity(HomeActivity.class).setup().get();
+        HomeActivity a = startHome();
         run(1500);
         Assert.assertEquals("no tile on a TV that hasn't switched it on", -1, tileAt(a));
     }
@@ -359,7 +379,7 @@ public class WatchTest {
     @Test
     public void watchIsATileThatLeavesNothingBehindAndGoesWhenSwitchedOff() throws Exception {
         keep("any", 4);
-        HomeActivity a = Robolectric.buildActivity(HomeActivity.class).setup().get();
+        HomeActivity a = startHome();
         run(1500);
         // there from the start as a tile and nothing more: its screen isn't made until it's opened
         Assert.assertTrue(Prefs.watch(c));

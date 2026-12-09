@@ -7,6 +7,7 @@ import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.text.TextUtils;
 import android.text.format.DateFormat;
 import android.text.format.DateUtils;
 import android.view.Gravity;
@@ -17,6 +18,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.text.DateFormatSymbols;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.Locale;
@@ -32,10 +34,12 @@ final class WeatherSheet extends FrameLayout {
     private final Activity act;
     private final LinearLayout body;
     private final TextView city, temp, condition, range, details, rise, set, daylight, note;
+    private final Pad enableBtn;
     private final ImageView icon;
     private final SkyArc arc;
     private final LinearLayout nowBlock, hours, days, hoursBlock, daysBlock;
     private final GlassFrame.Way way;
+    Runnable onEnableWeather;
     /** Fading out: still visible for a moment, but no longer open (the home screen mustn't hide behind it). */
     private boolean closing;
     private final Runnable gone = () -> {
@@ -52,6 +56,8 @@ final class WeatherSheet extends FrameLayout {
         setContentDescription(a.getString(R.string.weather));
         GlassFrame veil = new GlassFrame(a, b, 0, 0.62f);
         veil.edgeLight = false;
+        veil.setOnClickListener(v -> close());
+        veil.setFocusable(false);
         addView(veil, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         body = new LinearLayout(a);
@@ -71,6 +77,7 @@ final class WeatherSheet extends FrameLayout {
         icon.setColorFilter(0xFFFFFFFF);
         big.addView(icon, new LinearLayout.LayoutParams(Ui.dp(46), Ui.dp(46)));
         temp = Ui.text(a, 60, Ui.lightFace, 0xFFFFFFFF);
+        Ui.tabular(temp);
         temp.setIncludeFontPadding(true);
         temp.setLetterSpacing(-0.04f);
         big.addView(temp, lp(14, 0));
@@ -83,12 +90,25 @@ final class WeatherSheet extends FrameLayout {
         big.addView(side, lp(18, 0));
         nowBlock.addView(big, lp(0, 6));
         details = Ui.text(a, 11.5f, Ui.medium, 0x99FFFFFF);
+        details.setSingleLine(false);
+        details.setMaxLines(2);
+        details.setEllipsize(TextUtils.TruncateAt.END);
         nowBlock.addView(details, lp(0, 4));
         left.addView(nowBlock);
         note = Ui.text(a, 13, Ui.medium, 0xB3FFFFFF);
         note.setSingleLine(false);
         note.setVisibility(GONE);
         left.addView(note, lp(0, 10));
+        enableBtn = new Pad(a, b, 18, 0.36f);
+        enableBtn.frost = 0.14f;
+        enableBtn.setPadding(Ui.dp(18), Ui.dp(8), Ui.dp(18), Ui.dp(8));
+        TextView enableLbl = Ui.text(a, 12.5f, Ui.semibold, 0xFFFFFFFF);
+        enableLbl.setText(R.string.turn_on_weather);
+        enableBtn.addView(enableLbl, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        enableBtn.tint(enableLbl, 1f);
+        enableBtn.onClick = this::triggerEnable;
+        enableBtn.setVisibility(GONE);
+        left.addView(enableBtn, lp(0, 14));
 
         left.addView(heading(a, act.getString(R.string.sun)), lp(0, 26));
         arc = new SkyArc(a);
@@ -115,31 +135,41 @@ final class WeatherSheet extends FrameLayout {
         LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         hl.topMargin = Ui.dp(26);
         left.addView(hoursBlock, hl);
-        body.addView(left, new LinearLayout.LayoutParams(Ui.dp(LEFT_W), ViewGroup.LayoutParams.WRAP_CONTENT));
+        int leftW = Ui.isCompact() ? Math.min(LEFT_W, Ui.clampW(LEFT_W)) : LEFT_W;
+        int rightW = Ui.isCompact() ? Math.min(RIGHT_W, Math.max(220, Ui.clampW(RIGHT_W) - 40)) : RIGHT_W;
+        int divGap = Ui.isCompact() ? 20 : 40;
+        body.addView(left, new LinearLayout.LayoutParams(Ui.dp(leftW), ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // ---- right: the week
         daysBlock = new LinearLayout(a);
         daysBlock.setOrientation(LinearLayout.VERTICAL);
         View rule = Ui.rule(a, 0x1FFFFFFF);
         LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(Ui.hair(), ViewGroup.LayoutParams.MATCH_PARENT);
-        rl.leftMargin = Ui.dp(44);
-        rl.rightMargin = Ui.dp(40);
+        rl.leftMargin = Ui.dp(divGap + 4);
+        rl.rightMargin = Ui.dp(divGap);
         daysBlock.addView(heading(a, act.getString(R.string.n_7_day_forecast)));
         days = new LinearLayout(a);
         days.setOrientation(LinearLayout.VERTICAL);
         daysBlock.addView(days, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout right = new LinearLayout(a);
         right.addView(rule, rl);
-        right.addView(daysBlock, new LinearLayout.LayoutParams(Ui.dp(RIGHT_W), ViewGroup.LayoutParams.WRAP_CONTENT));
+        right.addView(daysBlock, new LinearLayout.LayoutParams(Ui.dp(rightW), ViewGroup.LayoutParams.WRAP_CONTENT));
         body.addView(right, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
         addView(body, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        TextView closeHint = Ui.text(a, 10.5f, Ui.medium, 0x80FFFFFF);
+        closeHint.setText(R.string.weather_close_hint);
+        closeHint.setGravity(Gravity.CENTER_HORIZONTAL);
+        LayoutParams chl = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        chl.bottomMargin = Ui.dp(24);
+        addView(closeHint, chl);
         // the glass fades, the forecast rises 16 dp into place (HIGH from a touch smaller)
         way = new GlassFrame.Way(body, p -> {
             setAlpha(Ui.clamp(p, 0f, 1f));
-            float s = Ui.light ? 1f : 0.96f + 0.04f * p;
+            boolean calm = Ui.calm();
+            float s = calm ? 1f : 0.96f + 0.04f * p;
             body.setScaleX(s);
             body.setScaleY(s);
-            body.setTranslationY(Ui.dpf(16) * (1f - p));
+            body.setTranslationY(calm ? 0f : Ui.dpf(16) * (1f - p));
         });
     }
 
@@ -153,12 +183,21 @@ final class WeatherSheet extends FrameLayout {
         return getVisibility() == VISIBLE && !closing;
     }
 
+    boolean hasEnableAction() {
+        return enableBtn.getVisibility() == VISIBLE && onEnableWeather != null;
+    }
+
+    void triggerEnable() {
+        if (onEnableWeather != null) onEnableWeather.run();
+    }
+
     void open(boolean weatherOn) {
         closing = false;
         show(weatherOn);
         setVisibility(VISIBLE);
         way.in(Ui.LOW_SHEET_IN, null);
-        requestFocus();
+        if (hasEnableAction()) enableBtn.requestFocus();
+        else requestFocus();
         announceForAccessibility(getContentDescription());
     }
 
@@ -166,6 +205,12 @@ final class WeatherSheet extends FrameLayout {
         if (!isOpen()) return;
         closing = true;
         way.out(gone);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        way.jump(0f);
+        super.onDetachedFromWindow();
     }
 
     /** Fills it from the last reading; called again when a fresher one arrives while it's open. */
@@ -185,31 +230,43 @@ final class WeatherSheet extends FrameLayout {
         note.setVisibility(w == null ? VISIBLE : GONE);
         note.setText(weatherOn ? act.getString(R.string.the_weather_shows_here_once)
                 : act.getString(R.string.weather_is_switched_off_settings));
+        enableBtn.setVisibility(!weatherOn && onEnableWeather != null ? VISIBLE : GONE);
         if (w == null) return;
 
+        Context ctx = getContext();
+        boolean cachedF = Weather.cachedFahrenheit(ctx), wantF = Weather.fahrenheit(ctx);
+        int nowTemp = w.temp;
         String unit = "°";
         icon.setImageResource(w.icon());
-        temp.setText(w.temp + unit);
+        temp.setText(nowTemp + unit);
         condition.setText(w.condition());
         Weather.Day today = f != null && !f.days.isEmpty() ? f.days.get(0) : null;
-        range.setText(today != null ? act.getString(R.string.high_low, today.max + unit, today.min + unit) : "");
+        range.setText(today != null ? act.getString(R.string.high_low,
+                convertTemp(today.max, cachedF, wantF) + unit,
+                convertTemp(today.min, cachedF, wantF) + unit) : "");
         StringBuilder d = new StringBuilder();
-        if (f != null && f.feels != Integer.MIN_VALUE) d.append(act.getString(R.string.feels_like, f.feels + unit));
+        if (f != null && f.feels != Integer.MIN_VALUE) d.append(act.getString(R.string.feels_like, convertTemp(f.feels, cachedF, wantF) + unit));
         if (f != null && f.humidity >= 0) d.append(d.length() > 0 ? "  ·  " : "").append(act.getString(R.string.humidity, f.humidity));
-        if (f != null && f.wind >= 0) d.append(d.length() > 0 ? "  ·  " : "").append(act.getString(R.string.wind, f.wind + (Weather.fahrenheit(getContext()) ? " mph" : " km/h")));
+        if (f != null && f.wind >= 0) d.append(d.length() > 0 ? "  ·  " : "").append(act.getString(R.string.wind,
+                convertWind(f.wind, cachedF, wantF) + (wantF ? " mph" : " km/h")));
         details.setText(d);
         details.setVisibility(d.length() > 0 ? VISIBLE : GONE);
         if (f == null) return;
 
         hours.removeAllViews();
+        boolean is24 = DateFormat.is24HourFormat(act);
+        String[] amPm = is24 ? null : DateFormatSymbols.getInstance().getAmPmStrings();
+        Calendar cal = Calendar.getInstance();
         for (int i = 0; i < f.hours.size() && i < HOURS; i++) {
             Weather.Hour h = f.hours.get(i);
             LinearLayout c = new LinearLayout(act);
             c.setOrientation(LinearLayout.VERTICAL);
             c.setGravity(Gravity.CENTER_HORIZONTAL);
             TextView t = Ui.text(act, 10.5f, Ui.semibold, i == 0 ? 0xFFFFFFFF : 0x99FFFFFF);
-            t.setText(i == 0 ? act.getString(R.string.now) : hour(h.time));
-            c.addView(t);
+            t.setText(i == 0 ? act.getString(R.string.now) : hour(h.time, cal, is24, amPm));
+            t.setGravity(Gravity.CENTER_HORIZONTAL);
+            Ui.shrinkToWidth(t, 8.5f);
+            c.addView(t, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             // "Now" is the reading itself, so it never disagrees with the large one above
             ImageView iv = ControlCenter.icon(act, i == 0 ? w.icon() : Weather.icon(h.code, h.day));
             iv.setColorFilter(0xFFFFFFFF);
@@ -220,7 +277,8 @@ final class WeatherSheet extends FrameLayout {
             rain.setText(h.rain >= 20 ? h.rain + "%" : "");
             c.addView(rain, lp(0, 3));
             TextView v = Ui.text(act, 14, Ui.semibold, 0xFFFFFFFF);
-            v.setText((i == 0 ? w.temp : h.temp) + unit);
+            Ui.tabular(v);
+            v.setText((i == 0 ? nowTemp : convertTemp(h.temp, cachedF, wantF)) + unit);
             c.addView(v, lp(0, 3));
             hours.addView(c, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
@@ -228,16 +286,18 @@ final class WeatherSheet extends FrameLayout {
         // the week's coldest and warmest set the scale every day's bar is drawn on
         int lo = Integer.MAX_VALUE, hi = Integer.MIN_VALUE;
         for (Weather.Day day : f.days) {
-            lo = Math.min(lo, day.min);
-            hi = Math.max(hi, day.max);
+            lo = Math.min(lo, convertTemp(day.min, cachedF, wantF));
+            hi = Math.max(hi, convertTemp(day.max, cachedF, wantF));
         }
         days.removeAllViews();
         for (int i = 0; i < f.days.size(); i++) {
             Weather.Day day = f.days.get(i);
+            int dMin = convertTemp(day.min, cachedF, wantF), dMax = convertTemp(day.max, cachedF, wantF);
             LinearLayout r = new LinearLayout(act);
             r.setGravity(Gravity.CENTER_VERTICAL);
             TextView name = Ui.text(act, 14, i == 0 ? Ui.bold : Ui.medium, 0xFFFFFFFF);
-            name.setText(i == 0 ? act.getString(R.string.today) : DateUtils.formatDateTime(act, day.date, DateUtils.FORMAT_SHOW_WEEKDAY | DateUtils.FORMAT_ABBREV_WEEKDAY));
+            name.setText(i == 0 && DateUtils.isToday(day.date) ? act.getString(R.string.today) : DateUtils.formatDateTime(act, day.date, DateUtils.FORMAT_SHOW_WEEKDAY | DateUtils.FORMAT_ABBREV_WEEKDAY));
+            Ui.shrinkToWidth(name, 11f);
             r.addView(name, new LinearLayout.LayoutParams(Ui.dp(62), ViewGroup.LayoutParams.WRAP_CONTENT));
             LinearLayout sky = new LinearLayout(act);
             sky.setOrientation(LinearLayout.VERTICAL);
@@ -252,16 +312,18 @@ final class WeatherSheet extends FrameLayout {
             }
             r.addView(sky, new LinearLayout.LayoutParams(Ui.dp(44), ViewGroup.LayoutParams.WRAP_CONTENT));
             TextView min = Ui.text(act, 13, Ui.medium, 0x80FFFFFF);
+            Ui.tabular(min);
             min.setGravity(Gravity.END);
-            min.setText(day.min + unit);
+            min.setText(dMin + unit);
             r.addView(min, new LinearLayout.LayoutParams(Ui.dp(42), ViewGroup.LayoutParams.WRAP_CONTENT));
-            Range bar = new Range(act, lo, hi, day.min, day.max, i == 0 ? w.temp : Integer.MIN_VALUE);
+            Range bar = new Range(act, lo, hi, dMin, dMax, i == 0 ? nowTemp : Integer.MIN_VALUE);
             LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(0, Ui.dp(14), 1f);
             bl.leftMargin = Ui.dp(12);
             bl.rightMargin = Ui.dp(12);
             r.addView(bar, bl);
             TextView max = Ui.text(act, 13, Ui.semibold, 0xFFFFFFFF);
-            max.setText(day.max + unit);
+            Ui.tabular(max);
+            max.setText(dMax + unit);
             r.addView(max, new LinearLayout.LayoutParams(Ui.dp(38), ViewGroup.LayoutParams.WRAP_CONTENT));
             LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(43));
             if (i > 0) {
@@ -270,6 +332,16 @@ final class WeatherSheet extends FrameLayout {
             }
             days.addView(r, rp);
         }
+    }
+
+    private static int convertTemp(int t, boolean fromF, boolean toF) {
+        if (fromF == toF) return t;
+        return toF ? (int) Math.round(t * 9.0 / 5.0 + 32.0) : (int) Math.round((t - 32.0) * 5.0 / 9.0);
+    }
+
+    private static int convertWind(int v, boolean fromF, boolean toF) {
+        if (fromF == toF) return v;
+        return toF ? (int) Math.round(v / 1.609344) : (int) Math.round(v * 1.609344);
     }
 
     /** Today's sunrise and sunset, the sun between them, and how long the day is. */
@@ -285,14 +357,14 @@ final class WeatherSheet extends FrameLayout {
         set.setText(s > 0 ? tf.format(new Date(s)).toUpperCase(Locale.getDefault()) + "  ↓" : "");
         long len = s > r && r > 0 ? (s - r) / 60_000 : -1;
         daylight.setText(len > 0 ? act.getString(R.string.duration_of_daylight, Words.get(R.string.duration_h_min, len / 60, len % 60)) : "");
+        Ui.shrinkToWidth(daylight, 9f);
     }
 
-    private String hour(long t) {
-        Calendar c = Calendar.getInstance();
+    private static String hour(long t, Calendar c, boolean is24, String[] amPm) {
         c.setTimeInMillis(t);
-        if (DateFormat.is24HourFormat(act)) return String.format(Locale.getDefault(), "%02d", c.get(Calendar.HOUR_OF_DAY));
+        if (is24) return String.format(Locale.getDefault(), "%02d", c.get(Calendar.HOUR_OF_DAY));
         int h = c.get(Calendar.HOUR);
-        return (h == 0 ? 12 : h) + " " + new java.text.DateFormatSymbols().getAmPmStrings()[c.get(Calendar.AM_PM)];
+        return (h == 0 ? 12 : h) + " " + amPm[c.get(Calendar.AM_PM)];
     }
 
     private static TextView heading(Context c, String s) {
@@ -314,7 +386,7 @@ final class WeatherSheet extends FrameLayout {
     /** One day's low to high, placed on the week's scale and coloured cool to warm; today marks where it is now. */
     private static final class Range extends View {
         private final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG), fill = new Paint(Paint.ANTI_ALIAS_FLAG),
-                dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+                halo = new Paint(Paint.ANTI_ALIAS_FLAG), dot = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF r = new RectF();
         private final int lo, hi, min, max, now;
 
@@ -326,9 +398,8 @@ final class WeatherSheet extends FrameLayout {
             this.max = max;
             this.now = now;
             track.setColor(0x1FFFFFFF);
+            halo.setColor(0x44000000);
             dot.setColor(0xFFFFFFFF);
-            dot.setShadowLayer(Ui.dpf(3), 0, 0, 0x80000000);
-            if (now != Integer.MIN_VALUE) setLayerType(LAYER_TYPE_SOFTWARE, null);
         }
 
         private float x(int t) {
@@ -348,7 +419,11 @@ final class WeatherSheet extends FrameLayout {
             c.drawRoundRect(r, rad, rad, track);
             r.set(x(min) - rad, cy - rad, x(max) + rad, cy + rad);
             c.drawRoundRect(r, rad, rad, fill);
-            if (now != Integer.MIN_VALUE) c.drawCircle(x(Math.max(min, Math.min(max, now))), cy, Ui.dpf(3.6f), dot);
+            if (now != Integer.MIN_VALUE) {
+                float cx = x(Math.max(min, Math.min(max, now))), dr = Ui.dpf(3.6f);
+                c.drawCircle(cx, cy, dr + Ui.dpf(1.5f), halo);
+                c.drawCircle(cx, cy, dr, dot);
+            }
         }
     }
 }

@@ -49,14 +49,20 @@ final class Trouble {
     private static final Map<String, Long> lastNoted = new HashMap<>();
     private static volatile Context app;
     /** How many problems the file holds, once read (what was only noted isn't counted): Settings asks on every redraw. */
-    private static volatile int known = -1, pendingCount;
+    private static volatile int known = -1, pendingCount, cachedCount = -1;
+    private static volatile boolean countLoading;
 
     private Trouble() { }
 
     /** First thing as the process starts (Aura's Application). */
     static void init(Context c) {
         app = c.getApplicationContext();
-        if (known < 0) new SafeThread(() -> count(app), "trouble-init").start();
+        if (cachedCount < 0) loadCountAsync(app);
+    }
+
+    /** Refreshes {@link #cachedCount} atomically from {@link #known} and {@link #pendingCount}. Under {@link #QUEUE}. */
+    private static void updateCount() {
+        if (known >= 0) cachedCount = Math.min(MAX_ENTRIES, known + pendingCount);
     }
 
     // ---- noting ------------------------------------------------------------------------------
@@ -123,7 +129,9 @@ final class Trouble {
             java.util.concurrent.ExecutorService s;
             synchronized (QUEUE) {
                 pending.add(entry);
+                while (pending.size() > MAX_ENTRIES) pending.remove(0);
                 pendingCount = problems(pending);
+                updateCount();
                 if (saver == null) saver = Compat.background("trouble", android.os.Process.THREAD_PRIORITY_BACKGROUND);
                 s = saver;
             }
@@ -134,11 +142,13 @@ final class Trouble {
     }
 
     private static void save(Context c, String entry, boolean queued) {
-        synchronized (QUEUE) {
-            // cleared (Settings → Problem reports) while it waited: it goes with the rest
-            if (queued && !pending.contains(entry)) return;
-        }
         synchronized (DISK) {
+            if (queued) {
+                synchronized (QUEUE) {
+                    // cleared (Settings → Problem reports) while it waited: it goes with the rest
+                    if (!pending.contains(entry)) return;
+                }
+            }
             try {
                 List<String> entries = saved(c);
                 // written at once (a crash, or off the main thread): any still waiting go first, in order,
@@ -161,20 +171,35 @@ final class Trouble {
                     for (String e : entries) all.append(all.length() > 0 ? SEP : "").append(e);
                 }
                 File f = file(c), part = new File(f.getPath() + ".part");
-                try (FileOutputStream out = new FileOutputStream(part)) {
-                    out.write(all.toString().getBytes(StandardCharsets.UTF_8));
-                    out.getFD().sync();
+                boolean moved = false;
+                try {
+                    try (FileOutputStream out = new FileOutputStream(part)) {
+                        out.write(all.toString().getBytes(StandardCharsets.UTF_8));
+                        out.getFD().sync();
+                    }
+                    // Android's rename replaces the old file; a desktop JVM's (the unit tests on Windows) won't
+                    moved = part.renameTo(f) || (f.delete() && part.renameTo(f));
+                } finally {
+                    if (!moved) //noinspection ResultOfMethodCallIgnored
+                        part.delete();
                 }
-                // Android's rename replaces the old file; a desktop JVM's (the unit tests on Windows) won't
-                if (!part.renameTo(f) && (!f.delete() || !part.renameTo(f))) part.delete();
                 synchronized (QUEUE) {
                     // off the waiting list and onto the count in one step, so a reader between the
                     // two never sees the entry in neither (or both)
                     if (!queued || pending.remove(entry)) known = problems(entries);
                     pendingCount = problems(pending);
+                    updateCount();
                 }
             } catch (Throwable ignored) {
-                // nothing more can be done about a problem with the problem log
+                // nothing more can be done about a problem with the problem log; drop failed queued entry so pending stays bounded
+                if (queued) {
+                    synchronized (QUEUE) {
+                        pending.remove(entry);
+                        while (pending.size() > MAX_ENTRIES) pending.remove(0);
+                        pendingCount = problems(pending);
+                        updateCount();
+                    }
+                }
             }
         }
     }
@@ -240,7 +265,7 @@ final class Trouble {
         int at = entry.indexOf("  ");
         if (at < 0) return true;
         String rest = entry.substring(at + 2);
-        if (rest.startsWith("FOCUS  ") || rest.startsWith("PHONE LINK  ")) return false;
+        if (rest.startsWith("FOCUS  ") || rest.startsWith("PHONE LINK  ") || rest.startsWith(TV_BUSY + "  ")) return false;
         if (!rest.startsWith("INSTALLER  ")) return true;
         int nl = rest.indexOf('\n');
         String said = nl < 0 ? "" : rest.substring(nl + 1);
@@ -331,17 +356,45 @@ final class Trouble {
         }
     }
 
-    /** How many problems are kept: Settings shows it. */
+    /** How many problems are kept: Settings shows it. Never blocks the main thread on disk I/O. */
     static int count(Context c) {
-        synchronized (QUEUE) {
-            if (known >= 0) return Math.min(MAX_ENTRIES, known + pendingCount);
+        int n = cachedCount;
+        if (n >= 0) return n;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            loadCountAsync(c);
+            return Math.min(MAX_ENTRIES, pendingCount);
         }
         synchronized (DISK) {
-            if (known < 0) known = problems(saved(c));
-            synchronized (QUEUE) {
-                return Math.min(MAX_ENTRIES, known + pendingCount);
+            if (known < 0) {
+                int fromDisk = problems(saved(c));
+                synchronized (QUEUE) {
+                    if (known < 0) known = fromDisk;
+                    updateCount();
+                }
             }
+            return Math.max(0, cachedCount);
         }
+    }
+
+    private static void loadCountAsync(Context c) {
+        if (c == null || countLoading) return;
+        countLoading = true;
+        final Context ctx = c.getApplicationContext() != null ? c.getApplicationContext() : c;
+        new SafeThread(() -> {
+            try {
+                synchronized (DISK) {
+                    if (known < 0) {
+                        int fromDisk = problems(saved(ctx));
+                        synchronized (QUEUE) {
+                            if (known < 0) known = fromDisk;
+                            updateCount();
+                        }
+                    }
+                }
+            } finally {
+                countLoading = false;
+            }
+        }, "trouble-count").start();
     }
 
     static void clear(Context c) {
@@ -351,8 +404,9 @@ final class Trouble {
             synchronized (QUEUE) {
                 pending.clear();
                 pendingCount = 0;
+                known = 0;
+                cachedCount = 0;
             }
-            known = 0;
         }
         Prefs.device(c).edit().putInt("trouble_bg_kills", 0).apply();
     }
@@ -607,11 +661,7 @@ final class Trouble {
                     if (stuck != null && SystemClock.uptimeMillis() - lastNote > 60_000) {
                         lastNote = SystemClock.uptimeMillis();
                         // unanswered: past the 20 s wait, or the home screen left while it was still stuck
-                        StringBuilder b = new StringBuilder("the home screen didn't answer for ")
-                                .append(answered ? held + " ms" : watching ? "over " + held / 1000 + " s" : "at least " + held + " ms")
-                                .append(", stuck at:");
-                        for (int i = 0; i < stuck.length && i < FRAMES; i++) b.append("\n    at ").append(stuck[i]);
-                        note("FREEZE", b.toString());
+                        stuck(stuck, answered ? held + " ms" : watching ? "over " + held / 1000 + " s" : "at least " + held + " ms");
                     }
                     Thread.sleep(2000);
                 }
@@ -626,6 +676,49 @@ final class Trouble {
         }, "freeze-watch");
         dog.setPriority(Thread.MIN_PRIORITY);
         dog.start();
+    }
+
+    /** A wait inside Android that Aura had no part in: noted, not counted as a problem. */
+    static final String TV_BUSY = "TV BUSY";
+
+    /**
+     * Where the main thread can be held by the TV itself: a call into another system service
+     * (the keyboard service taking focus, say, while the TV is still starting), or the render
+     * thread finishing a frame or putting the window away as something opens over home.
+     */
+    private static final String[] SYSTEM_WAITS = {
+            "android.os.BinderProxy.transactNative",
+            "android.os.BinderProxy.transact",
+            "android.graphics.HardwareRenderer.nSetStopped",
+            "android.graphics.HardwareRenderer.nSyncAndDrawFrame",
+            "android.graphics.HardwareRenderer.nFence",
+            "android.graphics.HardwareRenderer.nDestroyHardwareResources",
+            "android.view.ThreadedRenderer.nSetStopped",
+            "android.view.ThreadedRenderer.nSyncAndDrawFrame",
+            "android.view.ThreadedRenderer.nFence",
+            "android.view.ThreadedRenderer.nDestroyHardwareResources",
+    };
+
+    /**
+     * Whether a stuck main thread was only waiting on the TV: none of Aura's own code on the
+     * stack, and at its top one of the {@link #SYSTEM_WAITS}. Any Aura frame makes it a freeze.
+     */
+    static boolean tvBusy(StackTraceElement[] stuck) {
+        if (stuck == null || stuck.length == 0) return false;
+        for (StackTraceElement f : stuck) if (f.getClassName().startsWith("app.aura.home")) return false;
+        String top = stuck[0].getClassName() + "." + stuck[0].getMethodName();
+        for (String w : SYSTEM_WAITS) if (w.equals(top)) return true;
+        return false;
+    }
+
+    /** Notes a main thread that didn't answer for {@code howLong}: a freeze, or the TV busy with its own work. */
+    static void stuck(StackTraceElement[] stuck, String howLong) {
+        boolean busy = tvBusy(stuck);
+        StringBuilder b = new StringBuilder(busy ? "the TV was busy with its own work for " : "the home screen didn't answer for ")
+                .append(howLong)
+                .append(busy ? "; none of Aura's code was running\nhome waited at:" : ", stuck at:");
+        for (int i = 0; i < stuck.length && i < FRAMES; i++) b.append("\n    at ").append(stuck[i]);
+        note(busy ? TV_BUSY : "FREEZE", b.toString());
     }
 
     // ---- frames ------------------------------------------------------------------------------

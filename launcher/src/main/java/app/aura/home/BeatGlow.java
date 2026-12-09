@@ -21,11 +21,39 @@ final class BeatGlow extends View {
     private static final float BASS_HZ = 160f;
 
     private final Paint paint = new Paint();
-    private Visualizer viz;
+    private volatile Visualizer viz;
     private int color = 0xFFFFE2B8;
-    private float level, peak = 1f;
+    private volatile float level;
+    private float peak = 1f;
     private volatile float target;
-    private boolean heardSound;
+    private volatile boolean heardSound;
+    private boolean framePosted;
+    private final Runnable notifyActive = this::fireActive;
+
+    private void fireActive() {
+        Runnable r = onActive;
+        if (r != null && viz != null) r.run();
+    }
+    private final android.view.Choreographer.FrameCallback frameStep = new android.view.Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long frameTimeNanos) {
+            framePosted = false;
+            float t = target;
+            level += (t - level) * (t > level ? 0.45f : 0.07f);
+            if (pulse != null) pulse.level(level);
+            if (light) invalidate();
+            if (Math.abs(target - level) > 0.01f && isAttachedToWindow()) {
+                framePosted = true;
+                android.view.Choreographer.getInstance().postFrameCallback(this);
+            }
+        }
+    };
+    private final Runnable scheduleFrame = () -> {
+        if (!framePosted && isAttachedToWindow()) {
+            framePosted = true;
+            android.view.Choreographer.getInstance().postFrameCallback(frameStep);
+        }
+    };
 
     /** Told the bass's strength (0 to 1) on each frame while it moves. */
     interface Pulse {
@@ -76,13 +104,35 @@ final class BeatGlow extends View {
     }
 
     void stop() {
-        if (viz == null) return;
-        try {
-            viz.setEnabled(false);
-            viz.release();
-        } catch (RuntimeException ignored) {
+        removeCallbacks(scheduleFrame);
+        removeCallbacks(notifyActive);
+        if (framePosted) {
+            framePosted = false;
+            android.view.Choreographer.getInstance().removeFrameCallback(frameStep);
         }
+        Visualizer v = viz;
         viz = null;
+        if (v != null) {
+            try {
+                v.setEnabled(false);
+            } catch (RuntimeException ignored) {
+            } finally {
+                try {
+                    v.release();
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        boolean hadLevel = level > 0f;
+        target = 0f;
+        level = 0f;
+        peak = 1f;
+        heardSound = false;
+        if (hadLevel) {
+            Pulse p = pulse;
+            if (p != null) p.level(0f);
+            if (light) invalidate();
+        }
     }
 
     /** The light takes the song's colour (from its cover). */
@@ -113,6 +163,7 @@ final class BeatGlow extends View {
 
     /** How strong the bass is now, against the loudest it has been lately (so quiet songs breathe too). */
     private void heard(byte[] fft, int rateMilliHz) {
+        if (viz == null) return;
         int n = fft.length / 2;
         if (n < 2 || rateMilliHz <= 0) return;
         float binHz = rateMilliHz / 1000f / fft.length;
@@ -125,23 +176,19 @@ final class BeatGlow extends View {
         float next = Math.min(1f, sum / peak);
         if (!heardSound && sum > 2f) {
             heardSound = true;
-            final Runnable r = onActive;
-            if (r != null) post(r);
+            post(notifyActive);
         }
         if (Math.abs(next - target) > 0.005f || Math.abs(next - level) > 0.005f) {
             target = next;
-            postInvalidateOnAnimation();
+            post(scheduleFrame);
         }
     }
 
     @Override
     protected void onDraw(Canvas c) {
-        level += (target - level) * (target > level ? 0.45f : 0.07f);
         if (light) {
             paint.setAlpha(Math.round(255 * (0.06f + 0.26f * level * level)));
             c.drawRect(0, 0, getWidth(), getHeight(), paint);
         }
-        if (pulse != null) pulse.level(level);
-        if (Math.abs(target - level) > 0.01f) postInvalidateOnAnimation();
     }
 }

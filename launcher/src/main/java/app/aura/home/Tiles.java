@@ -9,10 +9,17 @@ import android.graphics.Matrix;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PorterDuff;
 import android.graphics.RadialGradient;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.graphics.drawable.AdaptiveIconDrawable;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.DrawableWrapper;
+import android.graphics.drawable.LayerDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -94,6 +101,7 @@ final class Tiles {
         final android.graphics.Matrix m = new android.graphics.Matrix();
         final Paint p = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
         return (c, w, h) -> {
+            if (b == null || b.isRecycled() || b.getWidth() <= 0 || b.getHeight() <= 0) return;
             float k = Math.max(w / (float) b.getWidth(), h / (float) b.getHeight());
             m.setScale(k, k);
             m.postTranslate((w - b.getWidth() * k) / 2f, (h - b.getHeight() * k) / 2f);
@@ -140,11 +148,12 @@ final class Tiles {
     }
 
     /**
-     * For glass tiles: the app's logo lifted off its banner as a white mark (the banner's flat
-     * background keyed out), or, when the banner has no flat background to key, the app's own icon.
+     * For glass tiles: a dedicated app mark, the icon's monochrome layer, or the mark lifted off
+     * its banner or icon.
      */
     static Painter glass(AppRepo.App a) {
-        return (c, w, h) -> mark(c, a, w, h);
+        Painter branded = GlassAppMark.forPackage(a.pkg);
+        return branded != null ? branded : (c, w, h) -> mark(c, a, w, h, Build.VERSION.SDK_INT >= 33);
     }
 
     /**
@@ -186,15 +195,28 @@ final class Tiles {
         int s = Math.round(h * 0.48f);
         float x = w * 0.085f, y = (h - s) / 2f, rad = s * 0.225f;
         Drawable ic = a.icon();
-        if (ic != null) {
-            Drawable d = ic.getConstantState() != null ? ic.getConstantState().newDrawable().mutate() : ic;
+        if (ic != null && s > 0) {
+            Drawable.ConstantState cs = ic.getConstantState();
+            Drawable d = cs != null ? cs.newDrawable().mutate() : ic;
             Paint sh = new Paint(Paint.ANTI_ALIAS_FLAG);
             sh.setColor(0x40000000);
             sh.setMaskFilter(new BlurMaskFilter(Math.max(1f, h * 0.035f), BlurMaskFilter.Blur.NORMAL));
             c.drawRoundRect(new RectF(x, y + h * 0.02f, x + s, y + s + h * 0.02f), rad, rad, sh);
             Bitmap ib = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888);
-            d.setBounds(0, 0, s, s);
-            d.draw(new Canvas(ib));
+            if (cs != null) {
+                d.setBounds(0, 0, s, s);
+                d.draw(new Canvas(ib));
+            } else {
+                synchronized (d) {
+                    Rect prev = d.copyBounds();
+                    try {
+                        d.setBounds(0, 0, s, s);
+                        d.draw(new Canvas(ib));
+                    } finally {
+                        d.setBounds(prev);
+                    }
+                }
+            }
             BitmapShader bs = new BitmapShader(ib, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
             Matrix m = new Matrix();
             m.setTranslate(x, y);
@@ -387,26 +409,37 @@ final class Tiles {
      * icon. Failing both, the icon itself, in full colour.
      */
     private static void mark(Canvas c, AppRepo.App a, int w, int h) {
+        mark(c, a, w, h, false);
+    }
+
+    private static void mark(Canvas c, AppRepo.App a, int w, int h, boolean adaptive) {
         // a pane not laid out yet (or hidden, as the widgets are in the tvOS style) has nothing to draw into
         if (w <= 0 || h <= 0) return;
         // lifted at a modest size whatever the pane's, and scaled up to fit it
         int lw = Math.min(w, MARK_PX), lh = Math.max(1, Math.round(h * lw / (float) w));
         float k = w / (float) lw;
-        String key = a.pkg + "@" + lw + "x" + lh;
+        String key = a.pkg + "@" + lw + "x" + lh + (adaptive ? ":mono:" + a.src : "");
+        Runnable then = WAITING.get();
+        boolean mayReload = then != null || Looper.myLooper() != Looper.getMainLooper();
         Bitmap logo;
         boolean known;
         synchronized (LOGOS) {
             known = LOGOS.containsKey(key);
+            // A direct main-thread paint can use the layers it has. Keep that result provisional
+            // so a later card paint can still read the source icon if the saved PNG lost its layer.
+            if (!known && adaptive && !mayReload) {
+                key += ":local";
+                known = LOGOS.containsKey(key);
+            }
             logo = LOGOS.get(key);
         }
         if (!known) {
-            Runnable then = WAITING.get();
             if (then != null) {
                 WAITING.remove();
-                liftLater(key, a, lw, lh, then);
+                liftLater(key, a, lw, lh, adaptive, then);
                 return;
             }
-            logo = lifted(a, lw, lh);
+            logo = lifted(a, lw, lh, adaptive, mayReload);
             synchronized (LOGOS) {
                 LOGOS.put(key, logo);
             }
@@ -446,7 +479,7 @@ final class Tiles {
     }
 
     /** Lifts {@code key}'s logo on {@link #LIFTER}, once however many wait on it. Main thread. */
-    private static void liftLater(String key, AppRepo.App a, int w, int h, Runnable then) {
+    private static void liftLater(String key, AppRepo.App a, int w, int h, boolean adaptive, Runnable then) {
         List<Runnable> waiting = LIFTING.get(key);
         if (waiting == null) {
             waiting = new ArrayList<>();
@@ -454,7 +487,7 @@ final class Tiles {
             LIFTER.execute(() -> {
                 Bitmap logo = null;
                 try {
-                    logo = lifted(a, w, h);
+                    logo = lifted(a, w, h, adaptive, true);
                 } catch (OutOfMemoryError e) {
                     // no room just now: the icon stands in until the logos are next let go
                 } finally {
@@ -477,7 +510,15 @@ final class Tiles {
     }
 
     /** The app's mark at {@code w}x{@code h} over its shadow: off its banner, else off its icon; null when neither has one. */
-    private static Bitmap lifted(AppRepo.App a, int w, int h) {
+    private static Bitmap lifted(AppRepo.App a, int w, int h, boolean adaptive, boolean mayReload) {
+        if (adaptive) {
+            try {
+                Bitmap mark = Api33.monochrome(a, Math.min(w, h), mayReload);
+                if (mark != null) return withShadow(mark);
+            } catch (RuntimeException e) {
+                // A broken package drawable can still have a usable banner.
+            }
+        }
         Drawable banner = a.banner();
         Bitmap lifted = banner != null ? lift(banner, w, h) : null;
         if (lifted == null) {
@@ -485,6 +526,51 @@ final class Tiles {
             if (icon != null) lifted = liftIcon(icon, h);
         }
         return lifted != null ? withShadow(lifted) : null;
+    }
+
+    private static final class Api33 {
+        private static Bitmap monochrome(AppRepo.App app, int side, boolean mayReload) {
+            int size = Math.round(side * 0.86f);
+            if (size < 16) return null;
+            Drawable icon = app.icon();
+            Drawable layer = monochromeLayer(icon);
+            if (layer == null && mayReload && icon instanceof BitmapDrawable && app.iconAt >= 0) {
+                layer = monochromeLayer(app.originalIcon());
+            }
+            if (layer == null) return null;
+
+            Drawable.ConstantState state = layer.getConstantState();
+            Drawable copy = state != null ? state.newDrawable().mutate() : layer;
+            Bitmap mark = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(mark);
+            synchronized (copy) {
+                Rect bounds = copy.copyBounds();
+                try {
+                    copy.setBounds(0, 0, size, size);
+                    copy.draw(canvas);
+                } finally {
+                    copy.setBounds(bounds);
+                }
+            }
+            canvas.drawColor(0xFF000000 | MARK, PorterDuff.Mode.SRC_IN);
+            return mark;
+        }
+
+        private static Drawable monochromeLayer(Drawable icon) {
+            // The package manager can wrap an icon or put a badge over its first layer.
+            for (int depth = 0; icon != null && depth < 8; depth++) {
+                if (icon instanceof AdaptiveIconDrawable) return ((AdaptiveIconDrawable) icon).getMonochrome();
+                if (icon instanceof DrawableWrapper) icon = ((DrawableWrapper) icon).getDrawable();
+                else if (icon instanceof LayerDrawable && ((LayerDrawable) icon).getNumberOfLayers() > 0) {
+                    icon = ((LayerDrawable) icon).getDrawable(0);
+                } else {
+                    Drawable current = icon.getCurrent();
+                    if (current == icon) break;
+                    icon = current;
+                }
+            }
+            return null;
+        }
     }
 
     /**
@@ -708,12 +794,14 @@ final class Tiles {
             // the play mark in its ring, top left where an input's glyph sits
             float r = h * 0.155f;
             playMark(c, p, w * 0.09f + r, h * 0.22f + r, r, Math.max(1.5f, h * 0.022f));
-            Paint t = new Paint(Paint.ANTI_ALIAS_FLAG);
+            android.text.TextPaint t = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
             t.setTypeface(Ui.heavy);
             t.setTextSize(h * 0.2f);
             t.setColor(0xFFFFFFFF);
             t.setLetterSpacing(-0.02f);
-            c.drawText(label, w * 0.09f, h * 0.80f, t);
+            CharSequence text = android.text.TextUtils.ellipsize(label != null ? label : "", t, w * 0.82f,
+                    android.text.TextUtils.TruncateAt.END);
+            c.drawText(text, 0, text.length(), w * 0.09f, h * 0.80f, t);
             // what it still is (BETA), top right where a live input says LIVE: clear glass, not a colour
             tag(c, tag, w, h, 0x33FFFFFF);
         };
@@ -721,15 +809,19 @@ final class Tiles {
 
     /** A tile's tag at its top right (LIVE, BETA): white capitals on a capsule of {@code fill}. */
     private static void tag(Canvas c, String word, int w, int h, int fill) {
+        if (word == null) word = "";
         Paint t = new Paint(Paint.ANTI_ALIAS_FLAG);
         t.setTypeface(Ui.bold);
         t.setTextSize(h * 0.085f);
         t.setLetterSpacing(0.18f);
-        float tw = t.measureText(word), ph = h * 0.15f, pw = tw + h * 0.16f, px = w - pw - w * 0.06f, py = h * 0.1f;
+        float trail = word.length() > 0 ? t.getLetterSpacing() * t.getTextSize() : 0f;
+        float visW = Math.max(0f, t.measureText(word) - trail);
+        float ph = h * 0.15f, pw = visW + h * 0.16f, px = w - pw - w * 0.06f, py = h * 0.1f;
         t.setColor(fill);
         c.drawRoundRect(px, py, px + pw, py + ph, ph / 2f, ph / 2f, t);
         t.setColor(0xFFFFFFFF);
-        c.drawText(word, px + h * 0.08f, py + ph * 0.72f, t);
+        Paint.FontMetrics fm = t.getFontMetrics();
+        c.drawText(word, px + (pw - visW) / 2f, py + (ph - fm.ascent - fm.descent) / 2f, t);
     }
 
     /** Watch's mark: a white play triangle in a ring {@code r} across its radius, centred on ({@code cx}, {@code cy}). Leaves {@code p} filling. */
@@ -749,23 +841,79 @@ final class Tiles {
         c.drawPath(tri, p);
     }
 
-    /** A live HDMI source on glass: the glyph of what's plugged in, its name and a red LIVE tag. */
+    /** The quiet light of each kind of source: a console's blue, a box's teal, a computer's violet. */
+    static int inputTone(int glyph) {
+        if (glyph == R.drawable.ic_console) return 0xFF4F7BFF;
+        if (glyph == R.drawable.ic_box) return 0xFF3FC9BA;
+        if (glyph == R.drawable.ic_laptop) return 0xFF9384FF;
+        if (glyph == R.drawable.ic_soundbar) return 0xFFFF9A6A;
+        if (glyph == R.drawable.ic_antenna) return 0xFF5AB8F0;
+        if (glyph == R.drawable.ic_av) return 0xFFF2B95A;
+        return 0xFF6E9CF0;
+    }
+
+    /**
+     * A live source (HDMI 1, a PS5, a set-top box) as a tile of its own, as solid as the apps beside it:
+     * a deep wash of its kind's colour with a soft light at the top right and its glyph set large and
+     * faint in the corner, the glyph again in a small disc, its name, and a red dot that says it's live.
+     */
     static Painter input(Context ctx, String label, int glyph) {
+        int tone = inputTone(glyph);
         return (c, w, h) -> {
-            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
+            p.setShader(new LinearGradient(0, 0, w, h, Ui.mix(0xFF12141A, tone, 0.34f), 0xFF0A0B0F, Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, p);
+            p.setShader(new android.graphics.RadialGradient(w * 0.9f, h * 0.02f, w * 0.8f,
+                    new int[]{Ui.withAlpha(tone, 0x8C), Ui.withAlpha(tone, 0x26), 0x00000000}, new float[]{0f, 0.5f, 1f},
+                    Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, p);
+            p.setShader(null);
+            // the glyph again, large and faint, half off the bottom right: depth, not a second picture
+            Drawable big = ctx.getDrawable(glyph).mutate();
+            big.setTint(0xFFFFFFFF);
+            big.setAlpha(0x0F);
+            int bs = Math.round(h * 0.95f), bx = Math.round(w - bs * 0.78f), by = Math.round(h - bs * 0.72f);
+            big.setBounds(bx, by, bx + bs, by + bs);
+            big.draw(c);
+            // the glyph in a disc of its own light, top left
+            float r = h * 0.155f, cx = w * 0.09f + r, cy = h * 0.22f + r;
+            p.setColor(Ui.withAlpha(tone, 0x40));
+            c.drawCircle(cx, cy, r, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(Math.max(1f, h * 0.008f));
+            p.setColor(Ui.withAlpha(Ui.mix(tone, 0xFFFFFFFF, 0.5f), 0x66));
+            c.drawCircle(cx, cy, r, p);
+            p.setStyle(Paint.Style.FILL);
             Drawable d = ctx.getDrawable(glyph).mutate();
             d.setTint(0xFFFFFFFF);
-            int s = Math.round(h * 0.30f), x = Math.round(w * 0.09f), y = Math.round(h * 0.22f);
-            d.setBounds(x, y, x + s, y + s);
+            int s = Math.round(r * 1.15f);
+            d.setBounds(Math.round(cx - s / 2f), Math.round(cy - s / 2f), Math.round(cx + s / 2f), Math.round(cy + s / 2f));
             d.draw(c);
-            Paint t = new Paint(Paint.ANTI_ALIAS_FLAG);
+            android.text.TextPaint t = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
             t.setTypeface(Ui.heavy);
-            t.setTextSize(h * 0.2f);
+            t.setTextSize(h * 0.19f);
             t.setColor(0xFFFFFFFF);
             t.setLetterSpacing(-0.02f);
-            c.drawText(label, x, h * 0.80f, t);
-            // LIVE tag, top right
-            tag(c, Words.get(R.string.live), w, h, 0xFFE5304A);
+            CharSequence text = android.text.TextUtils.ellipsize(label != null ? label : "", t, w * 0.82f,
+                    android.text.TextUtils.TruncateAt.END);
+            c.drawText(text, 0, text.length(), w * 0.09f, h * 0.80f, t);
+            // LIVE, top right: a red dot with a soft halo and the word, no loud capsule
+            android.text.TextPaint k = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
+            k.setTypeface(Ui.bold);
+            k.setTextSize(h * 0.075f);
+            k.setLetterSpacing(0.16f);
+            k.setColor(0xD9FFFFFF);
+            String word = Words.get(R.string.live);
+            if (word == null) word = "";
+            float trail = word.length() > 0 ? k.getLetterSpacing() * k.getTextSize() : 0f;
+            float ww = Math.max(0f, k.measureText(word) - trail), dot = h * 0.032f;
+            float right = w - w * 0.07f, base = h * 0.215f, mid = base - k.getTextSize() * 0.36f;
+            c.drawText(word, right - ww, base, k);
+            float dx = right - ww - h * 0.05f - dot;
+            p.setColor(0x40FF3B4E);
+            c.drawCircle(dx, mid, dot * 2.1f, p);
+            p.setColor(0xFFFF3B4E);
+            c.drawCircle(dx, mid, dot, p);
         };
     }
 

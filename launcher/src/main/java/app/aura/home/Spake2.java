@@ -101,6 +101,7 @@ final class Spake2 {
 
     /** ed25519.py's decodepoint; null when the bytes aren't a point on the curve. */
     static Point decode(byte[] s) {
+        if (s == null || s.length != 32) return null;
         byte[] c = s.clone();
         boolean sign = (c[31] & 0x80) != 0;
         c[31] &= 0x7f;

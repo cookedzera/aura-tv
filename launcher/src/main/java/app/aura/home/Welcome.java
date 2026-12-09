@@ -166,7 +166,7 @@ final class Welcome extends FrameLayout {
     /** Everything while it's open: arrows move, OK acts, Back goes a step back. */
     boolean key(int code) {
         if (page < 0) return true;
-        if (code == KeyEvent.KEYCODE_BACK) {
+        if (Pad.isBack(code)) {
             // the two ways of setting Home up lead back to the choice between them
             if (setupBusy || retireBusy) return true;
             // "Keep the defaults" skipped the look pages: Back from the last page goes to the first, not to one never shown
@@ -207,7 +207,7 @@ final class Welcome extends FrameLayout {
     private void show(int p, int dir) {
         View old = pageView;
         if (old != null) {
-            old.animate().alpha(0f).translationX(-dir * Ui.dp(48)).setDuration(260).setStartDelay(0).setInterpolator(Ui.SOFT)
+            old.animate().alpha(0f).translationX(Ui.reduceMotion ? 0f : -dir * Ui.dp(48)).setDuration(260).setStartDelay(0).setInterpolator(Ui.SOFT)
                     .withEndAction(() -> stage.removeView(old)).start();
         }
         if (preview != null) preview.stop();
@@ -226,8 +226,8 @@ final class Welcome extends FrameLayout {
         pageView = v;
         stage.addView(v, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         v.setAlpha(0f);
-        v.setTranslationX(dir * Ui.dp(64));
-        v.animate().alpha(1f).translationX(0f).setDuration(620).setStartDelay(old != null ? 140 : 300).setInterpolator(Ui.EMPHASIZED).start();
+        v.setTranslationX(Ui.reduceMotion ? 0f : dir * Ui.dp(64));
+        v.animate().alpha(1f).translationX(0f).setDuration(Ui.reduceMotion ? 220 : 620).setStartDelay(old != null ? 140 : 300).setInterpolator(Ui.EMPHASIZED).start();
         for (int i = 0; i < dots.getChildCount(); i++) {
             View d = dots.getChildAt(i);
             LinearLayout.LayoutParams dl = (LinearLayout.LayoutParams) d.getLayoutParams();
@@ -248,13 +248,14 @@ final class Welcome extends FrameLayout {
         kicker.setText("AURA");
         col.addView(kicker, wrap(0));
         TextView title = Ui.text(act, 64, Ui.heavy, 0xFFFFFFFF);
+        title.setIncludeFontPadding(true);
         title.setLetterSpacing(-0.045f);
         title.setText(act.getString(R.string.welcome_home));
         col.addView(title, wrap(6));
         TextView body = Ui.text(act, 16, Ui.regular, 0xCCFFFFFF);
         body.setSingleLine(false);
         body.setGravity(Gravity.CENTER_HORIZONTAL);
-        body.setMaxWidth(Ui.dp(520));
+        body.setMaxWidth(Ui.dp(Ui.clampW(520)));
         body.setLineSpacing(Ui.dpf(4), 1f);
         body.setText(act.getString(R.string.a_calm_quick_home_for));
         col.addView(body, wrap(14));
@@ -294,8 +295,10 @@ final class Welcome extends FrameLayout {
             boolean mine = st[0].equals("tvos") == tvos;
             LinearLayout item = column(Gravity.CENTER_HORIZONTAL);
             item.setClipChildren(false);
+            int cardW = Ui.isCompact() ? Math.min(260, (Ui.clampW(640) - 32) / 2) : 304;
+            int cardH = Math.round(cardW * 171f / 304f);
             StyleCard card = new StyleCard(act, st[0].equals("tvos"));
-            item.addView(card, new LinearLayout.LayoutParams(Ui.dp(304), Ui.dp(171)));
+            item.addView(card, new LinearLayout.LayoutParams(Ui.dp(cardW), Ui.dp(cardH)));
             TextView name = Ui.text(act, 17, Ui.semibold, 0xFFFFFFFF);
             name.setText((mine ? "✓  " : "") + act.getString(R.string.name_style, st[1]));
             item.addView(name, wrap(20));
@@ -305,18 +308,24 @@ final class Welcome extends FrameLayout {
             sub.setMinLines(2);
             sub.setGravity(Gravity.CENTER_HORIZONTAL);
             sub.setLineSpacing(Ui.dpf(2), 1f);
-            sub.setMaxWidth(Ui.dp(300));
+            sub.setMaxWidth(Ui.dp(Math.min(300, cardW)));
             sub.setText(st[2]);
             item.addView(sub, wrap(5));
             LinearLayout.LayoutParams il = wrap(0);
             il.leftMargin = il.rightMargin = Ui.dp(16);
             row.addView(item, il);
-            targets.add(card);
-            actions.add(() -> {
-                Prefs.of(act).edit().putString(Prefs.LAYOUT, st[0]).remove(Prefs.TILE_STYLE).apply();
+            final Runnable pick = () -> {
+                Prefs.setLayout(act, st[0]);
                 host.applied("layout");
                 show(1, 1);
+            };
+            card.setOnClickListener(v -> {
+                int idx = targets.indexOf(card);
+                if (idx >= 0) at = idx;
+                pick.run();
             });
+            targets.add(card);
+            actions.add(pick);
         }
         col.addView(row, wrap(34));
         horizontal = true;
@@ -344,6 +353,7 @@ final class Welcome extends FrameLayout {
                 Card card = new Card(act, art, app.color, 14);
                 card.setContentDescription(app.label);
                 card.tvos = style.equals("tvos");
+                card.setGrowRoom(9f);
                 if (style.equals("glass")) card.glass = backdrop;
                 tile = card;
             } else {
@@ -351,7 +361,9 @@ final class Welcome extends FrameLayout {
                 tile.setFocusable(true);
                 tile.setBackground(pill(0x33FFFFFF, 14));
             }
-            item.addView(tile, new LinearLayout.LayoutParams(Ui.dp(152), Ui.dp(86)));
+            int tileW = Ui.isCompact() ? Math.min(152, Math.max(92, (Ui.clampW(850) - 90) / 5)) : 152;
+            int tileH = Math.round(tileW * 86f / 152f);
+            item.addView(tile, new LinearLayout.LayoutParams(Ui.dp(tileW), Ui.dp(tileH)));
             TextView name = Ui.text(act, 15, Ui.semibold, 0xFFFFFFFF);
             name.setText((style.equals(current) ? "✓  " : "") + act.getString(Prefs.TILE_SHORT_NAMES[i]));
             item.addView(name, wrap(20));
@@ -361,12 +373,18 @@ final class Welcome extends FrameLayout {
             LinearLayout.LayoutParams il = wrap(0);
             il.leftMargin = il.rightMargin = Ui.dp(9);
             row.addView(item, il);
-            targets.add(tile);
-            actions.add(() -> {
+            final Runnable pick = () -> {
                 Prefs.of(act).edit().putString(Prefs.TILE_STYLE, style).apply();
                 host.applied("tiles");
                 show(2, 1);
+            };
+            tile.setOnClickListener(v -> {
+                int idx = targets.indexOf(tile);
+                if (idx >= 0) at = idx;
+                pick.run();
             });
+            targets.add(tile);
+            actions.add(pick);
         }
         col.addView(row, wrap(40));
         horizontal = true;
@@ -378,23 +396,28 @@ final class Welcome extends FrameLayout {
         LinearLayout left = column(Gravity.START);
         left.addView(kicker(act.getString(R.string.step_3_of_3)), wrap(0));
         left.addView(title(act.getString(R.string.make_it_yours)), wrap(6));
+        int boxDp = Ui.clampW(360);
+        if (Ui.isCompact()) boxDp = Math.min(boxDp, Math.max(200, (Ui.clampW(640) - 36) / 2));
         FrameLayout box = new FrameLayout(act);
-        box.setBackground(pill(0x26000000, 18));
+        GradientDrawable boxBg = pill(0x520B0D12, 18);
+        boxBg.setStroke(Ui.hair(), 0x29FFFFFF);
+        box.setBackground(boxBg);
         box.setClipToOutline(true);
         preview = new Preview(act);
         box.addView(preview, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(Ui.dp(360), Ui.dp(203));
+        LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(Ui.dp(boxDp), Ui.dp(Math.round(boxDp * 203f / 360f)));
         bl.topMargin = Ui.dp(22);
         left.addView(box, bl);
         about = Ui.text(act, 14, Ui.regular, 0xCCFFFFFF);
         about.setSingleLine(false);
         about.setMaxLines(3);
-        about.setMaxWidth(Ui.dp(360));
+        about.setMaxWidth(Ui.dp(boxDp));
         about.setLineSpacing(Ui.dpf(3), 1f);
         about.setMinLines(2);
         left.addView(about, wrap(16));
+        int sideMargin = Ui.isCompact() ? Ui.dp(24) : Ui.dp(96);
         LayoutParams ll = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL);
-        ll.leftMargin = Ui.dp(96);
+        ll.leftMargin = sideMargin;
         f.addView(left, ll);
 
         LinearLayout list = column(Gravity.START);
@@ -402,24 +425,37 @@ final class Welcome extends FrameLayout {
             Row r = new Row(act, feature[1]);
             r.set(Prefs.on(act, feature[0]));
             list.addView(r, rowLp());
-            targets.add(r);
-            actions.add(() -> {
+            final int fi = targets.size();
+            final Runnable toggle = () -> {
                 boolean on = !Prefs.on(act, feature[0]);
                 Prefs.set(act, feature[0], on);
                 r.set(on);
                 host.applied(feature[4]);
                 preview.show(feature[3]);
+            };
+            r.setOnClickListener(v -> {
+                at = fi;
+                about.setText(feature[2]);
+                toggle.run();
             });
+            targets.add(r);
+            actions.add(toggle);
         }
         Row next = new Row(act, act.getString(R.string.continue_word));
         next.arrow();
         LinearLayout.LayoutParams nl = rowLp();
         nl.topMargin = Ui.dp(14);
         list.addView(next, nl);
+        final Runnable cont = () -> show(3, 1);
+        next.setOnClickListener(v -> {
+            int idx = targets.indexOf(next);
+            if (idx >= 0) at = idx;
+            cont.run();
+        });
         targets.add(next);
-        actions.add(() -> show(3, 1));
+        actions.add(cont);
         LayoutParams rl = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END | Gravity.CENTER_VERTICAL);
-        rl.rightMargin = Ui.dp(96);
+        rl.rightMargin = sideMargin;
         f.addView(list, rl);
         horizontal = false;
         return f;
@@ -497,7 +533,7 @@ final class Welcome extends FrameLayout {
         TextView body = line(act.getString(R.string.keeps_the_home_button_whatever, HomeRole.other(act)));
         body.setSingleLine(false);
         body.setGravity(Gravity.CENTER_HORIZONTAL);
-        body.setMaxWidth(Ui.dp(560));
+        body.setMaxWidth(Ui.dp(Ui.clampW(560)));
         body.setLineSpacing(Ui.dpf(3), 1f);
         col.addView(body, wrap(10));
         LinearLayout list = column(Gravity.START);
@@ -522,9 +558,14 @@ final class Welcome extends FrameLayout {
     private void way(LinearLayout list, String label, Runnable run) {
         Row r = new Row(act, label);
         r.arrow();
-        LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(Ui.dp(400), Ui.dp(42));
+        LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(Ui.dp(Ui.clampW(400)), Ui.dp(42));
         l.topMargin = Ui.dp(list.getChildCount() == 0 ? 0 : 8);
         list.addView(r, l);
+        r.setOnClickListener(v -> {
+            int idx = targets.indexOf(r);
+            if (idx >= 0) at = idx;
+            run.run();
+        });
         targets.add(r);
         actions.add(run);
     }
@@ -548,7 +589,7 @@ final class Welcome extends FrameLayout {
                 act.getString(R.string.android_asks_allow_usb_debugging), setupButton), wrap(14));
         setupStatus = Ui.text(act, 14, Ui.medium, 0xE6FFFFFF);
         setupStatus.setSingleLine(false);
-        setupStatus.setMaxWidth(Ui.dp(760));
+        setupStatus.setMaxWidth(Ui.dp(Ui.clampW(760)));
         col.addView(setupStatus, wrap(20));
         // some newer Google TVs have no plain USB debugging to connect through: wireless debugging, paired by code
         if (Adb.wireless()) col.addView(button(act.getString(R.string.no_usb_debugging_use_wireless), false, () -> show(7, 1)), wrap(12));
@@ -580,7 +621,7 @@ final class Welcome extends FrameLayout {
         s.setEllipsize(android.text.TextUtils.TruncateAt.END);
         s.setText(how);
         words.addView(s, wrap(2));
-        LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(Ui.dp(500), ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(Ui.dp(Ui.clampW(500)), ViewGroup.LayoutParams.WRAP_CONTENT);
         wl.leftMargin = Ui.dp(16);
         wl.rightMargin = Ui.dp(24);
         r.addView(words, wl);
@@ -690,7 +731,12 @@ final class Welcome extends FrameLayout {
 
             @Override
             public void restarting(int ok, int n, List<String> failed) {
-                Prefs.device(act).edit().putBoolean("welcome_resume", true).commit();
+                android.content.SharedPreferences.Editor ed = Prefs.device(act).edit().putBoolean("welcome_resume", true);
+                if (!HomeRole.held(act)) {
+                    HomeKeys.setTakeover(act, true);
+                    ed.putBoolean("home_takeover", true).putBoolean("keys_wanted", true);
+                }
+                ed.commit();
             }
 
             @Override
@@ -750,7 +796,7 @@ final class Welcome extends FrameLayout {
         TextView body = line(act.getString(R.string.retire_body_tv, name));
         body.setSingleLine(false);
         body.setGravity(Gravity.CENTER_HORIZONTAL);
-        body.setMaxWidth(Ui.dp(620));
+        body.setMaxWidth(Ui.dp(Ui.clampW(620)));
         body.setLineSpacing(Ui.dpf(3), 1f);
         col.addView(body, wrap(10));
         TextView undo = line(act.getString(R.string.nothing_is_deleted_settings_set));
@@ -767,7 +813,7 @@ final class Welcome extends FrameLayout {
         retireStatus = Ui.text(act, 14, Ui.medium, 0xE6FFFFFF);
         retireStatus.setSingleLine(false);
         retireStatus.setGravity(Gravity.CENTER_HORIZONTAL);
-        retireStatus.setMaxWidth(Ui.dp(620));
+        retireStatus.setMaxWidth(Ui.dp(Ui.clampW(620)));
         col.addView(retireStatus, wrap(18));
         horizontal = true;
         return centred(col);
@@ -830,13 +876,13 @@ final class Welcome extends FrameLayout {
         for (int i = 0; i < steps.length; i++) {
             TextView t = Ui.text(act, 15, Ui.medium, 0xE6FFFFFF);
             t.setSingleLine(false);
-            t.setMaxWidth(Ui.dp(470));
+            t.setMaxWidth(Ui.dp(Ui.clampW(470)));
             t.setText((i + 1) + "   " + steps[i]);
             col.addView(t, wrap(i == 0 ? 18 : 10));
         }
         setupStatus = Ui.text(act, 14, Ui.medium, 0xB3FFFFFF);
         setupStatus.setSingleLine(false);
-        setupStatus.setMaxWidth(Ui.dp(470));
+        setupStatus.setMaxWidth(Ui.dp(Ui.clampW(470)));
         setupStatus.setText(act.getString(R.string.waiting_for_the_code));
         col.addView(setupStatus, wrap(18));
         LinearLayout buttons = new LinearLayout(act);
@@ -883,20 +929,24 @@ final class Welcome extends FrameLayout {
         col.addView(title(act.getString(R.string.two_lines_on_a_computer)), wrap(6));
         TextView first = line(act.getString(R.string.on_the_tv_switch_on));
         first.setSingleLine(false);
-        first.setMaxWidth(Ui.dp(760));
+        first.setMaxWidth(Ui.dp(Ui.clampW(760)));
         col.addView(first, wrap(10));
         String ip = Drop.address(act);
         TextView code = Ui.text(act, 15, android.graphics.Typeface.MONOSPACE, 0xFFFFFFFF);
         code.setSingleLine(false);
-        code.setText("adb connect " + (ip != null ? ip : "<" + act.getString(R.string.the_tvs_ip) + ">") + ":5555\nadb shell pm grant " + act.getPackageName()
-                + " android.permission.WRITE_SECURE_SETTINGS");
+        code.setMaxWidth(Ui.dp(Ui.clampW(760)));
+        String grant = android.os.Build.VERSION.SDK_INT >= 23
+                ? "adb shell \"pm grant " + act.getPackageName()
+                + " android.permission.WRITE_SECURE_SETTINGS; appops set " + act.getPackageName() + " WRITE_SETTINGS allow\""
+                : "adb shell pm grant " + act.getPackageName() + " android.permission.WRITE_SECURE_SETTINGS";
+        code.setText("adb connect " + (ip != null ? ip : "<" + act.getString(R.string.the_tvs_ip) + ">") + ":5555\n" + grant);
         code.setLineSpacing(Ui.dpf(6), 1f);
         code.setBackground(pill(0x33000000, 14));
         code.setPadding(Ui.dp(18), Ui.dp(14), Ui.dp(18), Ui.dp(14));
         col.addView(code, wrap(14));
         TextView then = line(act.getString(R.string.allow_the_question_the_tv));
         then.setSingleLine(false);
-        then.setMaxWidth(Ui.dp(760));
+        then.setMaxWidth(Ui.dp(Ui.clampW(760)));
         col.addView(then, wrap(14));
         setupStatus = Ui.text(act, 14, Ui.medium, 0xE6FFFFFF);
         setupStatus.setText(setupDone ? act.getString(R.string.done_home_now_opens_aura) : act.getString(R.string.waiting_for_the_computer));
@@ -948,7 +998,13 @@ final class Welcome extends FrameLayout {
         b.setOnFocusChangeListener((v, has) -> {
             b.setBackground(has ? lit : idle);
             b.setTextColor(has ? 0xFF111111 : 0xFFFFFFFF);
-            b.animate().scaleX(has ? 1.06f : 1f).scaleY(has ? 1.06f : 1f).setDuration(260).setStartDelay(0).setInterpolator(Ui.EMPHASIZED).start();
+            float sc = has ? (Ui.reduceMotion ? 1f : 1.06f) : 1f;
+            b.animate().scaleX(sc).scaleY(sc).setDuration(Ui.calm() ? Ui.LOW_FOCUS_IN : 260).setStartDelay(0).setInterpolator(Ui.EMPHASIZED).start();
+        });
+        b.setOnClickListener(v -> {
+            int idx = targets.indexOf(b);
+            if (idx >= 0) at = idx;
+            run.run();
         });
         targets.add(b);
         actions.add(run);
@@ -963,6 +1019,7 @@ final class Welcome extends FrameLayout {
 
     private TextView title(String s) {
         TextView t = Ui.text(act, 44, Ui.heavy, 0xFFFFFFFF);
+        t.setIncludeFontPadding(true);
         t.setLetterSpacing(-0.04f);
         t.setText(s);
         return t;
@@ -997,7 +1054,8 @@ final class Welcome extends FrameLayout {
     }
 
     private static LinearLayout.LayoutParams rowLp() {
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(Ui.dp(330), Ui.dp(38));
+        int w = Ui.isCompact() ? Math.min(330, Math.max(220, (Ui.clampW(640) - 36) / 2)) : Ui.clampW(330);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(Ui.dp(w), Ui.dp(38));
         p.topMargin = Ui.dp(5);
         return p;
     }
@@ -1021,6 +1079,7 @@ final class Welcome extends FrameLayout {
         private final Path hill = new Path();
         private Shader sky, glow;
         private float lit;
+        private ValueAnimator ringAnim;
 
         StyleCard(Context c, boolean tvos) {
             super(c);
@@ -1037,16 +1096,35 @@ final class Welcome extends FrameLayout {
             });
             setClipToOutline(true);
             setOnFocusChangeListener((v, has) -> {
-                animate().scaleX(has ? 1.07f : 1f).scaleY(has ? 1.07f : 1f).translationZ(has ? Ui.dpf(14) : 0f)
-                        .setDuration(320).setStartDelay(0).setInterpolator(has ? Ui.SPRING : Ui.EMPHASIZED).start();
-                ValueAnimator a = ValueAnimator.ofFloat(lit, has ? 1f : 0f);
-                a.setDuration(240);
-                a.addUpdateListener(x -> {
+                boolean calm = Ui.calm();
+                float sc = has ? (Ui.reduceMotion ? 1.03f : 1.07f) : 1f;
+                animate().scaleX(sc).scaleY(sc).translationZ(has && !calm ? Ui.dpf(14) : 0f)
+                        .setDuration(calm ? Ui.LOW_FOCUS_IN : 320).setStartDelay(0)
+                        .setInterpolator(has && !calm ? Ui.SPRING : Ui.EASE_DECEL).start();
+                if (ringAnim != null) ringAnim.cancel();
+                if (calm) {
+                    lit = has ? 1f : 0f;
+                    invalidate();
+                    return;
+                }
+                ringAnim = ValueAnimator.ofFloat(lit, has ? 1f : 0f);
+                ringAnim.setDuration(240);
+                ringAnim.addUpdateListener(x -> {
                     lit = (float) x.getAnimatedValue();
                     invalidate();
                 });
-                a.start();
+                ringAnim.start();
             });
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            if (ringAnim != null) {
+                ringAnim.cancel();
+                ringAnim = null;
+            }
+            animate().cancel();
+            super.onDetachedFromWindow();
         }
 
         @Override
@@ -1107,27 +1185,30 @@ final class Welcome extends FrameLayout {
                     box(c, l, h - 8 * u, l + tw, h + 16 * u, 4 * u, 0x40FFFFFF);
                 }
             } else {
-                // the sidebar
-                box(c, 9 * u, h * 0.5f - 42 * u, 22 * u, h * 0.5f + 42 * u, 6.5f * u, 0x40FFFFFF);
-                for (int i = 0; i < 5; i++) box(c, 13 * u, h * 0.5f - 34 * u + i * 15 * u, 18 * u, h * 0.5f - 29 * u + i * 15 * u, 2.5f * u, 0xB3FFFFFF);
+                // the sidebar: 4 icons (2 + hairline divider + 2)
+                float cy = h * 0.5f;
+                box(c, 9 * u, cy - 38 * u, 22 * u, cy + 38 * u, 6.5f * u, 0x40FFFFFF);
+                box(c, 13 * u, cy - 29 * u, 18 * u, cy - 24 * u, 2.5f * u, 0xB3FFFFFF);
+                box(c, 13 * u, cy - 14 * u, 18 * u, cy - 9 * u, 2.5f * u, 0xB3FFFFFF);
+                box(c, 12 * u, cy - 0.5f * u, 19 * u, cy + 0.5f * u, 0.5f * u, 0x55FFFFFF);
+                box(c, 13 * u, cy + 9 * u, 18 * u, cy + 14 * u, 2.5f * u, 0xB3FFFFFF);
+                box(c, 13 * u, cy + 24 * u, 18 * u, cy + 29 * u, 2.5f * u, 0xB3FFFFFF);
                 // the greeting and the clock
                 box(c, 34 * u, 12 * u, 92 * u, 19 * u, 3 * u, 0xCCFFFFFF);
                 box(c, 34 * u, 23 * u, 70 * u, 27 * u, 2 * u, 0x80FFFFFF);
                 box(c, w - 52 * u, 11 * u, w - 12 * u, 23 * u, 6 * u, 0x40FFFFFF);
-                // three widgets: the sky, the stack, today
-                float[] ww = {74, 98, 66};
+                // calm 2-card editorial widgets: wide Smart Stack hero + Quick Hub companion
+                float[] ww = {152, 93};
                 float x = 34 * u;
-                for (int i = 0; i < 3; i++) {
-                    box(c, x, 38 * u, x + ww[i] * u, 82 * u, 7 * u, 0x38FFFFFF);
-                    box(c, x + 7 * u, 46 * u, x + 7 * u + ww[i] * 0.45f * u, 50 * u, 2 * u, 0x99FFFFFF);
-                    box(c, x + 7 * u, 55 * u, x + 7 * u + ww[i] * 0.7f * u, 62 * u, 2 * u, 0xE6FFFFFF);
+                for (int i = 0; i < 2; i++) {
+                    box(c, x, 38 * u, x + ww[i] * u, 82 * u, 7 * u, i == 0 ? 0x44FFFFFF : 0x34FFFFFF);
+                    box(c, x + 8 * u, 46 * u, x + 8 * u + ww[i] * 0.36f * u, 50 * u, 2 * u, i == 0 ? 0xB3FFD58A : 0x99FFFFFF);
+                    box(c, x + 8 * u, 56 * u, x + 8 * u + ww[i] * 0.62f * u, 63 * u, 2 * u, 0xE6FFFFFF);
                     if (i == 0) {
-                        p.setStyle(Paint.Style.STROKE);
-                        p.setStrokeWidth(1.4f * u);
-                        p.setColor(0xCCFFD58A);
-                        r.set(x + 8 * u, 64 * u, x + ww[0] * u - 8 * u, 96 * u);
-                        c.drawArc(r, 180, 180, false, p);
-                        p.setStyle(Paint.Style.FILL);
+                        box(c, x + 8 * u, 69 * u, x + 8 * u + ww[0] * 0.45f * u, 72.5f * u, 1.8f * u, 0x66FFFFFF);
+                    } else {
+                        box(c, x + 8 * u, 68 * u, x + 36 * u, 76 * u, 4 * u, 0x38FFFFFF);
+                        box(c, x + 40 * u, 68 * u, x + 68 * u, 76 * u, 4 * u, 0x29FFFFFF);
                     }
                     x += (ww[i] + 7) * u;
                 }
@@ -1174,7 +1255,8 @@ final class Welcome extends FrameLayout {
             label = Ui.text(c, 15, Ui.semibold, 0xFFFFFFFF);
             label.setText(text);
             // the row's width less the switch beside it
-            label.setMaxWidth(Ui.dp(258));
+            int rowW = Ui.isCompact() ? Math.min(330, Math.max(220, (Ui.clampW(640) - 36) / 2)) : Ui.clampW(330);
+            label.setMaxWidth(Ui.dp(Math.max(140, rowW - 72)));
             Ui.shrinkToWidth(label, 12f);
             LayoutParams ll = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL);
             ll.leftMargin = Ui.dp(18);

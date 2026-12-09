@@ -3,6 +3,9 @@ package app.aura.home;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -40,6 +43,9 @@ final class Cell extends LinearLayout {
     private ValueAnimator fade;
     private float fadeFrom, fadeTo;
     private final Runnable reveal = () -> fadeName(targetAlpha(true), NAME_IN);
+    private boolean selectedBadge;
+    private Paint badgeFill, badgeRing, badgeCheck;
+    private Path badgePath;
 
     /** Its key among home's tiles: the app (or folder, or input), and on category rows its row too. */
     String key() {
@@ -105,8 +111,21 @@ final class Cell extends LinearLayout {
         }
     }
 
+    /** Toggles the multi-select checkmark badge over the card's top-right corner; zero overhead when off. */
+    void setSelectedBadge(boolean on) {
+        if (selectedBadge == on) return;
+        selectedBadge = on;
+        card.setSelected(on);
+        invalidate();
+    }
+
+    boolean isSelectedBadge() {
+        return selectedBadge;
+    }
+
     /** Each frame the tile moves: on HIGH the name rides its growth; once the tile is 80 % up, the name comes. */
     private void ride() {
+        if (selectedBadge) invalidate();
         if (!Ui.light) label.setTranslationY(rideFor(card.getScaleY()));
         if (rising && card.risen() >= 0.8f) {
             rising = false;
@@ -163,6 +182,16 @@ final class Cell extends LinearLayout {
                 label.setAlpha(1f);
             }
         }
+        if (a <= 0.004f) {
+            if (style == 0) label.setAlpha(0f);
+            else {
+                label.setTextColor(ink(0f));
+                label.setShadowLayer(0f, 0f, 0f, 0);
+            }
+            if (label.getVisibility() != INVISIBLE) label.setVisibility(INVISIBLE);
+            return;
+        }
+        if (label.getVisibility() != VISIBLE) label.setVisibility(VISIBLE);
         if (style == 0) {
             label.setAlpha(a);
         } else {
@@ -183,6 +212,44 @@ final class Cell extends LinearLayout {
         rising = false;
         if (fade != null && fade.isStarted()) fade.end();
         super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void dispatchDraw(Canvas c) {
+        super.dispatchDraw(c);
+        if (!selectedBadge) return;
+        int w = card.getWidth(), h = card.getHeight();
+        if (w <= 0 || h <= 0) return;
+        if (badgeFill == null) {
+            badgeFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            badgeFill.setColor(0xFF34C77B);
+            badgeRing = new Paint(Paint.ANTI_ALIAS_FLAG);
+            badgeRing.setStyle(Paint.Style.STROKE);
+            badgeRing.setColor(0xFFFFFFFF);
+            badgeCheck = new Paint(Paint.ANTI_ALIAS_FLAG);
+            badgeCheck.setStyle(Paint.Style.STROKE);
+            badgeCheck.setColor(0xFFFFFFFF);
+            badgeCheck.setStrokeCap(Paint.Cap.ROUND);
+            badgeCheck.setStrokeJoin(Paint.Join.ROUND);
+            badgePath = new Path();
+        }
+        badgeRing.setStrokeWidth(Ui.dpf(1.5f));
+        badgeCheck.setStrokeWidth(Ui.dpf(2.2f));
+        float cx = (card.getLeft() + card.getRight()) / 2f + card.getTranslationX();
+        float cy = (card.getTop() + card.getBottom()) / 2f + card.getTranslationY();
+        float hw = (w / 2f) * card.getScaleX();
+        float hh = (h / 2f) * card.getScaleY();
+        float r = Ui.dpf(11f);
+        float pad = Ui.dpf(13f);
+        float bx = cx + hw - pad;
+        float by = cy - hh + pad;
+        c.drawCircle(bx, by, r, badgeFill);
+        c.drawCircle(bx, by, r - badgeRing.getStrokeWidth() / 2f, badgeRing);
+        badgePath.rewind();
+        badgePath.moveTo(bx - r * 0.40f, by + r * 0.02f);
+        badgePath.lineTo(bx - r * 0.08f, by + r * 0.34f);
+        badgePath.lineTo(bx + r * 0.44f, by - r * 0.28f);
+        c.drawPath(badgePath, badgeCheck);
     }
 
     /** Fades (the intro cascade) apply straight to the card and label: no offscreen layer per tile. */

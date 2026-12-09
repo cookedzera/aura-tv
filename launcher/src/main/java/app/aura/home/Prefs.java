@@ -14,6 +14,8 @@ final class Prefs {
     static final String STACK_NEW = "set_stack_new", STACK_APPS = "set_stack_apps";
     /** Phones and computers on the network may play on the TV over DLNA ({@link Renderer}). */
     static final String DLNA = "set_dlna";
+    /** Aura Companion on the local network ({@link AuraLink}). */
+    static final String COMPANION = "set_companion";
     static final String GLASS_TILES = "set_glass_tiles", NAMES_ALWAYS = "set_names_always", STACK_AUTO = "set_stack_auto",
             MOMENTS = "set_moments", PICKS = "set_picks", WEATHER = "set_weather", DAILY = "set_daily", HIDDEN = "set_hidden",
             MINE_ONLY = "set_mine_only", BLACK = "set_black", TOP_SHELF = "set_top_shelf", PARALLAX = "set_parallax",
@@ -24,6 +26,12 @@ final class Prefs {
      * asked for: the videos use the network, the glow reads the TV's sound.
      */
     static final String SCENES = "set_music_scenes", BEAT = "set_beat_glow", SCENE_KIND = "set_scene_kind";
+    /** Wallpaper-adaptive glass tint: softly blends the photo's accent into frosted glass (HIGH mode). */
+    static final String ADAPTIVE_TINT = "set_adaptive_tint";
+    /** Living-room TV accessibility & viewing distance options (all off by default). */
+    static final String LARGE_TEXT = "set_large_text", HIGH_CONTRAST = "set_high_contrast", REDUCE_MOTION = "set_reduce_motion";
+    /** Recent Spotlight search queries kept per profile. */
+    static final String FIND_RECENTS = "find_recents";
 
     private Prefs() { }
 
@@ -32,17 +40,28 @@ final class Prefs {
         return c.getSharedPreferences(Profiles.file(c), Context.MODE_PRIVATE);
     }
 
+    /** The settings of profile {@code id}, whichever is in use. */
+    static SharedPreferences of(Context c, String id) {
+        return c.getSharedPreferences(Profiles.file(id), Context.MODE_PRIVATE);
+    }
+
     /** Settings shared by everyone on this TV: updates, Block ads, the weather's location. */
     static SharedPreferences device(Context c) {
         return c.getSharedPreferences("aura", Context.MODE_PRIVATE);
     }
 
+    /** Keep stepping held volume buttons inside apps (stored in {@link #device}, on by default). */
+    static final String VOLUME_FIX = "volume_fix";
+
     /**
      * Where the wall's photographs come from, each on or off (Settings → Wallpaper → Photo sources).
-     * Spotlight and Bing need nothing; Unsplash needs your own free key, sent from your phone.
+     * Every one starts on; Unsplash waits for your own free key (sent from your phone), films and anime for TMDB.
      */
     static final String SRC_SPOTLIGHT = "src_spotlight", SRC_BING = "src_bing", SRC_WIKIMEDIA = "src_wikimedia",
-            SRC_WALLHAVEN = "src_wallhaven", SRC_UNSPLASH = "src_unsplash", UNSPLASH_KEY = "unsplash_key";
+            SRC_WALLHAVEN = "src_wallhaven", SRC_UNSPLASH = "src_unsplash", UNSPLASH_KEY = "unsplash_key",
+            SRC_MUSEUM = "src_museum", SRC_NASA = "src_nasa", SRC_EARTHVIEW = "src_earthview",
+            SRC_MOVIES = "src_movies", SRC_ANIME = "src_anime", FANART_KEY = "fanart_key",
+            AERIAL_SLOW = "set_aerial_slow";
 
     /**
      * Watch ({@link WatchScreen}): a tile on the home screen that opens films and series to choose
@@ -65,7 +84,7 @@ final class Prefs {
     /** Someone on this TV (not a kids' profile) has Tonight's pick on: only then is its pool kept fresh. */
     static boolean picksAnywhere(Context c) {
         for (Profiles.Profile p : Profiles.all(c)) {
-            if (!p.kids && on(c.getSharedPreferences(Profiles.file(p.id), Context.MODE_PRIVATE), PICKS)) return true;
+            if (!p.kids && on(of(c, p.id), PICKS)) return true;
         }
         return false;
     }
@@ -76,13 +95,32 @@ final class Prefs {
 
     /** {@code key} in one profile's settings, {@code sp}, with the same defaults. */
     static boolean on(SharedPreferences sp, String key) {
-        if (SRC_WIKIMEDIA.equals(key) || SRC_WALLHAVEN.equals(key) || SRC_UNSPLASH.equals(key)) return sp.getBoolean(key, false);
+        if (AERIAL_SLOW.equals(key)) return sp.getBoolean(key, false);
         // everything starts on, except always-visible app names, only your own photos and pure black;
-        // flyovers download video, so they wait until asked for; and live pictures of inputs, which
+        // flyovers download video, so they wait until asked for; the phone link; and live pictures of inputs, which
         // some TVs draw over the whole screen (a soundbar on HDMI: black, with sound); and Watch, in beta
         return sp.getBoolean(key, !NAMES_ALWAYS.equals(key) && !MINE_ONLY.equals(key) && !BLACK.equals(key)
                 && !FLYOVERS.equals(key) && !INPUT_PREVIEW.equals(key) && !SCENES.equals(key) && !BEAT.equals(key)
-                && !AERIALS_AUTO.equals(key) && !AERIALS_METERED.equals(key) && !PHOTO_SHARP.equals(key) && !WATCH.equals(key));
+                && !AERIALS_AUTO.equals(key) && !AERIALS_METERED.equals(key) && !PHOTO_SHARP.equals(key) && !WATCH.equals(key)
+                // the phone link opens a server on the home Wi-Fi: only for someone who asked for it
+                && !COMPANION.equals(key)
+                && !LARGE_TEXT.equals(key) && !HIGH_CONTRAST.equals(key) && !REDUCE_MOTION.equals(key));
+    }
+
+    /** Whether the Living-room viewing preset (Large text + High-contrast borders + Reduce motion) is fully on. */
+    static boolean accessibilityPresetOn(Context c) {
+        SharedPreferences sp = of(c);
+        return on(sp, LARGE_TEXT) && on(sp, HIGH_CONTRAST) && on(sp, REDUCE_MOTION);
+    }
+
+    /** Switches all three Living-room viewing preset flags in one transaction and syncs {@link Ui}. */
+    static void setAccessibilityPreset(Context c, boolean on) {
+        of(c).edit()
+                .putBoolean(LARGE_TEXT, on)
+                .putBoolean(HIGH_CONTRAST, on)
+                .putBoolean(REDUCE_MOTION, on)
+                .apply();
+        Ui.syncPrefs(c);
     }
 
     /** Whether the aerials may stream over a connection Android calls metered (a phone's hotspot, a capped plan). */
@@ -92,6 +130,9 @@ final class Prefs {
 
     static void set(Context c, String key, boolean v) {
         of(c).edit().putBoolean(key, v).apply();
+        if (LARGE_TEXT.equals(key) || HIGH_CONTRAST.equals(key) || REDUCE_MOTION.equals(key) || ADAPTIVE_TINT.equals(key)) {
+            Ui.syncPrefs(c);
+        }
     }
 
     static final String TILE_STYLE = "set_tile_style";
@@ -114,8 +155,16 @@ final class Prefs {
 
     /** How app tiles look; from before there were four, the old glass switch decides. */
     static String tileStyle(Context c) {
-        String s = of(c).getString(TILE_STYLE, null);
-        return s != null ? s : tvos(c) ? "tvos" : on(c, GLASS_TILES) ? "glass" : "original";
+        return tileStyle(of(c));
+    }
+
+    private static String tileStyle(SharedPreferences sp) {
+        String style = sp.getString(TILE_STYLE, null);
+        return style != null ? style : defaultTileStyle(sp, layout(sp));
+    }
+
+    private static String defaultTileStyle(SharedPreferences sp, String layout) {
+        return "tvos".equals(layout) ? "tvos" : on(sp, GLASS_TILES) ? "glass" : "original";
     }
 
     /** The screensaver's scene: the photographs, famous quotes over them, or Auto, the two by turns (see Ambient). */
@@ -125,6 +174,14 @@ final class Prefs {
             R.string.saver_aerials, R.string.saver_aerial_quotes};
     /** Apple's aerial videos join Auto's turns (photographs, aerials, quotes over aerials); off, as they stream. */
     static final String AERIALS_AUTO = "set_aerials_auto";
+    /** Show the clock, date and weather overlay on the screensaver and Photo Mode (on by default). */
+    static final String SAVER_CLOCK = "set_saver_clock";
+    /** Signature tvOS home wallpaper mode: Ultra 4K (sharp + cinema dock fade), Live 4K Aerials, or Classic soft focus. */
+    static final String TVOS_WALL_MODE = "set_tvos_wall_mode";
+    static final String[] TVOS_WALL_MODES = {"ultra", "aerial", "classic"};
+    static final int[] TVOS_WALL_NAMES = {R.string.tvos_wall_ultra, R.string.tvos_wall_aerial, R.string.tvos_wall_classic};
+    /** Optional pinned favorite wallpaper key (path or asset file) kept until unpinned. */
+    static final String WALL_PINNED = "wall_pinned";
 
     /** Whether a screensaver mode streams aerials (Android 7+, where their safe connection works). */
     static boolean aerialSaver(Context c, String mode) {
@@ -137,15 +194,71 @@ final class Prefs {
         return java.util.Arrays.asList(SAVERS).contains(s) ? s : "auto";
     }
 
+    static String tvosWallMode(Context c) {
+        String m = of(c).getString(TVOS_WALL_MODE, "ultra");
+        if ("aerial".equals(m) && android.os.Build.VERSION.SDK_INT < 24) return "ultra";
+        return java.util.Arrays.asList(TVOS_WALL_MODES).contains(m) ? m : "ultra";
+    }
+
+    static boolean tvosLiveAerial(Context c) {
+        return tvos(c) && "aerial".equals(tvosWallMode(c))
+                && android.os.Build.VERSION.SDK_INT >= 24 && !Perf.light(c) && !on(c, BLACK);
+    }
+
+    static String pinnedWall(Context c) {
+        return of(c).getString(WALL_PINNED, "");
+    }
+
+    static void setPinnedWall(Context c, String key) {
+        if (key == null || key.isEmpty()) of(c).edit().remove(WALL_PINNED).apply();
+        else of(c).edit().putString(WALL_PINNED, key).apply();
+    }
+
     /**
      * The home screen's style: "aura" (the sidebar, widgets, then apps) or "tvos" (apps alone on a
      * frosted dock low on the screen, the photograph above, as on Apple TV). With the tvOS style the
      * sidebar is hidden unless {@link #DOCK_SIDEBAR} brings it back, sliding in from the left.
      */
     static final String LAYOUT = "set_layout", DOCK_SIDEBAR = "set_dock_sidebar", DOCK_WIDGETS = "set_dock_widgets";
+    static final String HOME_APPEARANCE = "set_home_appearance";
+
+    /** Light frosts Home's glass; dark smoke, as before it came, is the default. */
+    static boolean lightHomeGlass(Context c) {
+        return of(c).getBoolean(HOME_APPEARANCE, false);
+    }
 
     static boolean tvos(Context c) {
-        return "tvos".equals(of(c).getString(LAYOUT, "aura"));
+        return "tvos".equals(layout(of(c)));
+    }
+
+    private static String layout(SharedPreferences sp) {
+        return "tvos".equals(sp.getString(LAYOUT, "aura")) ? "tvos" : "aura";
+    }
+
+    static synchronized void switchLayout(Context c) {
+        SharedPreferences sp = of(c);
+        String current = layout(sp);
+        changeLayout(sp, current, "tvos".equals(current) ? "aura" : "tvos");
+    }
+
+    static synchronized void setLayout(Context c, String next) {
+        SharedPreferences sp = of(c);
+        String current = layout(sp);
+        if (!current.equals(next)) changeLayout(sp, current, next);
+    }
+
+    private static void changeLayout(SharedPreferences sp, String current, String next) {
+        // Keep the active keys for existing readers and old backups. On the first switch, their
+        // effective values (including legacy flags) become the outgoing layout's saved appearance.
+        String nextNames = sp.getString(NAME_MODE + "_" + next, defaultNameMode(next));
+        sp.edit()
+                .putString(TILE_STYLE + "_" + current, tileStyle(sp))
+                .putString(NAME_MODE + "_" + current, nameMode(sp))
+                .putString(TILE_STYLE, sp.getString(TILE_STYLE + "_" + next, defaultTileStyle(sp, next)))
+                .putString(NAME_MODE, nextNames)
+                .putBoolean(NAMES_ALWAYS, "always".equals(nextNames))
+                .putString(LAYOUT, next)
+                .apply();
     }
 
     static boolean dockSidebar(Context c) {
@@ -161,25 +274,35 @@ final class Prefs {
     static final int[] NAME_LABELS = {R.string.names_tvos, R.string.names_focus, R.string.names_always, R.string.hidden};
 
     static String nameMode(Context c) {
-        String m = of(c).getString(NAME_MODE, null);
+        return nameMode(of(c));
+    }
+
+    private static String nameMode(SharedPreferences sp) {
+        String m = sp.getString(NAME_MODE, null);
         if (m != null && java.util.Arrays.asList(NAME_MODES).contains(m)) return m;
-        if (on(c, NAMES_ALWAYS)) return "always";
-        return tvos(c) ? "tvos" : "focus";
+        if (on(sp, NAMES_ALWAYS)) return "always";
+        return defaultNameMode(layout(sp));
+    }
+
+    private static String defaultNameMode(String layout) {
+        return "tvos".equals(layout) ? "tvos" : "focus";
     }
 
     static final String WIDGET_ORDER = "set_widget_order", WIDGETS_HIDDEN = "set_widgets_hidden";
+    static final String DEFAULT_WIDGET_ORDER = "1,3,2,0";
 
-    /** The widgets' order, as indexes into their natural order (sky, stack, today). */
+    /** The widgets' order, as indexes into {@link HomeActivity#WIDGET_IDS} (sky, stack, today, hub). */
     static List<Integer> widgetOrder(Context c) {
+        int n = HomeActivity.WIDGET_IDS.length;
         List<Integer> out = new ArrayList<>();
-        for (String s : of(c).getString(WIDGET_ORDER, "0,1,2").split(",")) {
+        for (String s : of(c).getString(WIDGET_ORDER, DEFAULT_WIDGET_ORDER).split(",")) {
             try {
                 int i = Integer.parseInt(s.trim());
-                if (i >= 0 && i < 3 && !out.contains(i)) out.add(i);
+                if (i >= 0 && i < n && !out.contains(i)) out.add(i);
             } catch (NumberFormatException ignored) {
             }
         }
-        for (int i = 0; i < 3; i++) if (!out.contains(i)) out.add(i);
+        for (int i : new int[]{1, 3, 2, 0}) if (i < n && !out.contains(i)) out.add(i);
         return out;
     }
 
@@ -189,8 +312,39 @@ final class Prefs {
         of(c).edit().putString(WIDGET_ORDER, b.toString()).apply();
     }
 
+    /** Calm 2-card Aura default: Smart Stack + Quick Hub visible; Sky (weather) and Today opt-in. */
+    static Set<String> defaultHiddenWidgets() {
+        Set<String> s = new HashSet<>();
+        s.add("sky");
+        s.add("today");
+        return s;
+    }
+
+    /**
+     * Once, on the first start of 8.0: a TV that already had Aura keeps its widget row as it was
+     * (Weather, Smart Stack, Today, in its order), with Quick Hub added switched off. Only a new
+     * install gets the 2-card default.
+     */
+    static void keepWidgetsOnUpgrade(Context c) {
+        SharedPreferences dev = device(c);
+        if (dev.getBoolean("widgets_80", false)) return;
+        if (dev.getBoolean("welcomed", false)) {
+            for (Profiles.Profile p : Profiles.all(c)) {
+                SharedPreferences sp = of(c, p.id);
+                Set<String> hidden = new HashSet<>(sp.getStringSet(WIDGETS_HIDDEN, new HashSet<>()));
+                hidden.add("hub");
+                SharedPreferences.Editor ed = sp.edit().putStringSet(WIDGETS_HIDDEN, hidden);
+                if (!sp.contains(WIDGET_ORDER)) ed.putString(WIDGET_ORDER, "0,1,2,3");
+                ed.apply();
+            }
+        }
+        dev.edit().putBoolean("widgets_80", true).apply();
+    }
+
     static Set<String> hiddenWidgets(Context c) {
-        return new HashSet<>(of(c).getStringSet(WIDGETS_HIDDEN, new HashSet<>()));
+        SharedPreferences sp = of(c);
+        if (!sp.contains(WIDGETS_HIDDEN)) return defaultHiddenWidgets();
+        return new HashSet<>(sp.getStringSet(WIDGETS_HIDDEN, new HashSet<>()));
     }
 
     static void hideWidget(Context c, String id, boolean hide) {

@@ -38,7 +38,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 /**
  * Living wallpaper: nature photos drifting in a slow Ken Burns move with long crossfades.
@@ -48,6 +47,8 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
 
     static final class Wallpaper {
         final String file, place, region, line, author, license, mood;
+        /** A film's title logo (a PNG beside the picture), drawn in its caption in place of the name; "" for none. */
+        final String logo;
         /** Imported photographs live on disk at {@code path} and carry their {@code day} (yyyy-MM-dd). */
         final String path, day;
         final int accent;
@@ -69,6 +70,7 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
             line = o.optString("line");
             author = o.optString("author");
             license = o.optString("license");
+            logo = o.optString("logo");
             int a;
             try {
                 a = Color.parseColor(o.optString("accent", "#8AA4C8"));
@@ -98,9 +100,35 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         void onTick(long now);
     }
 
+    /** Snapshot of the wallpaper on screen, shared across Home and Screensaver for seamless continuity. */
+    static final class LiveState {
+        final String key;
+        final float driftT, s0, s1, x0, x1, y0, y1;
+        final long at;
+
+        LiveState(String key, float driftT, float s0, float s1, float x0, float x1, float y0, float y1, long at) {
+            this.key = key;
+            this.driftT = driftT;
+            this.s0 = s0;
+            this.s1 = s1;
+            this.x0 = x0;
+            this.x1 = x1;
+            this.y0 = y0;
+            this.y1 = y1;
+            this.at = at;
+        }
+    }
+
+    static volatile LiveState liveState;
+
+    static String wallKey(Wallpaper w) {
+        return w == null ? "" : w.black ? "black" : !w.path.isEmpty() ? w.path : w.file;
+    }
+
     // a photograph stays a minute and a half, drifting slowly the whole while: calmer to rest your eyes
     // on, and fewer crossfades, which are the heaviest frames the home screen draws
-    private static final long FADE_MS = 2_800, DRIFT_MS = 96_000;
+    private static final long FADE_MS = 2_800, FAST_FADE_MS = 650, DRIFT_MS = 96_000;
+    private static final int HISTORY_MAX = 16;
     /** How long a photograph stays: 90 seconds on the home screen; the screensaver moves on sooner. */
     private long showMs = 90_000;
 
@@ -124,7 +152,7 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         float mixed;
         /** Light mode: {@code steady} carries the shade and its grain, baked for a {@code bakedW}x{@code bakedH} screen. */
         boolean baked;
-        int bakedW, bakedH;
+        int bakedW, bakedH, bakedMode;
         /** Light mode 1:1 screen-sized steady copy with matrix {@code bakedM} and steady dimming {@code bakedLevel} pre-applied. */
         Bitmap bakedBitmap;
         final Matrix bakedM = new Matrix();
@@ -132,6 +160,7 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         ColorFilter relDim;
         /** {@code steady} is being made again on the loader, which reads {@code sharp}: freeing waits for it. */
         boolean remaking, dropped;
+        long remakeFailAt;
         /** A GIF's frames, played by the render thread; {@code sharp} keeps its first frame for the glass. */
         Drawable anim;
         ColorFilter animFilter;
@@ -147,6 +176,7 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         long drift0;
         float alpha;
         float s0, s1, x0, x1, y0, y1;
+        float restoreDriftT = -1f;
         final Matrix m = new Matrix();
 
         synchronized BitmapShader tintedShader(ColorFilter cf) {
@@ -182,7 +212,24 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         }
     }
 
-    private final List<Wallpaper> walls = new ArrayList<>(), builtIn = new ArrayList<>();
+    private static final class WallList {
+        final long stamp;
+        final List<Wallpaper> walls;
+
+        WallList(long stamp, List<Wallpaper> walls) {
+            this.stamp = stamp;
+            this.walls = walls;
+        }
+    }
+
+    /** Bundled wallpapers parsed once per process so recreations and Ambient don't re-read assets. */
+    private static volatile List<Wallpaper> BUILT_IN;
+
+    private final List<Wallpaper> walls = new ArrayList<>();
+    private final ArrayList<String> history = new ArrayList<>();
+    private int historyPos = -1;
+    private boolean fastFade, manualStep;
+    private LiveState pendingRestore;
     private final java.util.concurrent.CopyOnWriteArraySet<ColorFilter> glassFilters = new java.util.concurrent.CopyOnWriteArraySet<>();
     private long wallStamp = -1;
     /** A photograph just sent from a phone, to go on next. */
@@ -192,6 +239,23 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     // just below the screen's priority: the first photograph is waited for, but never at a frame's expense
     private final ExecutorService io = Compat.background("photos", android.os.Process.THREAD_PRIORITY_DEFAULT + 4);
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable restFrame = this::onRestFrame;
+    /** Cold-start fast upgrade: as soon as Gallery downloads its first 4K photo, replace fallback aurora.webp immediately. */
+    private final Runnable onGalleryUpdated = () -> main.post(this::handleGalleryUpdated);
+
+    private void handleGalleryUpdated() {
+        wallStamp = -1;
+        if (!running) return;
+        if (current != null && current.wall != null && !current.wall.onDisk() && !current.wall.black) {
+            reload();
+        } else if (current == null && loading) {
+            stale = true;
+        }
+    }
+
+    private void onRestFrame() {
+        if (running) doFrame(0);
+    }
     private final Random rnd = new Random();
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
     private final Paint flatPaint = new Paint(Paint.DITHER_FLAG);
@@ -204,7 +268,7 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     private Slide current, incoming;
     private Listener listener;
     private int index;
-    private boolean running, loading;
+    private boolean running, loading, loadingForStale;
     private long nextAt, introStart = -1, parallaxStart = -10_000;
     private float intro = 1f, parallax, parallaxFrom, parallaxTo;
     private int accent = 0xFF8AA4C8, accentFrom = accent, accentTo = accent;
@@ -223,52 +287,74 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     /** Home's last key press, -1 before the first (and always in the screensaver); and photo mode. */
     private long keyAt = -1;
     private boolean photoMode;
+    /** The screensaver's slideshow: home's pinned photograph neither holds it nor is unpinned by its Left/Right. */
+    private boolean saver;
+    /** Home's pinned photograph, read when it starts and kept as it's changed here: not asked of the settings each frame. */
+    private String pinCache = "";
     /** How long the drift has stood still in all, and since when it stands still now (-1 while it moves). */
     private long stillMs, stillSince = -1;
     /** How much of the finished frame is drawn so far (see {@link #onDraw}). */
     private float drawn;
 
+    private static List<Wallpaper> builtIn(Context c) {
+        List<Wallpaper> list = BUILT_IN;
+        if (list != null) return list;
+        synchronized (Backdrop.class) {
+            list = BUILT_IN;
+            if (list != null) return list;
+            List<Wallpaper> loaded = new ArrayList<>();
+            try (InputStream in = c.getAssets().open("wallpapers/wallpapers.json")) {
+                JSONArray arr = new JSONArray(new String(readAll(in), StandardCharsets.UTF_8));
+                for (int i = 0; i < arr.length(); i++) loaded.add(new Wallpaper(arr.getJSONObject(i)));
+            } catch (Exception ignored) {
+            }
+            list = java.util.Collections.unmodifiableList(loaded);
+            if (!loaded.isEmpty()) BUILT_IN = list;
+            return list;
+        }
+    }
+
     Backdrop(Context c) {
         super(c);
         prefs = c.getSharedPreferences("aura", Context.MODE_PRIVATE);
-        try (InputStream in = c.getAssets().open("wallpapers/wallpapers.json")) {
-            JSONArray arr = new JSONArray(new String(readAll(in), StandardCharsets.UTF_8));
-            for (int i = 0; i < arr.length(); i++) builtIn.add(new Wallpaper(arr.getJSONObject(i)));
-        } catch (Exception ignored) {
-        }
-        refreshWalls();
+        walls.addAll(builtIn(c));
         // each launch continues with the next photo in the rotation
         index = prefs.getInt("wall", -1) + 1;
     }
 
+    private static long computeWallStamp(Context c) {
+        boolean daily = Prefs.on(c, Prefs.DAILY), only = Prefs.on(c, Prefs.MINE_ONLY), black = Prefs.on(c, Prefs.BLACK);
+        return (((((Daily.stamp(c) * 31 + Gallery.stamp(c)) * 31 + Mine.stamp(c)) * 31 + Gallery.sourcesMask(c)) * 4
+                + (daily ? 1 : 0) + (only ? 2 : 0)) * 2 + (black ? 1 : 0));
+    }
+
     /**
      * Photos sent from a phone, then imported photographs (each newest first), then the built-in
-     * set; re-read only when something has been written or a switch has changed.
+     * set; re-read off the main thread only when something has been written or a switch has changed.
      */
-    private void refreshWalls() {
-        Context c = getContext();
+    private WallList readWalls(Context c, long prevStamp, boolean empty) {
         boolean daily = Prefs.on(c, Prefs.DAILY), only = Prefs.on(c, Prefs.MINE_ONLY), black = Prefs.on(c, Prefs.BLACK);
-        long stamp = (((Daily.stamp(c) * 31 + Gallery.stamp(c)) * 31 + Mine.stamp(c)) * 4 + (daily ? 1 : 0) + (only ? 2 : 0)) * 2 + (black ? 1 : 0);
-        if (stamp == wallStamp && !walls.isEmpty()) return;
-        wallStamp = stamp;
-        walls.clear();
+        long stamp = computeWallStamp(c);
+        if (stamp == prevStamp && !empty) return null;
+        List<Wallpaper> out = new ArrayList<>();
         if (black) {
             try {
-                walls.add(new Wallpaper(new JSONObject().put("kind", "black").put("accent", "#5A6A8C")));
+                out.add(new Wallpaper(new JSONObject().put("kind", "black").put("accent", "#5A6A8C")));
             } catch (org.json.JSONException ignored) {
             }
-            return;
+            return new WallList(stamp, out);
         }
         List<Wallpaper> mine = Mine.walls(c);
-        walls.addAll(mine);
+        out.addAll(mine);
         // "only your photos" with none left falls back to everything, never to a black screen
-        if (only && !mine.isEmpty()) return;
+        if (only && !mine.isEmpty()) return new WallList(stamp, out);
         if (daily) {
-            walls.addAll(Daily.walls(c));
-            walls.addAll(Gallery.walls(c));
+            out.addAll(Daily.walls(c));
+            out.addAll(Gallery.walls(c));
         }
         // The bundled northern lights is the wall only while nothing else is there: a first start, no internet
-        if (walls.isEmpty()) walls.addAll(builtIn);
+        if (out.isEmpty()) out.addAll(builtIn(c));
+        return new WallList(stamp, out);
     }
 
     /** The newest imported photograph not yet shown: it goes on before anything else, once. */
@@ -285,18 +371,162 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     /** Puts the photograph at {@code path} on next, straight away: a phone has just sent it. */
     void show(String path) {
         wanted = path;
-        if (!loading && incoming == null && pending == null) nextAt = 0;
+        wallStamp = -1;
+        stale = true;
+        pendingRestore = null;
+        manualStep = false;
+        if (pending != null) {
+            deferRecycle(pending);
+            pending = null;
+        }
+        nextAt = 0;
         kick();
     }
 
+    /** Captures the active wallpaper and its exact drift pose so Home and Screensaver stay continuous. */
+    void saveLiveState() {
+        if (current == null || current.wall == null) return;
+        long now = SystemClock.uptimeMillis();
+        liveState = new LiveState(wallKey(current.wall), drift(current, now),
+                current.s0, current.s1, current.x0, current.x1, current.y0, current.y1, now);
+    }
+
+    /** Restores a fresh {@link #liveState} (< 20s old), keeping wallpaper and Ken Burns trajectory continuous. */
+    void restoreLiveState() {
+        LiveState st = liveState;
+        if (st == null || st.key == null || st.key.isEmpty()) return;
+        long now = SystemClock.uptimeMillis();
+        long age = now - st.at;
+        if (age < 0 || age >= 20_000L) return;
+        if (current != null && current.wall != null && st.key.equals(wallKey(current.wall))) {
+            if (!current.baked) {
+                float t = Ui.clamp(st.driftT, 0f, 1f);
+                if (calm || Ui.reduceMotion) {
+                    current.s0 = current.s1 = st.s0 + (st.s1 - st.s0) * t;
+                    current.x0 = current.x1 = st.x0 + (st.x1 - st.x0) * t;
+                    current.y0 = current.y1 = st.y0 + (st.y1 - st.y0) * t;
+                } else {
+                    current.s0 = st.s0;
+                    current.s1 = st.s1;
+                    current.x0 = st.x0;
+                    current.x1 = st.x1;
+                    current.y0 = st.y0;
+                    current.y1 = st.y1;
+                }
+                current.drift0 = driftNow(now) - Math.round(t * DRIFT_MS);
+                place(current, now);
+                invalidateMirrors();
+                invalidate();
+            }
+            return;
+        }
+        wanted = st.key;
+        pendingRestore = st;
+        if (!loading && incoming == null && pending == null) nextAt = 0;
+        if (running) kick();
+    }
+
+    /** Steps immediately to the next ({@code dir > 0}) or previous ({@code dir < 0}) wallpaper with a 650ms crossfade. */
+    boolean step(int dir) {
+        if (dir == 0 || io.isShutdown()) return false;
+        if (current != null && current.wall != null && current.wall.black) return false;
+        if (dir < 0) {
+            int target = -1;
+            for (int p = historyPos - 1; p >= 0; p--) {
+                if (indexOfWall(history.get(p)) >= 0) {
+                    target = p;
+                    break;
+                }
+            }
+            if (target < 0) return false;
+            unpinOnStep();
+            historyPos = target;
+            wanted = history.get(target);
+        } else {
+            int target = -1;
+            for (int p = historyPos + 1; p < history.size(); p++) {
+                if (indexOfWall(history.get(p)) >= 0) {
+                    target = p;
+                    break;
+                }
+            }
+            if (target >= 0) {
+                unpinOnStep();
+                historyPos = target;
+                wanted = history.get(target);
+            } else {
+                // Only refuse to step when the on-disk wall stamp still matches our single-wall snapshot.
+                if (walls.size() <= 1 && current != null && onWall(current.wall)
+                        && wallStamp == computeWallStamp(getContext())) return false;
+                unpinOnStep();
+                wanted = null;
+            }
+        }
+        pendingRestore = null;
+        if (pending != null) {
+            pending.recycle();
+            pending = null;
+        }
+        if (loading) {
+            generation++;
+            loading = false;
+        }
+        fastFade = true;
+        manualStep = true;
+        nextAt = 0;
+        load(index + (dir > 0 ? 1 : -1), current == null);
+        kick();
+        return true;
+    }
+
+    /** Pins the current wallpaper as favorite (returns true), or unpins if already pinned (returns false). */
+    boolean togglePin(Context c) {
+        if (saver || current == null || current.wall == null || current.wall.black) return false;
+        String k = wallKey(current.wall);
+        if (k.isEmpty()) return false;
+        if (k.equals(pinCache)) {
+            setPin(c, "");
+            nextAt = SystemClock.uptimeMillis() + showMs;
+            kick();
+            return false;
+        }
+        setPin(c, k);
+        return true;
+    }
+
+    /** Whether the wallpaper currently on screen is pinned. */
+    boolean isPinned(Context c) {
+        if (current == null || current.wall == null) return false;
+        String pin = pinCache;
+        return !pin.isEmpty() && wallKey(current.wall).equals(pin);
+    }
+
+    private int indexOfWall(String k) {
+        if (k == null || k.isEmpty()) return -1;
+        for (int i = 0; i < walls.size(); i++) {
+            if (k.equals(wallKey(walls.get(i)))) return i;
+        }
+        return -1;
+    }
+
     /**
-     * The list of photographs changed (a switch, or a photo removed): move on to the new set. If
-     * a crossfade or load is under way, the move happens the moment it ends, not a cycle later.
+     * The list of photographs changed (a switch, profile change, or a photo removed): discard any
+     * stale pending/in-flight decode and move immediately to the new set (bypassing QUIET_MS).
      */
     void reload() {
         wallStamp = -1;
         stale = true;
-        skip();
+        pinCache = saver ? "" : Prefs.pinnedWall(getContext());
+        if (pending != null) {
+            deferRecycle(pending);
+            pending = null;
+        }
+        if (loading) {
+            generation++;
+            loading = false;
+        }
+        nextAt = 0;
+        kick();
     }
 
     void setListener(Listener l) {
@@ -318,17 +548,40 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     /** A press of home's remote: Light mode changes no photograph for a while after one, and a resting drift (HIGH) moves again. */
     void keyed(long at) {
         keyAt = at;
-        if (stillSince >= 0 && !calm) kick();
+        if (stillSince >= 0 && !calm) {
+            main.removeCallbacks(restFrame);
+            kick();
+        }
     }
 
     /** Photo mode keeps HIGH's drift going without presses, and in Light mode each photograph stays three minutes. */
     void setPhotoMode(boolean on) {
+        boolean was = photoMode;
         photoMode = on;
-        if (stillSince >= 0 && !calm) kick();
+        if (was && !on) invalidateMirrors();
+        if (stillSince >= 0) {
+            main.removeCallbacks(restFrame);
+            kick();
+        }
     }
 
     void setIntro(boolean on) {
         if (on) intro = 0f;
+    }
+
+    void setSaver(boolean on) {
+        saver = on;
+        if (on) pinCache = "";
+    }
+
+    private void setPin(Context c, String k) {
+        pinCache = k;
+        Prefs.setPinnedWall(c, k);
+    }
+
+    /** A step by hand moves on from home's pin; the screensaver's leaves it alone. */
+    private void unpinOnStep() {
+        if (!saver && !pinCache.isEmpty()) setPin(getContext(), "");
     }
 
     /** Light mode: the drift redrawn twice a second; slow enough that its steps can't be seen. */
@@ -337,23 +590,50 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     void start() {
         if (running) return;
         running = true;
+        pinCache = saver ? "" : Prefs.pinnedWall(getContext());
+        Gallery.addUpdateListener(onGalleryUpdated);
+        main.removeCallbacks(restFrame);
         long now = SystemClock.uptimeMillis();
+        if (keyAt < 0) keyAt = now;
+        // a built-in photo on show and photos written to disk while home was away: one of them now, not
+        // after a whole showing; a built-in chosen on purpose (nothing new written) keeps its time
+        if (current != null && current.wall != null && !current.wall.onDisk() && !current.wall.black
+                && wallStamp != computeWallStamp(getContext())) {
+            wallStamp = -1;
+            stale = true;
+        }
         if (current == null && !loading) load(index, true);
-        else nextAt = wanted != null ? 0 : Math.max(nextAt, now + 6_000);
+        else nextAt = (wanted != null || stale) ? 0 : Math.max(nextAt, now + 6_000);
         play(current, true);
+        syncAmbientTint();
         Choreographer.getInstance().postFrameCallback(this);
     }
 
     void stop() {
         running = false;
+        Gallery.removeUpdateListener(onGalleryUpdated);
+        main.removeCallbacks(restFrame);
         Choreographer.getInstance().removeFrameCallback(this);
+        if (loading) {
+            loading = false;
+            generation++;
+            if (loadingForStale) {
+                stale = true;
+                loadingForStale = false;
+            }
+        }
         if (incoming != null) {
+            fastFade = false;
             play(current, false);
-            if (current != null) current.recycle();
+            Slide old = current;
             current = incoming;
             current.alpha = 1f;
             incoming = null;
             accent = accentTo;
+            syncAmbientTint();
+            invalidateMirrors();
+            deferRecycle(old);
+            nextAt = (wanted != null || stale) ? 0 : SystemClock.uptimeMillis() + showMs;
         }
         play(current, false);
     }
@@ -367,17 +647,24 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
 
     /** Drop the photos when the system is short on memory; they fade back in on return. */
     void trim(int level) {
-        if (running || level < ComponentCallbacks2.TRIM_MEMORY_MODERATE) return;
+        if (running) return;
+        boolean uiHiddenTight = level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && Perf.tightRam(getContext());
+        if (level < ComponentCallbacks2.TRIM_MEMORY_BACKGROUND && !uiHiddenTight) return;
         keepStandIn();
+        keepPlace();
         play(current, false);
         play(incoming, false);
         if (current != null) current.recycle();
         if (incoming != null) incoming.recycle();
         if (pending != null) pending.recycle();
+        flushRetiring();
         current = null;
         incoming = null;
         pending = null;
         loading = false;
+        loadingForStale = false;
+        fastFade = false;
+        manualStep = false;
         generation++;
         // with the small copy on screen there's no rise from black: the photograph fades in over it
         intro = standIn != null ? 1f : 0f;
@@ -394,17 +681,101 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     private long standInFadeAt = -1;
     private static final long STAND_IN_FADE_MS = 280;
 
+    /**
+     * The photograph let go comes back as itself, where its drift had got to: reloaded with nothing
+     * asked for, the next card was dealt as at a cold start, so home came back from the screensaver
+     * (which lets it go on a small TV) or from an app with another photograph, looking restarted.
+     */
+    private void keepPlace() {
+        Slide s = current;
+        if (s == null || s.wall == null || s.wall.black || wanted != null) return;
+        String k = wallKey(s.wall);
+        if (k.isEmpty()) return;
+        long now = SystemClock.uptimeMillis();
+        wanted = k;
+        pendingRestore = new LiveState(k, drift(s, now), s.s0, s.s1, s.x0, s.x1, s.y0, s.y1, now);
+    }
+
     private void keepStandIn() {
         if (standIn != null || current == null) return;
         // never a resting copy with the shade baked in: the shade is drawn over the small copy
-        Bitmap src = current.steady != null && !current.baked && !current.steady.isRecycled() ? current.steady : current.sharp;
-        if (src == null || src.isRecycled()) return;
-        try {
-            standIn = Bitmap.createScaledBitmap(src, Math.max(1, src.getWidth() / 3), Math.max(1, src.getHeight() / 3), true);
-        } catch (RuntimeException | OutOfMemoryError e) {
-            standIn = null;
-        }
+        standIn = third(current.steady != null && !current.baked && !current.steady.isRecycled() ? current.steady : current.sharp);
         standInFadeAt = -1;
+    }
+
+    /** Gives {@code to} (the screensaver) a small copy of this photograph, so it opens on it rather than on black. */
+    void lendStandIn(Backdrop to) {
+        if (to == null || to.standIn != null) return;
+        if (standIn != null && !standIn.isRecycled()) {
+            try {
+                to.standIn = standIn.copy(standIn.getConfig() != null ? standIn.getConfig() : Bitmap.Config.RGB_565, false);
+            } catch (RuntimeException | OutOfMemoryError ignored) {
+            }
+        }
+        if (to.standIn == null && current != null) to.standIn = third(current.sharp);
+        to.standInFadeAt = -1;
+        if (to.standIn != null) to.intro = 1f;
+    }
+
+    /** A third-size copy of {@code src} (0.4 MB, not 4), or null. */
+    private static Bitmap third(Bitmap src) {
+        if (src == null || src.isRecycled()) return null;
+        try {
+            return Bitmap.createScaledBitmap(src, Math.max(1, src.getWidth() / 3), Math.max(1, src.getHeight() / 3), true);
+        } catch (RuntimeException | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    /** A copy of the photograph on show, {@code w} pixels wide (null with none): for a card to show it. */
+    Bitmap picture(int w) {
+        Bitmap src = current != null ? current.sharp : null;
+        if (src == null || src.isRecycled() || w <= 0) return null;
+        try {
+            int h = Math.max(1, Math.round(src.getHeight() * (w / (float) src.getWidth())));
+            return Bitmap.createScaledBitmap(src, w, h, true);
+        } catch (RuntimeException | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    private final List<Slide> retiring = new ArrayList<>();
+
+    private void invalidateMirrors() {
+        lastMirror = SystemClock.uptimeMillis();
+        for (int i = 0; i < mirrors.size(); i++) {
+            View v = mirrors.get(i);
+            if (v.isShown() && v.getAlpha() > 0f) v.invalidate();
+        }
+    }
+
+    /** Lets RenderThread finish frame N-1 before freeing a retired slide's bitmaps and tinted blurs. */
+    private void deferRecycle(Slide old) {
+        if (old == null) return;
+        if (!isAttachedToWindow()) {
+            old.recycle();
+            return;
+        }
+        retiring.add(old);
+        postOnAnimation(() -> postOnAnimation(() -> {
+            if (retiring.remove(old)) old.recycle();
+        }));
+    }
+
+    private void flushRetiring() {
+        for (int i = 0; i < retiring.size(); i++) retiring.get(i).recycle();
+        retiring.clear();
+    }
+
+    private void postRecycle(Bitmap b) {
+        if (b == null || b.isRecycled()) return;
+        if (!isAttachedToWindow()) {
+            b.recycle();
+            return;
+        }
+        postOnAnimation(() -> postOnAnimation(() -> {
+            if (!b.isRecycled()) b.recycle();
+        }));
     }
 
     private void dropStandIn() {
@@ -416,25 +787,33 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     /** The small copy, filling the screen as the photograph does; how much of it still shows (1 = all). */
     private float drawStandIn(Canvas c) {
         if (standIn == null) return 0f;
+        float rem = 1f;
+        if (current != null) {
+            long now = SystemClock.uptimeMillis();
+            if (standInFadeAt < 0) standInFadeAt = now;
+            float f = (now - standInFadeAt) / (float) STAND_IN_FADE_MS;
+            if (f >= 1f) {
+                // Never recycle a bitmap synchronously inside onDraw while RenderThread may still read it.
+                Bitmap old = standIn;
+                standIn = null;
+                standInFadeAt = -1;
+                postRecycle(old);
+                return 0f;
+            }
+            rem = 1f - f;
+        }
         float k = Math.max(getWidth() / (float) standIn.getWidth(), getHeight() / (float) standIn.getHeight()) * 1.08f;
         tmp.setScale(k, k);
         tmp.postTranslate((getWidth() - standIn.getWidth() * k) / 2f, (getHeight() - standIn.getHeight() * k) / 2f);
         paint.setAlpha(255);
         c.drawBitmap(standIn, tmp, paint);
-        if (current == null) return 1f;
-        long now = SystemClock.uptimeMillis();
-        if (standInFadeAt < 0) standInFadeAt = now;
-        float f = (now - standInFadeAt) / (float) STAND_IN_FADE_MS;
-        if (f >= 1f) {
-            dropStandIn();
-            return 0f;
-        }
-        return 1f - f;
+        return rem;
     }
 
     /** Releases the background loader, callbacks and bitmaps when the host window is torn down. */
     void release() {
         stop();
+        Gallery.removeUpdateListener(onGalleryUpdated);
         main.removeCallbacksAndMessages(null);
         trim(ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
         dropStandIn();
@@ -454,17 +833,23 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
      * Rack focus: 1 pulls the photograph soft and dim behind the interface, 0 brings it back sharp.
      */
     void setDefocus(float to, long ms) {
-        if (to == defocusTo && SystemClock.uptimeMillis() - defocusStart >= defocusMs) return;
+        // the same focus asked for again (home wakes it on every key): a fade on its way there carries
+        // on rather than starting over, or a held D-pad kept the photograph redrawn every frame
+        if (to == defocusTo && (ms > 0 || defocus == to)) return;
         defocusFrom = defocus;
         defocusTo = to;
         defocusMs = Math.max(1, ms);
         defocusStart = SystemClock.uptimeMillis();
-        if (ms <= 0) defocus = to;
-        invalidate();
+        if (ms <= 0) {
+            defocus = to;
+            invalidate();
+        }
         kick();
     }
 
     void setParallax(float px) {
+        // Moving between tiles in the same column does not move the photograph.
+        if (px == parallaxTo) return;
         parallaxFrom = parallax;
         parallaxTo = px;
         parallaxStart = SystemClock.uptimeMillis();
@@ -473,6 +858,15 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
 
     int accent() {
         return accent;
+    }
+
+    /** Syncs the current wallpaper accent into {@link Ui#ambientTint} for adaptive glass tinting (HIGH mode). */
+    void syncAmbientTint() {
+        if (calm || !Prefs.on(getContext(), Prefs.ADAPTIVE_TINT)) {
+            Ui.ambientTint = 0;
+        } else if (current != null || incoming != null) {
+            Ui.ambientTint = accent;
+        }
     }
 
     /** Zero-based position of the photograph now on show, for the folio. */
@@ -491,13 +885,6 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
 
     boolean hasImage() {
         return current != null;
-    }
-
-    /** How far the photograph on show is through its time on screen, 0 to 1. */
-    float shown() {
-        Slide s = incoming != null ? incoming : current;
-        if (s == null) return 0f;
-        return Math.min(1f, (SystemClock.uptimeMillis() - s.start) / (float) (showMs + FADE_MS));
     }
 
     Wallpaper wallpaper() {
@@ -537,16 +924,17 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     public void doFrame(long frameTimeNanos) {
         if (!running) return;
         long now = SystemClock.uptimeMillis();
-        // a crossfade (or the intro) changes what the glass shows; the rack focus changes only the photograph
-        boolean cross = incoming != null || intro < 1f || standIn != null;
-        boolean fade = cross || now - defocusStart < defocusMs;
-        boolean parallax = now - parallaxStart < PARALLAX_MS;
+        // a crossfade (or the intro) changes what the glass shows; the rack focus changes only the photograph.
+        // Don't spin Choreographer while waiting for the first photo to decode (introStart < 0 or static standIn).
+        boolean cross = incoming != null || (intro < 1f && introStart >= 0) || (standIn != null && current != null);
+        boolean fade = cross || (now >= defocusStart && now - defocusStart < defocusMs);
+        boolean parallax = now >= parallaxStart && now - parallaxStart < PARALLAX_MS;
         // Light mode: the photograph holds still (see path), so nothing is redrawn while nothing
         // changes. On a slow TV each redraw of the photograph and its glass took the GPU 15 ms, and
         // the drift's two a second landed in the middle of remote presses as stutter. HIGH: it drifts
         // while home is in use and in photo mode; ten minutes after the last press anywhere else
         // (under a panel, editing) it rests until the next one, its clock stopped with it
-        boolean still = calm || keyAt >= 0 && !photoMode && now - keyAt >= STILL_MS;
+        boolean still = calm || Ui.reduceMotion || (keyAt >= 0 && !photoMode && now - keyAt >= STILL_MS);
         if (still != (stillSince >= 0)) {
             if (still) {
                 stillSince = now;
@@ -557,20 +945,32 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         }
         long driftEvery = 66;
         boolean drift = !still && now - lastDrift >= driftEvery;
-        boolean busy = fade || parallax || drift;
+        // A frame can arrive after the animation deadline. Draw its exact endpoint once before resting.
+        boolean moved = cross || parallax || drift || this.parallax != parallaxTo;
+        boolean busy = moved || fade || defocus != defocusTo;
 
         if (busy) {
-            frame++;
             if (drift) lastDrift = now;
             step(now);
-            invalidate();
-            for (int i = 0; i < ticks.size(); i++) ticks.get(i).onTick(now);
+            boolean redraw = moved || blursOnDefocus(current) || dimLevelFor(defocus) != dimLevel;
+            if (redraw) {
+                frame++;
+                invalidate();
+            }
+            for (int i = 0; i < ticks.size(); i++) {
+                Tick t = ticks.get(i);
+                if (photoMode && t instanceof Bloom) continue;
+                t.onTick(now);
+            }
             // blur is 1/22 scale, so a 4dp parallax nudge is invisible inside glass; keep mirrors cached while focus animates
             // through a crossfade the glass follows every third frame: its blur changes too slowly for
             // the difference to show, and two dozen panes redrawn per frame is what made fades stutter.
             // Not through a rack focus: the glass's blur is the same at any focus, and every move of the
             // focus between the apps and the widgets had all of it redrawn twenty times a second
-            if (cross ? frame % 3 == 0 : !parallax && now - lastMirror >= (calm ? 500 : 200)) {
+            if (!photoMode && (cross ? frame % 3 == 0 : drift && now - lastMirror >= (calm ? 500 : 200))) {
+                if (incoming != null && !calm && Prefs.on(getContext(), Prefs.ADAPTIVE_TINT) && current != null) {
+                    Ui.ambientTint = accent;
+                }
                 lastMirror = now;
                 for (int i = 0; i < mirrors.size(); i++) {
                     View v = mirrors.get(i);
@@ -581,9 +981,10 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         // a resting copy made for another softness, Light mode switched either way, or another screen
         fit(current);
         fit(incoming);
-        // Light mode: no decode and no crossfade within ten seconds of a press, so neither lands in
-        // a run of them; a photograph that arrived meanwhile goes on once the remote rests
-        boolean quiet = !calm || keyAt < 0 || now - keyAt >= QUIET_MS;
+        // Light mode: no automatic decode or crossfade within ten seconds of a press;
+        // explicit reloads (source/profile/Pure Black/delete) and wanted phone uploads apply right away.
+        boolean urgent = stale || wanted != null || manualStep;
+        boolean quiet = !calm || urgent || keyAt < 0 || now - keyAt >= QUIET_MS;
         if (pending != null && incoming == null && quiet) {
             Slide p = pending;
             pending = null;
@@ -591,25 +992,47 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
             begin(p);
             return;
         }
+        String pin = pinCache;
+        boolean heldByPin = !pin.isEmpty() && !photoMode && !manualStep && wanted == null && !stale
+                && current != null && current.wall != null && pin.equals(wallKey(current.wall));
         long due = nextAt + (calm && photoMode && wanted == null && !stale ? Math.max(0, PHOTO_SHOW_MS - showMs) : 0);
-        if (incoming == null && pending == null && !loading && now >= due && quiet && current != null) {
-            // the list looked at again each turn (a file date or two): with a single photograph on
-            // the wall nothing loaded, so nothing ever re-read it, and a source switched off (its
-            // photographs removed) or new ones imported went unseen until Aura started again
-            refreshWalls();
-            if (!walls.isEmpty() && (walls.size() > 1 || wanted != null || stale || !onWall(current.wall))) load(index + 1, false);
-            else nextAt = now + showMs;
+        if (incoming == null && pending == null && !loading && !heldByPin && now >= due && quiet && current != null) {
+            // refreshes the photograph list off the main thread before deciding whether to decode next
+            load(index + 1, false);
         }
         Choreographer ch = Choreographer.getInstance();
-        if (fade || parallax || incoming != null) ch.postFrameCallback(this);
-        // still, only the next photograph's time is looked out for
-        else if (still) ch.postFrameCallbackDelayed(this, 1000);
-        else ch.postFrameCallbackDelayed(this, Math.max(0, lastDrift + driftEvery - SystemClock.uptimeMillis() - 4));
+        main.removeCallbacks(restFrame);
+        if (fade || parallax || incoming != null) {
+            ch.postFrameCallback(this);
+        } else if (still) {
+            if (!heldByPin) {
+                // still, only the next photograph's time is looked out for: Choreographer stays idle
+                long wake = due;
+                if (!quiet && (pending != null || now >= due)) wake = Math.max(due, keyAt + QUIET_MS);
+                if (current == null && !loading) wake = nextAt;
+                scheduleRest(now, wake);
+            }
+        } else {
+            ch.postFrameCallbackDelayed(this, Math.max(0, lastDrift + driftEvery - SystemClock.uptimeMillis() - 4));
+        }
+    }
+
+    private void scheduleRest(long now, long wakeAt) {
+        if (!running) return;
+        main.removeCallbacks(restFrame);
+        main.postDelayed(restFrame, Math.max(1000L, wakeAt - now));
+    }
+
+    private void scheduleRetryOrNext(long now, long wakeAt) {
+        if (!running) return;
+        if (stillSince >= 0 || calm || Ui.reduceMotion) scheduleRest(now, wakeAt);
+        else kick();
     }
 
     /** Something has started to move: frames at once, not at the drift's next step. */
-    private void kick() {
+    void kick() {
         if (!running) return;
+        main.removeCallbacks(restFrame);
         Choreographer ch = Choreographer.getInstance();
         ch.removeFrameCallback(this);
         ch.postFrameCallback(this);
@@ -618,28 +1041,36 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     private void step(long now) {
         if (introStart >= 0) {
             intro = Math.min(1f, (now - introStart) / (float) INTRO_MS);
-            if (intro >= 1f) introStart = -1;
+            if (intro >= 1f) {
+                introStart = -1;
+                invalidateMirrors();
+            }
         }
         if (incoming != null) {
-            float f = Math.min(1f, (now - incoming.start) / (float) FADE_MS);
+            long fadeDur = fastFade ? FAST_FADE_MS : FADE_MS;
+            float f = Math.min(1f, (now - incoming.start) / (float) fadeDur);
             incoming.alpha = f * f * (3 - 2 * f);
             accent = Ui.mix(accentFrom, accentTo, incoming.alpha);
             if (f >= 1f) {
+                fastFade = false;
                 play(current, false);
-                if (current != null) current.recycle();
+                Slide old = current;
                 current = incoming;
                 incoming = null;
                 current.alpha = 1f;
                 accent = accentTo;
+                syncAmbientTint();
+                invalidateMirrors();
+                deferRecycle(old);
                 // a photo sent from the phone meanwhile goes straight on next
                 nextAt = now + (wanted != null || stale ? 0 : showMs);
             }
         }
         float p = Math.min(1f, (now - parallaxStart) / (float) PARALLAX_MS);
         float e = 1f - (1f - p) * (1f - p) * (1f - p);
-        parallax = parallaxFrom + (parallaxTo - parallaxFrom) * e;
+        parallax = p >= 1f ? parallaxTo : parallaxFrom + (parallaxTo - parallaxFrom) * e;
         float q = Math.min(1f, (now - defocusStart) / (float) defocusMs);
-        defocus = defocusFrom + (defocusTo - defocusFrom) * (q * q * (3 - 2 * q));
+        defocus = q >= 1f ? defocusTo : defocusFrom + (defocusTo - defocusFrom) * (q * q * (3 - 2 * q));
         place(current, now);
         place(incoming, now);
     }
@@ -650,7 +1081,9 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         if (w == 0 || h == 0) return;
         // a copy carrying the shade holds still through the intro: the shade lies on the screen, and
         // the intro's settle would carry it along with the photograph
-        position(s, w, h, drift(s, now), s.baked ? 0f : 1f - intro, parallax, s.m);
+        float settle = (s.baked || Ui.reduceMotion) ? 0f : 1f - intro;
+        float px = Ui.reduceMotion ? 0f : parallax;
+        position(s, w, h, drift(s, now), settle, px, s.m);
     }
 
     /** How far through its drift {@code s} is. */
@@ -686,15 +1119,29 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         long now = SystemClock.uptimeMillis();
         place(current, now);
         place(incoming, now);
+        if (current != null) current.remakeFailAt = 0;
+        if (incoming != null) incoming.remakeFailAt = 0;
         fit(current);
         fit(incoming);
+    }
+
+    /** Quantised rack-focus brightness (64 = full brightness, 45 = fully dimmed). */
+    static int dimLevelFor(float d) {
+        return Math.round(64 * (1f - 0.30f * d));
+    }
+
+    /** True when changing {@code defocus} blends between sharp and blurred layers rather than only dimming. */
+    private boolean blursOnDefocus(Slide s) {
+        if (s == null || s.sharp == null) return false;
+        if (s.steady != null && s.anim == null && (shaded() || !s.baked)) return s.mixed > 0f;
+        return s.soft != null && s.soft != s.sharp;
     }
 
     @Override
     protected void onDraw(Canvas c) {
         float ia = introAlpha();
         // the rack-focus dimming is a colour filter on the photo itself, not an extra full-screen fill
-        int level = Math.round(64 * (1f - 0.30f * defocus));
+        int level = dimLevelFor(defocus);
         if (level != dimLevel) {
             dimLevel = level;
             int g = Math.round(255 * level / 64f);
@@ -704,7 +1151,8 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         boolean shaded = shaded();
         if (shade != null) shade.setBelow(shaded);
         float under = drawStandIn(c);
-        if (under == 0f && (current == null || ia < 1f)) c.drawColor(Color.BLACK);
+        boolean hasGif = (current != null && current.anim != null) || (incoming != null && incoming.anim != null);
+        if (under == 0f && (current == null || ia < 1f || hasGif)) c.drawColor(Color.BLACK);
         // over the small copy the photograph fades in; with nothing under it, as it always did
         float over = under > 0f ? ia * (1f - under) : ia;
         // each slide's share of the finished frame (the incoming one lies over the current one),
@@ -731,6 +1179,8 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     void setSteadyDefocus(float d) {
         if (d == steadyDefocus) return;
         steadyDefocus = d;
+        if (current != null) current.remakeFailAt = 0;
+        if (incoming != null) incoming.remakeFailAt = 0;
         // the photographs on screen were pre-mixed at the old softness: mixed again on the loader,
         // so the resting picture doesn't jump when the setting changes (new ones come mixed right)
         fit(current);
@@ -749,8 +1199,8 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         if (s == null || s.sharp == null || w <= 0f) return;
         Bitmap st = s.steady;
         if (st != null && s.anim == null && (shaded || !s.baked) && drawable(c, st)) {
-            // at exactly the resting softness, one full-screen pass instead of two
-            float t = Math.abs(defocus - s.mixed) < 0.004f ? 1f : Ui.clamp(defocus / s.mixed, 0f, 1f);
+            // at exactly the resting softness (or a sharp baked copy with mixed == 0), one full-screen pass instead of two
+            float t = s.mixed <= 0f || Math.abs(defocus - s.mixed) < 0.004f ? 1f : Ui.clamp(defocus / s.mixed, 0f, 1f);
             if (!baked) part(c, s, s.sharp, w * (1f - t));
             if (baked == s.baked) part(c, s, st, w * t);
             return;
@@ -844,31 +1294,49 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
 
     /** Has {@code s}'s resting copy made again when it was made for another softness, Light mode or screen. */
     private void fit(Slide s) {
-        if (s == null || s.steady == null || s.remaking || steadyDefocus <= 0f) return;
+        if (s == null || s.sharp == null || s.anim != null || s.remaking || s.wall != null && s.wall.black) return;
         boolean bake = shaded();
-        if (s.mixed != steadyDefocus || s.baked != bake || bake && (s.bakedW != viewW() || s.bakedH != viewH())) remake(s);
+        if (steadyDefocus < 0f || steadyDefocus == 0f && !bake) return;
+        if (s.remakeFailAt > 0 && SystemClock.uptimeMillis() - s.remakeFailAt < 15_000L) return;
+        if (s.steady == null || s.mixed != steadyDefocus || s.baked != bake
+                || bake && (s.bakedW != viewW() || s.bakedH != viewH() || s.bakedMode != shade.modeKey())) remake(s);
     }
 
     /**
      * Makes {@code s}'s resting copy again on the loader, the soft copy with it if it's gone; the
      * slide draws with what it has meanwhile. Its sharp copy, which the loader reads, isn't freed
-     * before that's done (see {@link Slide#recycle}). No room: the slide goes without one.
+     * before that's done (see {@link Slide#recycle}). No room: keeps the previous copy cleanly.
      */
     private void remake(final Slide s) {
         if (io.isShutdown()) return;
         s.remaking = true;
         final float d = steadyDefocus;
         final Scrim bake = shaded() ? shade : null;
+        final int modeKey = bake != null ? bake.modeKey() : 0;
         final int vw = viewW(), vh = viewH();
         final float px = parallaxTo;
         // Light mode turned on mid-drift: the drift stands still where it was, and the shade lies there
         final float t = drift(s, SystemClock.uptimeMillis());
+        final boolean lowEnd = Perf.lowEnd(getContext()), cheap = thrifty();
+        // Copy immutable inputs onto a detached scratch Slide so steady() never mutates fields read by onDraw().
+        final Slide scratch = new Slide();
+        scratch.sharp = s.sharp;
+        scratch.sw = s.sw;
+        scratch.sh = s.sh;
+        scratch.s0 = s.s0;
+        scratch.s1 = s.s1;
+        scratch.x0 = s.x0;
+        scratch.x1 = s.x1;
+        scratch.y0 = s.y0;
+        scratch.y1 = s.y1;
+        scratch.lumaTop = s.lumaTop;
+        scratch.lumaBottom = s.lumaBottom;
         io.execute(() -> {
             Bitmap made = null;
             try {
-                Bitmap soft = s.soft != null ? s.soft : soften(s.sharp);
-                made = steady(s, soft, d, bake, vw, vh, px, t);
-                if (soft != s.soft) soft.recycle();
+                Bitmap soft = d > 0f ? (s.soft != null ? s.soft : soften(scratch.sharp, lowEnd, cheap)) : null;
+                made = steady(scratch, soft, d, bake, vw, vh, px, t);
+                if (soft != null && soft != s.soft) soft.recycle();
             } catch (Throwable e) {
                 Trouble.caught("photo (resting copy)", e);
             }
@@ -881,15 +1349,33 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
                     return;
                 }
                 Bitmap old = s.steady;
+                if (copy == null) {
+                    // OOM while rebuilding: keep the previous steady copy intact and cool down before retrying fit()
+                    s.remakeFailAt = SystemClock.uptimeMillis();
+                    return;
+                }
+                s.remakeFailAt = 0;
                 s.steady = copy;
                 s.mixed = d;
-                s.baked = bake != null && copy != null;
+                s.baked = bake != null;
                 s.bakedW = vw;
                 s.bakedH = vh;
-                if (old != null && old != s.sharp && old != s.soft) old.recycle();
-                if (copy != null && s.soft != null && s.soft != s.sharp) {
-                    s.soft.recycle();
+                s.bakedMode = s.baked ? modeKey : 0;
+                if (s.baked) {
+                    s.bakedBitmap = scratch.bakedBitmap;
+                    s.bakedM.set(scratch.bakedM);
+                    s.bakedLevel = scratch.bakedLevel;
+                } else {
+                    s.bakedBitmap = null;
+                    s.bakedLevel = 0;
+                }
+                s.relKey = -1;
+                s.relDim = null;
+                if (old != null && old != s.sharp && old != s.soft) postRecycle(old);
+                if (s.soft != null && s.soft != s.sharp) {
+                    Bitmap oldSoft = s.soft;
                     s.soft = null;
+                    postRecycle(oldSoft);
                 }
                 invalidate();
             });
@@ -956,26 +1442,95 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     }
 
     private void load(int i, boolean first) {
-        refreshWalls();
         // released (the screensaver ended): a late draw asking for the next photo must not reach the closed loader
-        if (walls.isEmpty() || io.isShutdown()) return;
+        if (io.isShutdown()) return;
         loading = true;
-        // this load comes from the fresh list, so whatever made the old one stale is handled
-        stale = false;
-        int f = wanted != null ? -1 : fresh(), want = -1;
-        for (int k = 0; wanted != null && k < walls.size(); k++) if (wanted.equals(walls.get(k).path)) want = k;
-        wanted = null;
-        final int idx = want >= 0 ? want : f >= 0 ? f : deal();
-        if (f >= 0) prefs.edit().putString("daily_seen", walls.get(f).day).apply();
         final int gen = generation;
+        Context c = getContext();
+        final long prevStamp = wallStamp;
+        final boolean empty = walls.isEmpty();
+        Context app = c.getApplicationContext();
+        final Context ctx = app != null ? app : c;
+        io.execute(() -> {
+            WallList list = null;
+            try {
+                list = readWalls(ctx, prevStamp, empty);
+            } catch (Throwable e) {
+                Trouble.caught("photo (list)", e);
+            }
+            final WallList refreshed = list;
+            main.post(() -> {
+                if (refreshed != null) {
+                    wallStamp = refreshed.stamp;
+                    walls.clear();
+                    walls.addAll(refreshed.walls);
+                }
+                if (gen != generation) return;
+                if (!first && current != null && (walls.isEmpty() || (walls.size() <= 1 && wanted == null && !stale && onWall(current.wall)))) {
+                    loading = false;
+                    loadingForStale = false;
+                    manualStep = false;
+                    fastFade = false;
+                    long now = SystemClock.uptimeMillis();
+                    nextAt = now + showMs;
+                    long due = nextAt + (calm && photoMode && wanted == null && !stale ? Math.max(0, PHOTO_SHOW_MS - showMs) : 0);
+                    scheduleRetryOrNext(now, due);
+                    return;
+                }
+                if (walls.isEmpty() || io.isShutdown()) {
+                    loading = false;
+                    loadingForStale = false;
+                    manualStep = false;
+                    fastFade = false;
+                    return;
+                }
+                decodeNext(gen, first);
+            });
+        });
+    }
+
+    private void decodeNext(final int gen, final boolean first) {
+        // this load comes from the fresh list, so whatever made the old one stale is handled
+        final boolean wasStale = stale;
+        stale = false;
+        loadingForStale = wasStale;
+        final boolean manual = manualStep;
+        manualStep = false;
+        final LiveState restore = pendingRestore;
+        pendingRestore = null;
+        final boolean hadWanted = wanted != null;
+        int want = wanted != null ? indexOfWall(wanted) : -1;
+        wanted = null;
+        int pinIdx = -1;
+        if (want < 0 && !manual && !photoMode && (first || wasStale)) {
+            String pin = pinCache;
+            if (!pin.isEmpty()) {
+                pinIdx = indexOfWall(pin);
+                // Pinned file/source is gone after a reload: drop the stale pin so it doesn't hijack later.
+                if (pinIdx < 0 && wasStale && !saver) setPin(getContext(), "");
+            }
+        }
+        // Reload while the pinned wallpaper is still active and valid: keep it on screen without re-decoding
+        if (pinIdx >= 0 && !first && current != null && current.wall != null
+                && wallKey(walls.get(pinIdx)).equals(wallKey(current.wall))) {
+            loading = false;
+            loadingForStale = false;
+            nextAt = SystemClock.uptimeMillis() + showMs;
+            return;
+        }
+        int f = (want >= 0 || pinIdx >= 0 || manual) ? -1 : fresh();
+        final int idx = want >= 0 ? want : pinIdx >= 0 ? pinIdx : f >= 0 ? f : deal();
+        if (f >= 0) prefs.edit().putString("daily_seen", walls.get(f).day).apply();
         final Wallpaper w = walls.get(idx);
         final Scrim bake = shaded() ? shade : null;
         final int vw = viewW(), vh = viewH();
         final float px = parallaxTo;
+        final boolean immediate = manual || wasStale || hadWanted;
         io.execute(() -> {
+            if (gen != generation) return;
             Slide made;
             try {
-                made = decode(w, bake, vw, vh, px);
+                made = decode(w, bake, vw, vh, px, restore);
             } catch (Throwable e) {
                 // whatever happened, the answer still goes back: "loading" must never stay stuck on
                 Trouble.caught("photo", e);
@@ -988,37 +1543,44 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
                     return;
                 }
                 loading = false;
+                loadingForStale = false;
                 index = idx;
                 if (s == null) {
+                    fastFade = false;
                     // nothing on screen yet (the boot screen is waiting for it): the next photograph
                     // at once, a few times, rather than five seconds of waiting each
                     failures++;
-                    nextAt = SystemClock.uptimeMillis() + (current == null && failures < Math.min(4, walls.size()) ? 0 : 5_000);
-                    if (nextAt <= SystemClock.uptimeMillis() && running) load(idx + 1, false);
+                    long now = SystemClock.uptimeMillis();
+                    nextAt = now + (current == null && failures < Math.min(4, walls.size()) ? 0 : 5_000);
+                    if (nextAt <= now && running) load(idx + 1, first);
+                    else scheduleRetryOrNext(now, nextAt);
                     return;
                 }
                 failures = 0;
                 prefs.edit().putInt("wall", idx).apply();
-                // Light mode: one that arrives while the remote is in use waits for it to rest (doFrame)
-                if (current != null && calm && keyAt >= 0 && SystemClock.uptimeMillis() - keyAt < QUIET_MS) {
-                    if (pending != null) pending.recycle();
+                // Light mode: an automatic arrival while the remote is in use waits for it to rest (doFrame);
+                // an explicit manual step, reload (source/profile/Pure Black/delete), or phone upload goes on right away
+                long now = SystemClock.uptimeMillis();
+                if (!immediate && current != null && calm && keyAt >= 0 && now - keyAt < QUIET_MS) {
+                    if (pending != null) deferRecycle(pending);
                     pending = s;
+                    scheduleRest(now, keyAt + QUIET_MS);
                 } else {
-                    begin(s);
+                    begin(s, manual);
                 }
             });
         });
     }
 
     private static String key(Wallpaper w) {
-        return w.onDisk() ? w.path : w.black ? "black" : w.file;
+        return wallKey(w);
     }
 
     /** {@code w} is still among the photographs (not removed with its source, or by hand). */
     private boolean onWall(Wallpaper w) {
         if (w == null) return true;
-        String k = key(w);
-        for (Wallpaper x : walls) if (k.equals(key(x))) return true;
+        String k = wallKey(w);
+        for (Wallpaper x : walls) if (k.equals(wallKey(x))) return true;
         return false;
     }
 
@@ -1033,7 +1595,7 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     private int deal() {
         int n = walls.size();
         java.util.Map<String, Integer> at = new java.util.HashMap<>();
-        for (int k = 0; k < n; k++) at.put(key(walls.get(k)), k);
+        for (int k = 0; k < n; k++) at.put(wallKey(walls.get(k)), k);
         String[] saved = android.text.TextUtils.split(prefs.getString("wall_deck", ""), "\n");
         java.util.Set<String> known = new java.util.HashSet<>(java.util.Arrays.asList(
                 android.text.TextUtils.split(prefs.getString("wall_known", ""), "\n")));
@@ -1048,10 +1610,27 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
             }
         }
         Sun.Phase phase = Sun.phase(System.currentTimeMillis());
-        int pick = suiting(deck, at, phase);
+        String curKey = current != null && current.wall != null ? wallKey(current.wall) : null;
+        int pick = suiting(deck, at, phase, n > 1 ? curKey : null);
         if (pick < 0) {
-            // the deck is spent (or holds nothing for this light): a fresh shuffle, with the dozen
-            // shown most recently at the back, oldest first, so none of them comes straight back
+            // Nothing left in the deck for this light: its next card all the same. The light's own
+            // cards come first, but they never start a new round on their own: a reshuffle here put
+            // the evening's dozen dark photographs on again and again while the rest of the deck,
+            // never dealt, waited for morning, and the wall went round the same few all night.
+            for (int k = 0; k < deck.size(); k++) {
+                String cand = deck.get(k);
+                if (!recent.contains(cand) && (n <= 1 || !cand.equals(curKey))) {
+                    pick = k;
+                    break;
+                }
+            }
+            for (int k = 0; pick < 0 && k < deck.size(); k++) {
+                if (n <= 1 || !deck.get(k).equals(curKey)) pick = k;
+            }
+        }
+        if (pick < 0) {
+            // the deck is spent: a fresh shuffle,
+            // with the dozen shown most recently at the back, oldest first, so none of them comes straight back
             deck.clear();
             for (String k : at.keySet()) if (!recent.contains(k)) deck.add(k);
             java.util.Collections.shuffle(deck, rnd);
@@ -1061,8 +1640,16 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
             known.addAll(at.keySet());
             // the light's own cards first, but never one just shown: with a single night photograph
             // in the collection, every reshuffle dealt it again and it stayed on all evening
-            pick = suiting(deck.subList(0, unseen), at, phase);
-            if (pick < 0) pick = 0;
+            pick = suiting(deck.subList(0, unseen), at, phase, n > 1 ? curKey : null);
+            if (pick < 0) {
+                for (int k = 0; k < deck.size(); k++) {
+                    if (n <= 1 || !deck.get(k).equals(curKey)) {
+                        pick = k;
+                        break;
+                    }
+                }
+                if (pick < 0) pick = 0;
+            }
         }
         String k = deck.remove(pick);
         recent.remove(k);
@@ -1075,10 +1662,12 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         return at.get(k);
     }
 
-    /** The first card in {@code deck} whose light suits {@code phase} (your own photos always do), or -1. */
-    private int suiting(List<String> deck, java.util.Map<String, Integer> at, Sun.Phase phase) {
+    /** The first card in {@code deck} whose light suits {@code phase} (your own photos always do), never repeating {@code avoid}, or -1. */
+    private int suiting(List<String> deck, java.util.Map<String, Integer> at, Sun.Phase phase, String avoid) {
         for (int k = 0; k < deck.size(); k++) {
-            Wallpaper w = walls.get(at.get(deck.get(k)));
+            String dk = deck.get(k);
+            if (avoid != null && dk.equals(avoid)) continue;
+            Wallpaper w = walls.get(at.get(dk));
             if (w.mine || w.black || Sun.suits(w.mood, phase)) return k;
         }
         return -1;
@@ -1088,21 +1677,29 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     static volatile Bitmap lastBlur;
 
     private void begin(Slide s) {
+        begin(s, false);
+    }
+
+    private void begin(Slide s, boolean manual) {
         lastBlur = s.blur;
         long now = SystemClock.uptimeMillis();
         s.start = now;
-        s.drift0 = driftNow(now);
+        s.drift0 = s.restoreDriftT >= 0f
+                ? driftNow(now) - Math.round(s.restoreDriftT * DRIFT_MS)
+                : driftNow(now);
+        recordHistory(s.wall);
         boolean first = current == null;
+        fastFade = manual && !first;
         if (first) {
             s.alpha = 1f;
             current = s;
             accent = accentFrom = accentTo = s.wall.accent;
-            nextAt = now + showMs;
+            nextAt = now + (wanted != null || stale ? 0 : showMs);
             if (intro < 1f) introStart = now;
         } else {
             if (incoming != null) {
                 play(incoming, false);
-                incoming.recycle();
+                deferRecycle(incoming);
             }
             s.alpha = 0f;
             incoming = s;
@@ -1111,11 +1708,26 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         }
         place(s, now);
         fit(s);
+        syncAmbientTint();
+        if (first) invalidateMirrors();
         if (running) play(s, true);
         // a crossfade (or the first photograph) needs every frame from now
         kick();
         if (listener != null) listener.onWallpaperChanged(s.wall, s.lumaTop, s.lumaBottom, first);
         invalidate();
+    }
+
+    private void recordHistory(Wallpaper w) {
+        if (w == null || w.black) return;
+        String k = wallKey(w);
+        if (k.isEmpty()) return;
+        if (historyPos >= 0 && historyPos < history.size() && k.equals(history.get(historyPos))) return;
+        if (historyPos >= 0 && historyPos < history.size() - 1) {
+            history.subList(historyPos + 1, history.size()).clear();
+        }
+        history.add(k);
+        while (history.size() > HISTORY_MAX) history.remove(0);
+        historyPos = history.size() - 1;
     }
 
     private void path(Slide s) {
@@ -1127,11 +1739,32 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         s.x1 = -Math.signum(s.x0) * (0.3f + rnd.nextFloat() * 0.5f);
         s.y0 = rnd.nextFloat() - 0.5f;
         s.y1 = rnd.nextFloat() - 0.5f;
-        // Light mode: framed once and held, so a redraw for any other reason doesn't move it either
-        if (calm) {
+        // Light mode or Reduce motion: framed once and held, so a redraw for any other reason doesn't move it either
+        if (calm || Ui.reduceMotion) {
             s.s1 = s.s0;
             s.x1 = s.x0;
             s.y1 = s.y0;
+        }
+    }
+
+    private void applyPath(Slide s, LiveState restore) {
+        if (restore != null) {
+            float t = Ui.clamp(restore.driftT, 0f, 1f);
+            s.restoreDriftT = t;
+            if (calm || Ui.reduceMotion) {
+                s.s0 = s.s1 = restore.s0 + (restore.s1 - restore.s0) * t;
+                s.x0 = s.x1 = restore.x0 + (restore.x1 - restore.x0) * t;
+                s.y0 = s.y1 = restore.y0 + (restore.y1 - restore.y0) * t;
+            } else {
+                s.s0 = restore.s0;
+                s.s1 = restore.s1;
+                s.x0 = restore.x0;
+                s.x1 = restore.x1;
+                s.y0 = restore.y0;
+                s.y1 = restore.y1;
+            }
+        } else {
+            path(s);
         }
     }
 
@@ -1156,6 +1789,11 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
      * shade as it will lie over a {@code vw}x{@code vh} screen with the photograph {@code px} aside.
      */
     private Slide decode(Wallpaper w, Scrim bake, int vw, int vh, float px) {
+        return decode(w, bake, vw, vh, px, null);
+    }
+
+    private Slide decode(Wallpaper w, Scrim bake, int vw, int vh, float px, LiveState restore) {
+        LiveState matched = restore != null && restore.key != null && restore.key.equals(wallKey(w)) ? restore : null;
         if (w.black) {
             Bitmap b = blackWall();
             Slide s = new Slide();
@@ -1167,7 +1805,7 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
             if (calm) for (ColorFilter cf : glassFilters) s.tintedShader(cf);
             s.soft = b;
             s.lumaTop = s.lumaBottom = 0f;
-            path(s);
+            applyPath(s, matched);
             return s;
         }
         try {
@@ -1183,25 +1821,29 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
                 s.anim = gif(w.path, s.sw, s.sh);
                 if (s.anim != null) s.anim.setBounds(0, 0, s.sw, s.sh);
             }
-            path(s);
+            applyPath(s, matched);
             s.blur = blur(b);
             if (calm) for (ColorFilter cf : glassFilters) s.tintedShader(cf);
             s.lumaTop = luma(s.blur, 0f, 0f, 0.62f, 0.66f);
             s.lumaBottom = luma(s.blur, 0f, 0.6f, 1f, 1f);
             // the soft copy is an ingredient of the resting copy (and of a GIF's defocus) and goes
-            // once that's made; the screensaver, with no resting softness, never draws it at all
+            // once that's made; in Light mode a sharp (0) resting copy still bakes the shade into one pass
             float d = steadyDefocus;
-            if (d > 0f) {
-                s.soft = soften(b);
-                Bitmap st = s.anim == null ? steady(s, s.soft, d, bake, vw, vh, px, 0f) : null;
+            if (d > 0f || d == 0f && bake != null) {
+                if (d > 0f) s.soft = soften(b, Perf.lowEnd(getContext()), thrifty());
+                float initT = s.restoreDriftT >= 0f ? s.restoreDriftT : 0f;
+                Bitmap st = s.anim == null ? steady(s, s.soft, d, bake, vw, vh, px, initT) : null;
                 if (st != null) {
                     s.steady = st;
                     s.mixed = d;
                     s.baked = bake != null;
                     s.bakedW = vw;
                     s.bakedH = vh;
-                    s.soft.recycle();
-                    s.soft = null;
+                    s.bakedMode = bake != null ? bake.modeKey() : 0;
+                    if (s.soft != null) {
+                        s.soft.recycle();
+                        s.soft = null;
+                    }
                 }
             }
             return s;
@@ -1221,9 +1863,9 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     /**
      * The photograph, no larger than the screen at the drift's deepest zoom (1.2x; Light mode,
      * which holds it still, 1.1x): a 1080p photograph on a 720p TV would hold twice the memory for
-     * detail no one can see. The decoder halves it as often as it can first, so the scale after
-     * that starts from at most twice the size kept, never from the whole picture. Kept in 16 bits,
-     * it's decoded in strips at full colour and dithered in (see {@link #bands}).
+     * detail no one can see. On physical 4K TVs running a 1080p UI framebuffer (non-Light, non-thrifty),
+     * target decode preserves crisp 2560x1440 / 3840x2160 photography up to maxTex instead of downscaling
+     * to 1080p before Ken Burns zoom.
      */
     private Bitmap read(Wallpaper w) throws IOException {
         BitmapFactory.Options o = new BitmapFactory.Options();
@@ -1233,12 +1875,21 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         }
         if (o.outWidth <= 0 || o.outHeight <= 0) return null;
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        int displayW = Math.max(dm.widthPixels, dm.heightPixels);
+        // sized to the window the photograph is drawn in (on a 4K TV whose apps draw at 1080p, a
+        // larger decode would be scaled away and only cost memory)
+        int displayH = Math.min(dm.widthPixels, dm.heightPixels);
         int iw = o.outWidth, ih = o.outHeight, tw = iw, th = ih;
-        float k = (calm ? 1.1f : 1.2f) * Math.max(Math.max(dm.widthPixels, dm.heightPixels) / (float) iw,
-                Math.min(dm.widthPixels, dm.heightPixels) / (float) ih);
+        float k = (calm ? 1.1f : 1.2f) * Math.max(displayW / (float) iw, displayH / (float) ih);
         if (k < 0.95f) {
             tw = Math.max(1, Math.round(iw * k));
             th = Math.max(1, Math.round(ih * k));
+        }
+        int maxTex = Perf.lowEnd(getContext()) ? 2048 : 4096;
+        if (tw > maxTex || th > maxTex) {
+            float cap = Math.min(maxTex / (float) tw, maxTex / (float) th);
+            tw = Math.max(1, Math.round(tw * cap));
+            th = Math.max(1, Math.round(th * cap));
         }
         int sample = 1;
         while (iw / (sample * 2) >= tw && ih / (sample * 2) >= th) sample *= 2;
@@ -1328,7 +1979,7 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     }
 
     private boolean thrifty() {
-        if (thrifty == null) thrifty = Perf.lowEnd(getContext());
+        if (thrifty == null) thrifty = Perf.lowEnd(getContext()) || Perf.tightRam(getContext());
         return thrifty;
     }
 
@@ -1340,14 +1991,32 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
     private Drawable gif(String path, int w, int h) {
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
         int vw = getWidth() > 0 ? getWidth() : dm.widthPixels, vh = getHeight() > 0 ? getHeight() : dm.heightPixels;
+        int maxTex = Perf.lowEnd(getContext()) ? 2048 : 4096;
         try {
             return ImageDecoder.decodeDrawable(ImageDecoder.createSource(new File(path)), (d, info, src) -> {
-                float k = Math.max(vw / (float) w, vh / (float) h);
-                if (k < 1f) d.setTargetSize(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
+                android.util.Size sz = info != null ? info.getSize() : null;
+                int srcW = sz != null && sz.getWidth() > 0 ? sz.getWidth() : w;
+                int srcH = sz != null && sz.getHeight() > 0 ? sz.getHeight() : h;
+                int[] target = gifTargetSize(srcW, srcH, vw, vh, maxTex);
+                if (target[0] != srcW || target[1] != srcH) d.setTargetSize(target[0], target[1]);
             });
         } catch (IOException | RuntimeException e) {
             return null;
         }
+    }
+
+    /** Target decode size for an animated GIF from its intrinsic size, bounded by viewport and {@code maxTex}. */
+    static int[] gifTargetSize(int srcW, int srcH, int vw, int vh, int maxTex) {
+        if (srcW <= 0 || srcH <= 0) return new int[]{1, 1};
+        float k = Math.max(vw / (float) srcW, vh / (float) srcH);
+        int gw = k < 1f ? Math.max(1, Math.round(srcW * k)) : srcW;
+        int gh = k < 1f ? Math.max(1, Math.round(srcH * k)) : srcH;
+        if (gw > maxTex || gh > maxTex) {
+            float cap = Math.min(maxTex / (float) gw, maxTex / (float) gh);
+            gw = Math.max(1, Math.round(gw * cap));
+            gh = Math.max(1, Math.round(gh * cap));
+        }
+        return new int[]{gw, gh};
     }
 
     /**
@@ -1387,7 +2056,7 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
                 Bitmap out = Bitmap.createBitmap(vw, vh, thrifty() ? Bitmap.Config.RGB_565 : Bitmap.Config.ARGB_8888);
                 Matrix m = new Matrix();
                 position(s, vw, vh, t, 0f, px, m);
-                int level = Math.round(64 * (1f - 0.30f * d));
+                int level = dimLevelFor(d);
                 ColorFilter cf = null;
                 if (level < 64) {
                     int g = Math.round(255 * level / 64f);
@@ -1442,49 +2111,122 @@ final class Backdrop extends View implements Choreographer.FrameCallback {
         small.getPixels(px, 0, w, 0, 0, w, h);
         if (small != src) small.recycle();
         for (int pass = 0; pass < 3; pass++) {
-            boxBlur(px, tmp, w, h, 4, true);
-            boxBlur(tmp, px, w, h, 4, false);
+            boxBlurH(px, tmp, w, h, 4);
+            boxBlurV(tmp, px, w, h, 4);
         }
         return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888);
     }
 
-    /** A shallow depth-of-field copy: detail melts but shapes stay readable, like a lens racked to the foreground. */
-    static Bitmap soften(Bitmap src) {
-        Bitmap small = Bitmap.createScaledBitmap(src, 768, 432, true);
+    /**
+     * A shallow depth-of-field copy: detail melts but shapes stay readable, like a lens racked to the
+     * foreground. {@code thrifty}: half the memory in 16-bit colour, on a TV short of it; elsewhere full colour, no banding.
+     */
+    static Bitmap soften(Bitmap src, boolean lowEnd, boolean thrifty) {
+        int tw = lowEnd ? 512 : 768, th = lowEnd ? 288 : 432;
+        Bitmap small = Bitmap.createScaledBitmap(src, tw, th, true);
         int w = small.getWidth(), h = small.getHeight();
         int[] px = new int[w * h], tmp = new int[w * h];
         small.getPixels(px, 0, w, 0, 0, w, h);
         if (small != src) small.recycle();
         for (int pass = 0; pass < 3; pass++) {
-            boxBlur(px, tmp, w, h, 1, true);
-            boxBlur(tmp, px, w, h, 1, false);
+            boxBlurH(px, tmp, w, h, 1);
+            boxBlurV(tmp, px, w, h, 1);
         }
-        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888);
+        return Bitmap.createBitmap(px, w, h, thrifty ? Bitmap.Config.RGB_565 : Bitmap.Config.ARGB_8888);
     }
 
-    private static void boxBlur(int[] in, int[] out, int w, int h, int r, boolean horizontal) {
-        int len = horizontal ? w : h, lines = horizontal ? h : w, div = r * 2 + 1;
-        for (int line = 0; line < lines; line++) {
-            int sr = 0, sg = 0, sb = 0;
-            for (int k = -r; k <= r; k++) {
-                int c = in[at(line, Math.max(0, Math.min(len - 1, k)), w, horizontal)];
+    private static void boxBlurH(int[] in, int[] out, int w, int h, int r) {
+        int div = r * 2 + 1;
+        if (w <= div) {
+            for (int y = 0; y < h; y++) {
+                int row = y * w;
+                int sr = 0, sg = 0, sb = 0;
+                for (int k = -r; k <= r; k++) {
+                    int c = in[row + Math.max(0, Math.min(w - 1, k))];
+                    sr += (c >> 16) & 0xFF;
+                    sg += (c >> 8) & 0xFF;
+                    sb += c & 0xFF;
+                }
+                for (int x = 0; x < w; x++) {
+                    out[row + x] = 0xFF000000 | ((sr / div) << 16) | ((sg / div) << 8) | (sb / div);
+                    int cOut = in[row + Math.max(0, x - r)];
+                    int cIn = in[row + Math.min(w - 1, x + r + 1)];
+                    sr += ((cIn >> 16) & 0xFF) - ((cOut >> 16) & 0xFF);
+                    sg += ((cIn >> 8) & 0xFF) - ((cOut >> 8) & 0xFF);
+                    sb += (cIn & 0xFF) - (cOut & 0xFF);
+                }
+            }
+            return;
+        }
+        int midEnd = w - r - 1;
+        for (int y = 0; y < h; y++) {
+            int row = y * w;
+            int first = in[row], last = in[row + w - 1];
+            int fr = (first >> 16) & 0xFF, fg = (first >> 8) & 0xFF, fb = first & 0xFF;
+            int lr = (last >> 16) & 0xFF, lg = (last >> 8) & 0xFF, lb = last & 0xFF;
+            int sr = fr * (r + 1), sg = fg * (r + 1), sb = fb * (r + 1);
+            for (int k = 1; k <= r; k++) {
+                int c = in[row + k];
                 sr += (c >> 16) & 0xFF;
                 sg += (c >> 8) & 0xFF;
                 sb += c & 0xFF;
             }
-            for (int i = 0; i < len; i++) {
-                out[at(line, i, w, horizontal)] = 0xFF000000 | ((sr / div) << 16) | ((sg / div) << 8) | (sb / div);
-                int cOut = in[at(line, Math.max(0, i - r), w, horizontal)];
-                int cIn = in[at(line, Math.min(len - 1, i + r + 1), w, horizontal)];
+            for (int x = 0; x < r; x++) {
+                out[row + x] = 0xFF000000 | ((sr / div) << 16) | ((sg / div) << 8) | (sb / div);
+                int cIn = in[row + x + r + 1];
+                sr += ((cIn >> 16) & 0xFF) - fr;
+                sg += ((cIn >> 8) & 0xFF) - fg;
+                sb += (cIn & 0xFF) - fb;
+            }
+            for (int x = r; x < midEnd; x++) {
+                out[row + x] = 0xFF000000 | ((sr / div) << 16) | ((sg / div) << 8) | (sb / div);
+                int cOut = in[row + x - r];
+                int cIn = in[row + x + r + 1];
                 sr += ((cIn >> 16) & 0xFF) - ((cOut >> 16) & 0xFF);
                 sg += ((cIn >> 8) & 0xFF) - ((cOut >> 8) & 0xFF);
                 sb += (cIn & 0xFF) - (cOut & 0xFF);
             }
+            for (int x = midEnd; x < w; x++) {
+                out[row + x] = 0xFF000000 | ((sr / div) << 16) | ((sg / div) << 8) | (sb / div);
+                int cOut = in[row + x - r];
+                sr += lr - ((cOut >> 16) & 0xFF);
+                sg += lg - ((cOut >> 8) & 0xFF);
+                sb += lb - (cOut & 0xFF);
+            }
         }
     }
 
-    private static int at(int line, int i, int w, boolean horizontal) {
-        return horizontal ? line * w + i : i * w + line;
+    private static void boxBlurV(int[] in, int[] out, int w, int h, int r) {
+        int div = r * 2 + 1;
+        int[] sr = new int[w], sg = new int[w], sb = new int[w];
+        for (int x = 0; x < w; x++) {
+            int first = in[x];
+            sr[x] = ((first >> 16) & 0xFF) * (r + 1);
+            sg[x] = ((first >> 8) & 0xFF) * (r + 1);
+            sb[x] = (first & 0xFF) * (r + 1);
+        }
+        for (int k = 1; k <= r; k++) {
+            int row = (k < h ? k : h - 1) * w;
+            for (int x = 0; x < w; x++) {
+                int c = in[row + x];
+                sr[x] += (c >> 16) & 0xFF;
+                sg[x] += (c >> 8) & 0xFF;
+                sb[x] += c & 0xFF;
+            }
+        }
+        for (int y = 0; y < h; y++) {
+            int outRow = y * w;
+            int remRow = (y > r ? y - r : 0) * w;
+            int addRow = (y + r + 1 < h ? y + r + 1 : h - 1) * w;
+            for (int x = 0; x < w; x++) {
+                out[outRow + x] = 0xFF000000 | ((sr[x] / div) << 16) | ((sg[x] / div) << 8) | (sb[x] / div);
+                int cOut = in[remRow + x];
+                int cIn = in[addRow + x];
+                sr[x] += ((cIn >> 16) & 0xFF) - ((cOut >> 16) & 0xFF);
+                sg[x] += ((cIn >> 8) & 0xFF) - ((cOut >> 8) & 0xFF);
+                sb[x] += (cIn & 0xFF) - (cOut & 0xFF);
+            }
+        }
     }
 
     private static float luma(Bitmap b, float l, float t, float r, float btm) {

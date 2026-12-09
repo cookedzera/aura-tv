@@ -6,7 +6,6 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapShader;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.ComposeShader;
 import android.graphics.LightingColorFilter;
 import android.graphics.LinearGradient;
@@ -43,6 +42,33 @@ import java.util.List;
  * costs nothing: no animation runs while a card is simply on show.
  */
 final class SmartStack extends FrameLayout {
+    /** The cards' size in pixels once laid out (0 before): their pictures are read no larger than drawn. */
+    static volatile int artW, artH;
+
+    /**
+     * A picture saved on this TV, for a card. A portrait one (a film's poster) stands full height on
+     * the card's right, so it's read at the card's height; a wide one covers the card. Read at
+     * {@code minWidth} as before, a poster held some sixteen times the pixels it was drawn with, and
+     * a few of them at once were among the largest things home kept. Before the stack has a size,
+     * {@code minWidth} wide as before.
+     */
+    static Bitmap picture(String path, int minWidth) {
+        int w = artW, h = artH;
+        if (path == null || path.isEmpty() || w <= 0 || h <= 0) return Continue.picture(path, minWidth);
+        android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        android.graphics.BitmapFactory.decodeFile(path, o);
+        if (o.outWidth <= 0 || o.outHeight <= 0) return null;
+        // a little over the card's own size, for the card growing as it takes focus
+        int gw = Math.round(w * 1.1f), gh = Math.round(h * 1.1f);
+        return wide(o.outWidth, o.outHeight, w, h) ? Continue.picture(path, gw, gh) : Continue.picture(path, 1, gh);
+    }
+
+    /** A picture {@code bw} x {@code bh} wide enough to fill a {@code w} x {@code h} card; narrower ones stand on its right. */
+    static boolean wide(float bw, float bh, int w, int h) {
+        return bw / bh >= w / (float) h * 0.8f;
+    }
+
     static final class Slide {
         String kicker, title, sub;
         Bitmap art;          // a show's artwork, drawn edge to edge
@@ -120,9 +146,57 @@ final class SmartStack extends FrameLayout {
         pages[1].setAlpha(0f);
         pages[1].setVisibility(View.INVISIBLE);
         dots = new Dots(c);
-        LayoutParams dl = new LayoutParams(Ui.dp(6), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
-        dl.rightMargin = Ui.dp(12);
+        LayoutParams dl = new LayoutParams(Ui.dp(14), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
+        dl.rightMargin = Ui.dp(9);
         addView(dots, dl);
+        flipHint = Ui.text(c, 8.5f, Ui.semibold, 0xE6FFFFFF);
+        flipHint.setText(R.string.next_card_hint);
+        flipHint.setPadding(Ui.dp(8), Ui.dp(3), Ui.dp(8), Ui.dp(3));
+        GradientDrawable pill = new GradientDrawable();
+        pill.setCornerRadius(Ui.dpf(10));
+        pill.setColor(0x52000000);
+        pill.setStroke(Ui.hair(), 0x47FFFFFF);
+        flipHint.setBackground(pill);
+        flipHint.setAlpha(0f);
+        flipHint.setVisibility(GONE);
+        LayoutParams fl = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+        fl.topMargin = Ui.dp(11);
+        fl.rightMargin = Ui.dp(24);
+        addView(flipHint, fl);
+    }
+
+    private final TextView flipHint;
+    private boolean focused;
+
+    boolean hasMultiple() {
+        return slides.size() > 1;
+    }
+
+    /** Shows the subtle "↑ Next" micro-pill only while the stack has remote focus and multiple cards. */
+    void setFocused(boolean on) {
+        if (focused == on) return;
+        focused = on;
+        syncHint();
+    }
+
+    private void syncHint() {
+        boolean show = focused && slides.size() > 1;
+        flipHint.animate().cancel();
+        if (show) {
+            flipHint.setVisibility(VISIBLE);
+            if (Ui.light || Ui.reduceMotion) flipHint.setAlpha(1f);
+            else flipHint.animate().alpha(1f).setDuration(220).setStartDelay(0).setInterpolator(Ui.EASE_DECEL).start();
+        } else if (flipHint.getVisibility() == VISIBLE) {
+            if (Ui.light || Ui.reduceMotion) {
+                flipHint.setAlpha(0f);
+                flipHint.setVisibility(GONE);
+            } else {
+                flipHint.animate().alpha(0f).setDuration(150).setStartDelay(0).setInterpolator(Ui.EASE_STANDARD)
+                        .withEndAction(() -> {
+                            if (!focused || slides.size() <= 1) flipHint.setVisibility(GONE);
+                        }).start();
+            }
+        }
     }
 
     boolean coversOpaque() {
@@ -192,10 +266,12 @@ final class SmartStack extends FrameLayout {
         boolean same = next.size() == slides.size();
         for (int i = 0; same && i < next.size(); i++) same = sameCard(next.get(i), slides.get(i));
         if (same && !slides.isEmpty()) {
+            int curW = getWidth();
             for (int i = 0; i < next.size(); i++) {
                 Slide old = slides.get(i), n = next.get(i);
-                // an app card's picture and every card's tone are worked out once; keep them
-                if (n.art == null && n.mark != null && !old.partial) n.art = old.art;
+                // an app card's picture and every card's tone are worked out once; keep them while size matches
+                boolean sizeOk = old.art != null && (curW <= 0 || Math.abs(old.art.getWidth() - curW) <= curW * 0.15f);
+                if (n.art == null && n.mark != null && !old.partial && sizeOk) n.art = old.art;
                 if (n.tone == 0) n.tone = old.tone;
                 if (n.blur == null && n.art == old.art) n.blur = old.blur;
             }
@@ -209,6 +285,13 @@ final class SmartStack extends FrameLayout {
         int to = 0;
         for (int i = 0; keep != null && i < slides.size(); i++) if (sameCard(slides.get(i), keep)) to = i;
         dots.setCount(slides.size());
+        syncHint();
+        if (slides.isEmpty()) {
+            at = 0;
+            settle();
+            pages[front].clear();
+            return;
+        }
         // fresh cards arriving while one is on show (a new episode, something just watched) fade in
         // over it rather than cutting; the first cards, or an unseen stack, just appear
         show(to, keep != null && isShown() && !sameCard(slides.get(to), keep) ? 2 : 0);
@@ -283,7 +366,7 @@ final class SmartStack extends FrameLayout {
     void stop() {
         running = false;
         handler.removeCallbacks(advance);
-        dots.settle();
+        settle();
     }
 
     private void schedule() {
@@ -325,7 +408,7 @@ final class SmartStack extends FrameLayout {
             in.bind(s);
             in.bringToFront();
             dots.bringToFront();
-            float lift = dir == 2 ? 0f : Ui.dpf(26);
+            float lift = dir == 2 || Ui.reduceMotion ? 0f : Ui.dpf(26);
             Runnable endOut = () -> {
                 out.settle();
                 out.setVisibility(View.INVISIBLE);
@@ -351,8 +434,13 @@ final class SmartStack extends FrameLayout {
                 in.animate().translationY(0f).alpha(1f).setStartDelay(60)
                         .setDuration(640).setInterpolator(Ui.EMPHASIZED).start();
                 // the picture travels further than the words: depth without any extra drawing later
-                in.art.setTranslationY(lift * 0.6f);
-                in.art.animate().translationY(0f).setStartDelay(60).setDuration(760).setInterpolator(Ui.EMPHASIZED).start();
+                if (Ui.reduceMotion) {
+                    in.art.animate().cancel();
+                    in.art.setTranslationY(0f);
+                } else {
+                    in.art.setTranslationY(lift * 0.6f);
+                    in.art.animate().translationY(0f).setStartDelay(60).setDuration(760).setInterpolator(Ui.EMPHASIZED).start();
+                }
             }
             front = 1 - front;
             syncOpaque();
@@ -453,9 +541,71 @@ final class SmartStack extends FrameLayout {
 
         /** The slide on this page now: a picture finished for one dealt away since is not put up. */
         private Slide bound;
+        private OnLayoutChangeListener pendingArt;
+        private GradientDrawable tintBg;
+        private final int[] tintColors = new int[3];
+
+        void clear() {
+            bound = null;
+            if (pendingArt != null) {
+                removeOnLayoutChangeListener(pendingArt);
+                pendingArt = null;
+            }
+            kicker.setText("");
+            title.setText("");
+            sub.setText("");
+            badge.setVisibility(View.GONE);
+            icon.setVisibility(View.GONE);
+            bar.setVisibility(View.GONE);
+            art.set(null);
+        }
+
+        private int textRoom() {
+            int w = getWidth();
+            return w > 0 ? Math.min(Ui.dp(440), Math.max(Ui.dp(240), w - Ui.dp(160))) : Ui.dp(250);
+        }
+
+        private void syncMetrics() {
+            int room = textRoom();
+            title.setMaxWidth(room);
+            sub.setMaxWidth(room);
+            ViewGroup.LayoutParams lp = bar.getLayoutParams();
+            int bw = Math.min(Ui.dp(220), Math.max(Ui.dp(130), Math.round(room * 0.6f)));
+            if (lp != null && lp.width != bw) {
+                lp.width = bw;
+                bar.setLayoutParams(lp);
+            }
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int ow, int oh) {
+            super.onSizeChanged(w, h, ow, oh);
+            if (w > 0 && w != ow) {
+                syncMetrics();
+                if (bound != null) {
+                    fitTitle(bound);
+                    refresh(bound);
+                    if (bound.mark != null && bound.art != null && Math.abs(bound.art.getWidth() - w) > w * 0.15f) {
+                        bound.art = null;
+                        final Slide cur = bound;
+                        post(() -> drawArt(cur));
+                    }
+                }
+            }
+        }
+
+        private void fitTitle(Slide s) {
+            int room = textRoom();
+            String name = s.title == null ? "" : s.title;
+            android.graphics.Paint m = new android.graphics.Paint(title.getPaint());
+            m.setTextSize(Ui.scaled * 17);
+            if (m.measureText(name) <= room) Ui.fit(title, name, room, 20, 17);
+            else Ui.fitLines(title, name, room, 2, 17, 13);
+        }
 
         void bind(Slide s) {
             bound = s;
+            syncMetrics();
             kicker.setText(s.kicker);
             badge.setVisibility(s.fresh ? View.VISIBLE : View.GONE);
             // its own copy: a drawable shared with the app's tile would fight over bounds and redraws
@@ -463,11 +613,7 @@ final class SmartStack extends FrameLayout {
             icon.setImageDrawable(cs != null ? cs.newDrawable(getResources()).mutate() : s.icon);
             icon.setVisibility(s.icon != null ? View.VISIBLE : View.GONE);
             // a long name (a film's full title) takes a second line rather than being cut short
-            String name = s.title == null ? "" : s.title;
-            android.graphics.Paint m = new android.graphics.Paint(title.getPaint());
-            m.setTextSize(Ui.scaled * 17);
-            if (m.measureText(name) <= Ui.dp(250)) Ui.fit(title, name, Ui.dp(250), 20, 17);
-            else Ui.fitLines(title, name, Ui.dp(250), 2, 17, 13);
+            fitTitle(s);
             refresh(s);
             if (s.art != null) {
                 shade(s);
@@ -485,25 +631,34 @@ final class SmartStack extends FrameLayout {
          */
         private void drawArt(Slide s) {
             if (s != bound) return;
-            if (getWidth() <= 0 || getHeight() <= 0) {
-                addOnLayoutChangeListener(new OnLayoutChangeListener() {
+            if (pendingArt != null) {
+                removeOnLayoutChangeListener(pendingArt);
+                pendingArt = null;
+            }
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) {
+                pendingArt = new OnLayoutChangeListener() {
                     @Override
                     public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
                         if (r - l <= 0 || b - t <= 0) return;
                         removeOnLayoutChangeListener(this);
+                        if (pendingArt == this) pendingArt = null;
                         drawArt(s);
                     }
-                });
+                };
+                addOnLayoutChangeListener(pendingArt);
                 return;
             }
-            if (s.art == null) s.art = markArt(s, getWidth(), getHeight());
+            if (s.art == null || (s.mark != null && Math.abs(s.art.getWidth() - w) > w * 0.15f)) {
+                s.art = markArt(s, w, h);
+            }
             shade(s);
             art.set(s);
         }
 
         /** What can change on a card while it's on show: its line and how far along. */
         void refresh(Slide s) {
-            Ui.fit(sub, s.sub == null ? "" : s.sub, Ui.dp(250), 11, 9);
+            Ui.fit(sub, s.sub == null ? "" : s.sub, textRoom(), 11, 9);
             sub.setVisibility(s.sub == null || s.sub.isEmpty() ? View.GONE : View.VISIBLE);
             bar.set(s.progress);
             bar.setVisibility(s.progress > 0f ? View.VISIBLE : View.GONE);
@@ -514,8 +669,15 @@ final class SmartStack extends FrameLayout {
             // an app card is already its own colour; a show's artwork gives up its average
             if (s.tone == 0) s.tone = s.mark != null ? s.color : Ui.tone(s.art, s.color);
             int deep = Ui.mix(s.tone, 0xFF000000, 0.62f);
-            tint.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{
-                    Ui.withAlpha(deep, 0xF0), Ui.withAlpha(deep, 0xA6), Ui.withAlpha(deep, 0x1F)}));
+            tintColors[0] = Ui.withAlpha(deep, 0xF0);
+            tintColors[1] = Ui.withAlpha(deep, 0xA6);
+            tintColors[2] = Ui.withAlpha(deep, 0x1F);
+            if (tintBg == null) {
+                tintBg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, tintColors);
+                tint.setBackground(tintBg);
+            } else {
+                tintBg.setColors(tintColors);
+            }
         }
 
         /** An app's card: its colour as a deep gradient, its white mark on the right; null when memory is short. */
@@ -581,6 +743,7 @@ final class SmartStack extends FrameLayout {
         private Runnable onStateChange;
         private Slide slide;
         private Bitmap fillArt, baked;
+        private Canvas bakedCanvas;
         private boolean bakedOpaque;
 
         ArtView(Context c) {
@@ -613,6 +776,10 @@ final class SmartStack extends FrameLayout {
         @Override
         protected void onSizeChanged(int w, int h, int ow, int oh) {
             // the stack widens and narrows as other widgets are hidden or brought back
+            if (w > 0 && h > 0) {
+                artW = w;
+                artH = h;
+            }
             arrange();
         }
 
@@ -628,7 +795,7 @@ final class SmartStack extends FrameLayout {
             }
             float bw = b.getWidth(), bh = b.getHeight();
             BitmapShader shader = new BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-            if (slide.mark != null || bw / bh >= w / (float) h * 0.8f) {
+            if (slide.mark != null || wide(bw, bh, w, h)) {
                 // wide enough: it fills the card, centred
                 float k = Math.max(w / bw, h / bh);
                 picMatrix.setScale(k, k);
@@ -653,13 +820,16 @@ final class SmartStack extends FrameLayout {
             }
             if (Ui.light) {
                 try {
+                    // reused while its size holds (as in 7.8): a new card-size picture on every flip, every
+                    // 7 s, was a megabyte of garbage each time; Android uploads it again once it changes
                     if (baked == null || baked.getWidth() != w || baked.getHeight() != h) {
-                        if (baked != null) baked.recycle();
                         baked = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
                     } else {
                         baked.eraseColor(0);
                     }
-                    Canvas bc = new Canvas(baked);
+                    if (bakedCanvas == null) bakedCanvas = new Canvas(baked);
+                    else bakedCanvas.setBitmap(baked);
+                    Canvas bc = bakedCanvas;
                     if (fillArt != null) bc.drawBitmap(fillArt, fillMatrix, fill);
                     bc.drawRect(picRect, pic);
                     if (tintView != null && tintView.getBackground() != null) {
@@ -677,12 +847,10 @@ final class SmartStack extends FrameLayout {
                             && (baked.getPixel(w / 2, h / 2) >>> 24) == 255
                             && (baked.getPixel(w - 1, h - 1) >>> 24) == 255);
                     syncBaked(true);
+                    invalidate();
                     return;
                 } catch (OutOfMemoryError e) {
-                    if (baked != null) {
-                        baked.recycle();
-                        baked = null;
-                    }
+                    baked = null;
                 }
             }
             syncBaked(false);
@@ -690,7 +858,6 @@ final class SmartStack extends FrameLayout {
 
         private void syncBaked(boolean active) {
             if (!active && baked != null) {
-                baked.recycle();
                 baked = null;
             }
             if (tintView != null) tintView.setVisibility(active ? View.INVISIBLE : View.VISIBLE);
@@ -700,7 +867,10 @@ final class SmartStack extends FrameLayout {
 
         @Override
         protected void onDraw(Canvas c) {
-            if (!Ui.light && baked != null) syncBaked(false);
+            if (!Ui.light && baked != null) {
+                baked = null;
+                post(() -> syncBaked(false));
+            }
             if (baked != null) {
                 c.drawBitmap(baked, 0f, 0f, null);
                 return;
@@ -750,6 +920,8 @@ final class SmartStack extends FrameLayout {
      */
     private static final class Dots extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint backing = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF r = new RectF();
         private int count;
         private float pos, litFrac, litFrom, litTo;
@@ -758,6 +930,9 @@ final class SmartStack extends FrameLayout {
 
         Dots(Context c) {
             super(c);
+            rim.setStyle(Paint.Style.STROKE);
+            rim.setStrokeWidth(Math.max(1f, Ui.dpf(0.75f)));
+            rim.setColor(0x26FFFFFF);
         }
 
         void setCount(int n) {
@@ -769,7 +944,7 @@ final class SmartStack extends FrameLayout {
         void setLit(boolean on) {
             if (lit == on) return;
             lit = on;
-            if (Ui.light) {
+            if (Ui.light || Ui.reduceMotion) {
                 if (litAnim != null) litAnim.cancel();
                 litFrac = on ? 1f : 0f;
                 invalidate();
@@ -792,7 +967,7 @@ final class SmartStack extends FrameLayout {
 
         void moveTo(int i, boolean animate) {
             if (glide != null) glide.cancel();
-            if (!animate || count < 2) {
+            if (!animate || Ui.reduceMotion || count < 2) {
                 pos = i;
                 invalidate();
                 return;
@@ -831,6 +1006,15 @@ final class SmartStack extends FrameLayout {
             float w = getWidth(), dot = Ui.dpf(4.5f), gap = Ui.dpf(6), pill = Ui.dpf(14);
             float total = (count - 1) * (dot + gap) + pill;
             float y = (getHeight() - total) / 2f, cx = w / 2f;
+            float padX = Ui.dpf(3.5f), padY = Ui.dpf(5f);
+            float bw = Math.min(w - rim.getStrokeWidth(), dot + padX * 2f);
+            float brad = bw / 2f;
+            r.set(cx - bw / 2f, y - padY, cx + bw / 2f, y + total + padY);
+            backing.setColor(Ui.mix(0x520B0D12, 0x7A0B0D12, litFrac));
+            c.drawRoundRect(r, brad, brad, backing);
+            float ins = rim.getStrokeWidth() / 2f;
+            r.inset(ins, ins);
+            c.drawRoundRect(r, brad, brad, rim);
             float baseA = 80f + 30f * litFrac;
             float spanA = 150f - 5f * litFrac;
             for (int i = 0; i < count; i++) {

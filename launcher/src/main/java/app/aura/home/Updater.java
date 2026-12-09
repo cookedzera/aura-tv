@@ -224,7 +224,10 @@ final class Updater {
             refused = null;
             s.commit(PendingIntent.getBroadcast(c, id, new Intent(c, Done.class), PendingIntent.FLAG_UPDATE_CURRENT).getIntentSender());
         } catch (IOException | RuntimeException e) {
-            pi.abandonSession(id);
+            try {
+                pi.abandonSession(id);
+            } catch (RuntimeException ignored) {
+            }
             throw e;
         }
     }

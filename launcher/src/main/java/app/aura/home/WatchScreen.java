@@ -36,7 +36,7 @@ import android.widget.TextView;
 
 import java.io.File;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -124,8 +124,13 @@ final class WatchScreen extends FrameLayout {
     /** Asks where the title in focus streams: a call that may wait on the network holds up no picture. */
     private final ExecutorService asker = Compat.background("watch-where", android.os.Process.THREAD_PRIORITY_BACKGROUND);
     private boolean fetchedAhead;
-    /** Each genre's posters laid out once, kept while home runs. */
-    private final Map<String, Shelf> shelves = new HashMap<>();
+    /** Each genre's posters laid out once; LOW keeps one genre, HIGH at most 3 recently visited. */
+    private final Map<String, Shelf> shelves = new LinkedHashMap<String, Shelf>(8, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Shelf> eldest) {
+            return size() > 3 && eldest.getValue() != installed;
+        }
+    };
     private final Spring.Glide glide;
     /** The give at either end of the row: pushed, it springs back. */
     private final Spring.Mover give;
@@ -240,6 +245,7 @@ final class WatchScreen extends FrameLayout {
         head.setGravity(Gravity.CENTER_VERTICAL);
         headName = Ui.caps(a, 10, FAINT, 0.22f);
         headCount = Ui.caps(a, 10, FAINT, 0.22f);
+        Ui.tabular(headCount);
         hair = new Hair(a);
         head.addView(headName);
         LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(Ui.dp(110), Ui.dp(2));
@@ -330,8 +336,13 @@ final class WatchScreen extends FrameLayout {
         removeCallbacks(held);
         animate().cancel();
         hero.animate().cancel();
+        glide.stop();
+        give.stop();
         if (auraMove != null) auraMove.cancel();
         if (spin != null) spin.cancel();
+        clearMirrors();
+        hero.trim(true);
+        heroShown = null;
         shelves.clear();
         reader.shutdown();
         heroReader.shutdown();
@@ -340,13 +351,71 @@ final class WatchScreen extends FrameLayout {
         asker.shutdownNow();
     }
 
+    @Override
+    protected void onDetachedFromWindow() {
+        removeCallbacks(readHero);
+        removeCallbacks(rest);
+        removeCallbacks(held);
+        glide.stop();
+        give.stop();
+        if (auraMove != null) auraMove.cancel();
+        if (spin != null) spin.cancel();
+        super.onDetachedFromWindow();
+    }
+
+    private void clearMirrors() {
+        for (Shelf s : shelves.values()) {
+            for (Poster p : s.posters) p.clearMirror();
+        }
+        if (installed != null) {
+            for (Poster p : installed.posters) p.clearMirror();
+        }
+    }
+
     /**
-     * Short on memory with the screen still up (a trailer or an app playing over it): only the genre
-     * on show keeps its posters. Another is read from the TV again when it's chosen.
+     * Short on memory with the screen still up (a trailer or an app playing over it): cached
+     * shelves are dropped and read from the TV again when chosen.
      */
     void shed() {
-        java.util.Iterator<Shelf> it = shelves.values().iterator();
-        while (it.hasNext()) if (it.next() != installed) it.remove();
+        for (Shelf s : shelves.values()) {
+            if (s != installed) {
+                for (Poster p : s.posters) p.clearMirror();
+            }
+        }
+        shelves.clear();
+    }
+
+    /** Releases cached shelves, poster mirrors, and resting/background hero bitmaps when memory is trimmed. */
+    void trim() {
+        trim(false);
+    }
+
+    void trim(boolean background) {
+        shed();
+        clearMirrors();
+        boolean dropWide = !shown || background;
+        hero.trim(dropWide);
+        if (dropWide) {
+            heroAsked++;
+            heroShown = null;
+        }
+        if (!shown) {
+            if (installed != null) {
+                for (Poster p : installed.posters) p.clearMirror();
+                window.removeView(installed.view);
+            }
+            installed = null;
+            inFocus = null;
+            current = -1;
+        }
+    }
+
+    /** Re-bakes the focused title's hero if it was trimmed while Watch sat behind another app. */
+    void refreshHeroIfNeeded() {
+        if (!shown || hero.has() || inFocus == null) return;
+        removeCallbacks(readHero);
+        heroShown = null;
+        readHero();
     }
 
     /** Opens on the genre it was left on (the first time, every genre together), the focus on its first title. */
@@ -379,7 +448,7 @@ final class WatchScreen extends FrameLayout {
         if (wantRow) strip.tab(current).requestFocus();
         else deal(installed, 300);
         reader.execute(() -> {
-            final int n = Watch.mine(act).size();
+            final int n = Watch.mineCount(act);
             post(() -> {
                 mineCount = n;
                 badge();
@@ -521,6 +590,7 @@ final class WatchScreen extends FrameLayout {
         long ms = to == REST ? 900 : to == PAGE || was == PAGE ? 520 : 280;
         if (Ui.light) ms = Math.min(ms, 340);
         place(to, ms);
+        if (to == REST && inFocus != null) inFocus.sweep(false);
         if (Ui.light) return;
         // HIGH: at rest the picture's foot clears and it drifts closer; any key puts it back
         if (to == REST) openHero();
@@ -625,7 +695,7 @@ final class WatchScreen extends FrameLayout {
                 return;
             }
             Shelf s = build(got, strip.tab(k));
-            // LOW: one genre's posters at a time (a few MB each); HIGH keeps those visited while the screen lives
+            // LOW: one genre's posters at a time (a few MB each); HIGH keeps at most 3 recently visited
             if (Ui.light) shelves.clear();
             shelves.put(id, s);
             install(s);
@@ -667,6 +737,7 @@ final class WatchScreen extends FrameLayout {
                 post(() -> {
                     p.take(b, its);
                     if (p == inFocus && !spinning) lightIn(its);
+                    if (page.open && page.from == p) page.big.take(b);
                 });
             });
         }
@@ -827,7 +898,10 @@ final class WatchScreen extends FrameLayout {
             else if (app != Watch.NONE) post(() -> {
                 at.app = app;
                 if (at == inFocus) words.where(app);
-                if (page.open && page.from == at) page.label();
+                if (page.open && page.from == at) {
+                    page.says.where(app);
+                    page.label();
+                }
             });
         });
     }
@@ -873,6 +947,17 @@ final class WatchScreen extends FrameLayout {
         fade(-1);
         light();
         words.deciding(act.getString(R.string.watch_deciding));
+        if (Ui.reduceMotion) {
+            spinning = false;
+            glide.jump(land.index * step);
+            if (!shown) return;
+            fade(land.index);
+            if (land.requestFocus()) {
+                land.lift(true);
+                light();
+            }
+            return;
+        }
         spin = ValueAnimator.ofFloat(from.index * step, to * step);
         spin.setDuration(Math.max(1500, Math.min(2600, 1300 + 70L * Math.abs(to - from.index))));
         spin.setInterpolator(new DecelerateInterpolator(2.2f));
@@ -990,7 +1075,7 @@ final class WatchScreen extends FrameLayout {
      * softens the edge with a band of the new one, a fifth of the screen wide, laid over in slices.
      */
     private static final class Hero extends View {
-        private static final int DARK = 0xFF08090C, SLICES = 24;
+        private static final int DARK = 0xFF08090C, SLICES = 8;
         private static final TimeInterpolator SWEEP = new PathInterpolator(0.45f, 0.05f, 0.2f, 1f);
         private Bitmap wide, next, open;
         /** How far the sweep is, and how far the picture at rest has dissolved in: 0 to 1. */
@@ -1015,7 +1100,7 @@ final class WatchScreen extends FrameLayout {
          * the screen is at rest. Off the main thread.
          */
         static Bitmap bake(Bitmap picture, int w, int h, boolean standIn, int aura, float drop, boolean rich, RectF glass) {
-            Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
             Canvas c = new Canvas(out);
             c.drawColor(DARK);
             Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
@@ -1065,9 +1150,9 @@ final class WatchScreen extends FrameLayout {
             Matrix m = new Matrix();
             m.setScale(fw / (float) tiny.getWidth(), fh / (float) tiny.getHeight());
             m.postTranslate(l, t);
-            sh.setLocalMatrix(m);
             float r = fh / 2f;
             p.setShader(sh);
+            Ui.place(p, m);
             c.drawRoundRect(l, t, l + fw, t + fh, r, r, p);
             p.setShader(null);
             p.setColor(0x1FFFFFFF);
@@ -1101,8 +1186,8 @@ final class WatchScreen extends FrameLayout {
             Matrix fit = new Matrix();
             fit.setScale(s, s);
             fit.postTranslate(at.left + (pw - poster.getWidth() * s) / 2f, at.top + (ph - poster.getHeight() * s) / 2f);
-            sh.setLocalMatrix(fit);
             p.setShader(sh);
+            Ui.place(p, fit);
             c.drawRoundRect(at, r, r, p);
             p.setShader(null);
             Paint edge = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1208,6 +1293,37 @@ final class WatchScreen extends FrameLayout {
             setPivotY(getHeight() * 0.36f);
             if (in) animate().scaleX(1.06f).scaleY(1.06f).setStartDelay(700).setDuration(22_000).setInterpolator(new DecelerateInterpolator(1.2f)).start();
             else animate().scaleX(1f).scaleY(1f).setStartDelay(0).setDuration(320).setInterpolator(Ui.EASE_DECEL).start();
+        }
+
+        void trim(boolean dropWide) {
+            if (sweeper != null) {
+                sweeper.cancel();
+                sweeper = null;
+            }
+            if (opener != null) {
+                opener.cancel();
+                opener = null;
+            }
+            animate().cancel();
+            next = null;
+            open = null;
+            opened = 0f;
+            if (dropWide) wide = null;
+            invalidate();
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            if (sweeper != null) {
+                sweeper.cancel();
+                sweeper = null;
+            }
+            if (opener != null) {
+                opener.cancel();
+                opener = null;
+            }
+            animate().cancel();
+            super.onDetachedFromWindow();
         }
 
         @Override
@@ -1333,6 +1449,12 @@ final class WatchScreen extends FrameLayout {
         }
 
         @Override
+        protected void onDetachedFromWindow() {
+            along.stop();
+            super.onDetachedFromWindow();
+        }
+
+        @Override
         protected void onDraw(Canvas c) {
             float h = getHeight(), r = h / 2f;
             c.drawRoundRect(0, 0, getWidth(), h, r, r, track);
@@ -1366,6 +1488,12 @@ final class WatchScreen extends FrameLayout {
         void to(float score) {
             part.jump(0f);
             part.to(score / 10f);
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            part.stop();
+            super.onDetachedFromWindow();
         }
 
         @Override
@@ -1486,8 +1614,10 @@ final class WatchScreen extends FrameLayout {
             dial = new Dial(act);
             meta.addView(dial, new LinearLayout.LayoutParams(Ui.dp(26), Ui.dp(26)));
             score = Ui.text(act, 13, Ui.bold, 0xFFFFFFFF);
+            Ui.tabular(score);
             meta.addView(score, gap(5));
             line = Ui.text(act, 13, Ui.semibold, SOFT);
+            Ui.tabular(line);
             meta.addView(line, gap(12));
             where = Ui.text(act, 11.5f, Ui.semibold, 0xFFFFFFFF);
             where.setPadding(Ui.dp(9), Ui.dp(3), Ui.dp(9), Ui.dp(3));
@@ -1587,6 +1717,7 @@ final class WatchScreen extends FrameLayout {
         boolean open;
         /** A title was saved or taken off while this was open: My list is shown again once it closes. */
         private boolean mineStale;
+        private Boolean hasGlobalSearch;
         private final Runnable hush = () -> speak(0f);
 
         Page() {
@@ -1634,6 +1765,7 @@ final class WatchScreen extends FrameLayout {
         void open(Poster p) {
             if (open || p == null || spinning || !shown) return;
             open = true;
+            if (from != null && from != p) from.hide(false);
             from = p;
             inFocus = p;
             removeCallbacks(rest);
@@ -1717,11 +1849,22 @@ final class WatchScreen extends FrameLayout {
             }
         }
 
+        @Override
+        protected void onDetachedFromWindow() {
+            removeCallbacks(hush);
+            big.animate().cancel();
+            dim.animate().cancel();
+            col.animate().cancel();
+            said.animate().cancel();
+            super.onDetachedFromWindow();
+        }
+
         /** What its choices say: the app that streams it once that's known, and whether it's on your list. */
         void label() {
             final Picks.Pick p = from.pick;
             acts.set(0, act.getString(R.string.watch_trailer), R.drawable.ic_play, true);
-            boolean finds = find(p).resolveActivity(act.getPackageManager()) != null;
+            if (hasGlobalSearch == null) hasGlobalSearch = find(p).resolveActivity(act.getPackageManager()) != null;
+            boolean finds = hasGlobalSearch;
             if (from.app != null) acts.set(1, act.getString(R.string.watch_open_app, from.app.label), 0, true);
             else acts.set(1, act.getString(R.string.watch_find_it), R.drawable.ic_search, finds);
             boolean saved = Watch.saved(act, p);
@@ -1746,9 +1889,7 @@ final class WatchScreen extends FrameLayout {
             } else if (k == 1) {
                 Intent app = null;
                 if (from.app != null) {
-                    android.content.pm.PackageManager pm = act.getPackageManager();
-                    app = pm.getLeanbackLaunchIntentForPackage(from.app.pkg);
-                    if (app == null) app = pm.getLaunchIntentForPackage(from.app.pkg);
+                    app = AuraLink.buildTitleIntent(act, from.app.pkg, p.name, null, null);
                 }
                 host.open(app != null ? app : find(p), tab);
             } else {
@@ -1767,7 +1908,7 @@ final class WatchScreen extends FrameLayout {
             speak(1f);
             removeCallbacks(hush);
             postDelayed(hush, 2400);
-            final int n = Watch.mine(act).size();
+            final int n = Watch.mineCount(act);
             if (!on || from.picture == null) {
                 mineCount = n;
                 badge();
@@ -1791,6 +1932,7 @@ final class WatchScreen extends FrameLayout {
      */
     private final class Acts extends LinearLayout {
         final TextView[] tabs = new TextView[3];
+        private final GradientDrawable[] bgs = new GradientDrawable[3];
         private final int[] icons = new int[3];
         private final Paint pill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF r = new RectF();
@@ -1804,6 +1946,7 @@ final class WatchScreen extends FrameLayout {
             left = new Spring.Mover(Spring.pillTrail(), 0.5f, 0f, v -> invalidate());
             right = new Spring.Mover(Spring.pillLead(), 0.5f, 0f, v -> invalidate());
             for (int i = 0; i < tabs.length; i++) {
+                final int idx = i;
                 final TextView t = Ui.text(act, 13.5f, Ui.semibold, SOFT);
                 t.setPadding(Ui.dp(17), Ui.dp(9), Ui.dp(17), Ui.dp(9));
                 t.setCompoundDrawablePadding(Ui.dp(7));
@@ -1811,12 +1954,13 @@ final class WatchScreen extends FrameLayout {
                 g.setColor(0x14FFFFFF);
                 g.setStroke(Ui.hair(), 0x29FFFFFF);
                 g.setCornerRadius(Ui.dpf(999));
+                bgs[idx] = g;
                 t.setBackground(g);
                 t.setFocusable(true);
                 t.setFocusableInTouchMode(true);
                 t.setId(View.generateViewId());
                 t.setOnFocusChangeListener((v, gained) -> {
-                    paint(t);
+                    paint(idx, t);
                     if (gained) pillTo(t, right.value() > left.value());
                     invalidate();
                 });
@@ -1837,15 +1981,21 @@ final class WatchScreen extends FrameLayout {
             Drawable d = icon == 0 ? null : act.getResources().getDrawable(icon).mutate();
             if (d != null) d.setBounds(0, 0, Ui.dp(14), Ui.dp(14));
             t.setCompoundDrawables(d, null, null, null);
-            paint(t);
+            paint(i, t);
         }
 
         /** Dark on the white pill while it has the focus, soft on its own glass otherwise; its picture with it. */
-        private void paint(TextView t) {
-            int color = t.isFocused() ? INK : SOFT;
+        private void paint(int i, TextView t) {
+            boolean focused = t.isFocused();
+            int color = focused ? INK : SOFT;
             t.setTextColor(color);
             Drawable d = t.getCompoundDrawables()[0];
             if (d != null) d.setColorFilter(color, PorterDuff.Mode.SRC_IN);
+            GradientDrawable g = bgs[i];
+            if (g != null) {
+                g.setColor(focused ? 0x00000000 : 0x14FFFFFF);
+                g.setStroke(focused ? 0 : Ui.hair(), focused ? 0x00000000 : 0x29FFFFFF);
+            }
         }
 
         /** Left and Right go between the choices that are there; nothing leads out of them. */
@@ -1874,7 +2024,7 @@ final class WatchScreen extends FrameLayout {
 
         private void pillTo(View tab, boolean glide) {
             if (tab.getWidth() == 0) return;
-            if (glide) {
+            if (glide && !Ui.reduceMotion) {
                 boolean toLeft = tab.getLeft() < left.target();
                 if (toLeft != leftLeads) {
                     leftLeads = toLeft;
@@ -1895,6 +2045,13 @@ final class WatchScreen extends FrameLayout {
             super.onLayout(changed, l, t, rr, b);
             int k = focused();
             if (k >= 0 && !left.moving() && !right.moving()) pillTo(tabs[k], false);
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            left.stop();
+            right.stop();
+            super.onDetachedFromWindow();
         }
 
         @Override
@@ -1944,8 +2101,8 @@ final class WatchScreen extends FrameLayout {
             fit.setScale(s, s);
             fit.postTranslate((getWidth() - picture.getWidth() * s) / 2f, (getHeight() - picture.getHeight() * s) / 2f);
             BitmapShader sh = new BitmapShader(picture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-            sh.setLocalMatrix(fit);
             paint.setShader(sh);
+            Ui.place(paint, fit);
         }
 
         @Override
@@ -1993,8 +2150,8 @@ final class WatchScreen extends FrameLayout {
             fit.setScale(s, s);
             fit.postTranslate((getWidth() - picture.getWidth() * s) / 2f, (getHeight() - picture.getHeight() * s) / 2f);
             BitmapShader sh = new BitmapShader(picture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-            sh.setLocalMatrix(fit);
             paint.setShader(sh);
+            Ui.place(paint, fit);
             ((View) getParent()).getLocationInWindow(me);
             from.getLocationInWindow(a);
             to.getLocationInWindow(b);
@@ -2017,14 +2174,30 @@ final class WatchScreen extends FrameLayout {
                 setAlpha(t < 0.12f ? t / 0.12f : t > 0.85f ? (1f - t) / 0.15f : 1f);
             });
             flight.addListener(new AnimatorListenerAdapter() {
+                private boolean cancelled;
+
+                @Override
+                public void onAnimationCancel(Animator animation) {
+                    cancelled = true;
+                }
+
                 @Override
                 public void onAnimationEnd(Animator animation) {
                     flight = null;
                     setVisibility(INVISIBLE);
-                    landed.run();
+                    if (!cancelled) landed.run();
                 }
             });
             flight.start();
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            if (flight != null) {
+                flight.cancel();
+                flight = null;
+            }
+            super.onDetachedFromWindow();
         }
 
         @Override
@@ -2069,10 +2242,13 @@ final class WatchScreen extends FrameLayout {
         private float lit = -1f;
         private ValueAnimator pass;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-        private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG), sheen = new Paint(Paint.ANTI_ALIAS_FLAG), floor = new Paint(Paint.DITHER_FLAG);
+        private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG), sheen = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mirrorPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
         private final RectF box = new RectF();
         private final Matrix fit = new Matrix(), across = new Matrix();
         private Shader shine;
+        private Bitmap mirror;
+        private int lastRingKey;
 
         Poster(Picks.Pick p, int index) {
             super(act);
@@ -2095,8 +2271,13 @@ final class WatchScreen extends FrameLayout {
         void take(Bitmap b, int its) {
             picture = b;
             aura = its;
+            mirror = null;
             place();
             invalidate();
+        }
+
+        void clearMirror() {
+            mirror = null;
         }
 
         void hide(boolean on) {
@@ -2110,9 +2291,48 @@ final class WatchScreen extends FrameLayout {
             fit.setScale(s, s);
             fit.postTranslate((getWidth() - picture.getWidth() * s) / 2f, (getHeight() - picture.getHeight() * s) / 2f);
             BitmapShader sh = new BitmapShader(picture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-            sh.setLocalMatrix(fit);
             paint.setShader(sh);
+            Ui.place(paint, fit);
             paint.setColor(0xFFFFFFFF);
+        }
+
+        private void syncRing(int h) {
+            if (h <= 0) return;
+            int top = Ui.ringTop(), bot = Ui.ringBottom();
+            boolean hc = Ui.highContrast;
+            int key = 17;
+            key = 31 * key + h;
+            key = 31 * key + top;
+            key = 31 * key + bot;
+            key = 31 * key + (hc ? 1 : 0);
+            if (key == 0) key = 1;
+            if (key == lastRingKey) return;
+            lastRingKey = key;
+            ring.setStrokeWidth(Ui.dpf(hc ? 3.2f : 2.4f));
+            ring.setShader(new LinearGradient(0, 0, 0, h, top, bot, Shader.TileMode.CLAMP));
+        }
+
+        private Bitmap mirror() {
+            if (mirror != null || picture == null || getWidth() <= 0 || getHeight() <= 0) return mirror;
+            int w = getWidth(), h = getHeight(), mh = Math.max(1, Math.round(h * MIRROR));
+            try {
+                Bitmap out = Bitmap.createBitmap(w, mh, Bitmap.Config.ARGB_8888);
+                Canvas mc = new Canvas(out);
+                float r = Ui.dpf(9);
+                mc.save();
+                mc.translate(0f, h);
+                mc.scale(1f, -1f);
+                mc.drawRoundRect(box, r, r, paint);
+                mc.restore();
+                Paint fade = new Paint();
+                fade.setShader(new LinearGradient(0, 0, 0, mh, 0x42FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+                fade.setXfermode(new android.graphics.PorterDuffXfermode(PorterDuff.Mode.DST_IN));
+                mc.drawRect(0, 0, w, mh, fade);
+                mirror = out;
+            } catch (OutOfMemoryError e) {
+                mirror = null;
+            }
+            return mirror;
         }
 
         @Override
@@ -2120,10 +2340,12 @@ final class WatchScreen extends FrameLayout {
             box.set(0, 0, w, h);
             setPivotX(w / 2f);
             setPivotY(h * PIVOT_Y);
-            shine = new LinearGradient(w * 0.3f, 0, w * 0.7f, h * 0.1f, new int[]{0x00FFFFFF, 0x5CFFFFFF, 0x00FFFFFF}, null, Shader.TileMode.CLAMP);
-            sheen.setShader(shine);
-            // the reflection fades into the floor's own dark
-            floor.setShader(new LinearGradient(0, 0, 0, h * MIRROR, 0x0008090C, 0xFF08090C, Shader.TileMode.CLAMP));
+            mirror = null;
+            if (rich) {
+                shine = new LinearGradient(w * 0.3f, 0, w * 0.7f, h * 0.1f, new int[]{0x00FFFFFF, 0x5CFFFFFF, 0x00FFFFFF}, null, Shader.TileMode.CLAMP);
+                sheen.setShader(shine);
+            }
+            syncRing(h);
             place();
         }
 
@@ -2135,18 +2357,18 @@ final class WatchScreen extends FrameLayout {
         }
 
         /**
-         * HIGH: the light crosses the poster in focus, rests, and comes again for as long as it has
-         * the focus and the screen is the one in front; between passes nothing is drawn.
+         * HIGH: the light crosses the poster in focus up to twice, then rests cleanly without
+         * waking the choreographer forever.
          */
-        private void sweep(boolean on) {
+        void sweep(boolean on) {
             if (pass != null) pass.cancel();
             pass = null;
-            if (!on) return;
+            if (!on || Ui.reduceMotion) return;
             pass = ValueAnimator.ofFloat(0f, 1f);
             pass.setStartDelay(120);
             pass.setDuration(3600);
             pass.setInterpolator(null);
-            pass.setRepeatCount(ValueAnimator.INFINITE);
+            pass.setRepeatCount(1);
             pass.addUpdateListener(a -> {
                 float f = a.getAnimatedFraction() / 0.23f, was = lit;
                 lit = f <= 1f ? f : -1f;
@@ -2158,6 +2380,13 @@ final class WatchScreen extends FrameLayout {
                     lit = -1f;
                     invalidate();
                 }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    lit = -1f;
+                    if (pass == animation) pass = null;
+                    invalidate();
+                }
             });
             pass.start();
         }
@@ -2166,12 +2395,14 @@ final class WatchScreen extends FrameLayout {
         @Override
         public void onWindowFocusChanged(boolean has) {
             super.onWindowFocusChanged(has);
-            if (isFocused()) sweep(has && rich);
+            if (isFocused()) sweep(has && rich && pose != REST);
         }
 
         @Override
         protected void onDetachedFromWindow() {
             sweep(false);
+            animate().cancel();
+            mirror = null;
             super.onDetachedFromWindow();
         }
 
@@ -2202,30 +2433,20 @@ final class WatchScreen extends FrameLayout {
             if (hidden) return;
             float r = Ui.dpf(9);
             c.drawRoundRect(box, r, r, paint);
-            if (lit >= 0f) {
+            if (lit >= 0f && shine != null) {
                 across.setTranslate((lit * 2.4f - 1.2f) * getWidth(), 0f);
-                shine.setLocalMatrix(across);
+                Ui.place(sheen, across);
                 c.drawRoundRect(box, r, r, sheen);
             }
             if (isFocused() && !spinning) {
-                float i = ring.getStrokeWidth() / 2f;
-                c.drawRoundRect(i, i, getWidth() - i, getHeight() - i, r, r, ring);
+                syncRing(getHeight());
+                float o = ring.getStrokeWidth() / 2f + Ui.dpf(1f);
+                c.drawRoundRect(-o, -o, getWidth() + o, getHeight() + o, r + o, r + o, ring);
             }
             if (rich && picture != null) {
-                // HIGH: the poster again, upside down on the floor under it and fading into it
-                float gap = Ui.dpf(7), reach = getHeight() * MIRROR, foot = getHeight() + gap;
-                c.save();
-                c.clipRect(0, foot, getWidth(), foot + reach);
-                c.translate(0f, getHeight() + foot);
-                c.scale(1f, -1f);
-                paint.setAlpha(84);
-                c.drawRoundRect(box, r, r, paint);
-                paint.setAlpha(255);
-                c.restore();
-                c.save();
-                c.translate(0f, foot);
-                c.drawRect(0, 0, getWidth(), reach + 1f, floor);
-                c.restore();
+                // HIGH: DST_IN-masked reflection fading smoothly into transparent floor beneath
+                Bitmap ref = mirror();
+                if (ref != null) c.drawBitmap(ref, 0f, getHeight() + Ui.dpf(7), mirrorPaint);
             }
         }
     }

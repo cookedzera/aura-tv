@@ -1,7 +1,8 @@
 package app.aura.home;
 
 import android.content.Context;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.os.SystemClock;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -13,6 +14,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -20,48 +22,69 @@ import java.text.SimpleDateFormat;
 import java.util.Calendar;
 import java.util.Locale;
 import java.util.Random;
+import java.util.TimeZone;
 
 /**
- * What sits over photo mode and the screensaver, and as little of it as possible. Bottom left, a
- * large hairline clock with the date and weather in plain sentence case beneath. Bottom right, a
- * small caption (what you're looking at, where, and a faint credit) that rises in when the scene
+ * What sits over photo mode and the screensaver, and as little of it as possible. Top right, a
+ * small light clock with the date and weather beneath, as tvOS sets it. Bottom right, a small
+ * caption (what you're looking at, where, and a faint credit) that rises in when the scene
  * changes, stays a while, and goes, leaving the picture alone. No capitals, no bold, no bars:
- * one soft shade along the bottom keeps the type legible over bright skies.
+ * a soft fade in each of those two corners keeps the type legible over bright skies.
  */
 final class Story extends FrameLayout implements Backdrop.Tick {
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     /** How long a caption stays before it leaves the picture to itself. */
     private static final long CAPTION_MS = 30_000;
 
+    private static final java.util.concurrent.ExecutorService LOGO_IO =
+            Compat.background("story-logo", android.os.Process.THREAD_PRIORITY_BACKGROUND);
     private final LinearLayout clock, caption;
     private final TextView time, date, title, about, credit;
+    /** A film's own title logo, standing where its name would be. */
+    private final ImageView logo;
     private final Random rnd = new Random();
     private Backdrop.Wallpaper shown;
     private String weatherLine = "";
+    private Locale fmtLocale;
+    private SimpleDateFormat fmt24, fmt12, fmtDate;
+    private float driftY;
+    private boolean clockAllowed = true, clockShown = true;
     private final Runnable quiet = this::quiet;
+    private String pendingT = "", pendingA = "", pendingC = "", pendingLogo = "";
+    private boolean hasPending, logoDeferred;
+    private int logoGen;
+    private Bitmap logoBmp;
 
     Story(Context c, Backdrop b) {
         super(c);
         b.addTick(this);
-        // one shade along the bottom, the GPU's to paint, instead of shadows on every glyph
-        View shade = new View(c);
-        shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[]{0x8C000000, 0x33000000, 0x00000000}));
-        addView(shade, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(260), Gravity.BOTTOM));
+        // a soft fade in the two corners that carry type, the GPU's to paint, instead of shadows on
+        // every glyph or a band across the whole picture
+        addView(corner(c, 1f, 0f), new LayoutParams(Ui.dp(620), Ui.dp(240), Gravity.TOP | Gravity.END));
+        addView(corner(c, 1f, 1f), new LayoutParams(Ui.dp(720), Ui.dp(260), Gravity.BOTTOM | Gravity.END));
 
         clock = new LinearLayout(c);
         clock.setOrientation(LinearLayout.VERTICAL);
-        time = Ui.text(c, 78, Ui.thin, 0xF7FFFFFF);
-        time.setLetterSpacing(-0.035f);
-        time.setIncludeFontPadding(true);
-        clock.addView(time, lp(0, Gravity.START));
-        date = Ui.text(c, 15, Ui.regular, 0xD9FFFFFF);
-        date.setLetterSpacing(0.005f);
-        clock.addView(date, lp(-2, Gravity.START));
-        addView(clock, frame(Gravity.BOTTOM | Gravity.START, Ui.dp(64), 0, 0, Ui.dp(52)));
+        clock.setGravity(Gravity.END);
+        time = Ui.text(c, 44, Ui.lightFace, 0xF7FFFFFF);
+        time.setLetterSpacing(-0.02f);
+        Ui.tabular(time);
+        clock.addView(time, lp(0, Gravity.END));
+        date = Ui.text(c, 14, Ui.regular, 0xCCFFFFFF);
+        Ui.tabular(date);
+        clock.addView(date, lp(-4, Gravity.END));
+        addView(clock, frame(Gravity.TOP | Gravity.END, 0, Ui.dp(44), Ui.dp(64), 0));
 
         caption = new LinearLayout(c);
         caption.setOrientation(LinearLayout.VERTICAL);
         caption.setGravity(Gravity.END);
+        logo = new ImageView(c);
+        logo.setAdjustViewBounds(true);
+        logo.setScaleType(ImageView.ScaleType.FIT_END);
+        logo.setMaxWidth(Ui.dp(300));
+        logo.setMaxHeight(Ui.dp(96));
+        logo.setVisibility(GONE);
+        caption.addView(logo, lp(0, Gravity.END));
         title = Ui.text(c, 17, Ui.medium, 0xF2FFFFFF);
         title.setGravity(Gravity.END);
         title.setEllipsize(TextUtils.TruncateAt.END);
@@ -85,6 +108,34 @@ final class Story extends FrameLayout implements Backdrop.Tick {
         addView(caption, frame(Gravity.BOTTOM | Gravity.END, 0, 0, Ui.dp(64), Ui.dp(58)));
     }
 
+    /**
+     * A shade that is darkest at ({@code cx}, {@code cy}) of its box and gone by its far edges. An
+     * ellipse the box's own size: a circle wider than the box was cut off at its foot, and on a
+     * 720p screen the band between the two corners' boxes showed as a bright stripe with hard edges.
+     */
+    static View corner(Context c, float cx, float cy) {
+        return new View(c) {
+            private final android.graphics.Paint p = new android.graphics.Paint();
+
+            @Override
+            protected void onSizeChanged(int w, int h, int ow, int oh) {
+                android.graphics.RadialGradient g = new android.graphics.RadialGradient(0f, 0f, 1f,
+                        new int[]{0x66000000, 0x26000000, 0x00000000}, new float[]{0f, 0.5f, 1f},
+                        android.graphics.Shader.TileMode.CLAMP);
+                android.graphics.Matrix m = new android.graphics.Matrix();
+                m.setScale(Math.max(1, w), Math.max(1, h));
+                m.postTranslate(cx * w, cy * h);
+                g.setLocalMatrix(m);
+                p.setShader(g);
+            }
+
+            @Override
+            protected void onDraw(android.graphics.Canvas canvas) {
+                canvas.drawRect(0, 0, getWidth(), getHeight(), p);
+            }
+        };
+    }
+
     private static LinearLayout.LayoutParams lp(int top, int gravity) {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(WRAP, WRAP);
         p.topMargin = Ui.dp(top);
@@ -104,25 +155,49 @@ final class Story extends FrameLayout implements Backdrop.Tick {
         return false;
     }
 
-    /** A scene that draws its own clock (the gradient clock) hides this one. */
-    void setClockShown(boolean on) {
-        clock.setVisibility(on ? VISIBLE : GONE);
+    private void syncClockVisibility() {
+        clock.setVisibility(clockShown && clockAllowed ? VISIBLE : GONE);
     }
 
-    /** The clock, thin and large; AM/PM small and quiet beside it. */
+    /** A scene that draws its own clock (the gradient clock) hides this one. */
+    void setClockShown(boolean on) {
+        clockShown = on;
+        syncClockVisibility();
+    }
+
+    /** Whether the user allows the clock, date and weather overlay on screensaver / photo mode. */
+    void setClockAllowed(boolean on) {
+        clockAllowed = on;
+        syncClockVisibility();
+    }
+
+    private void syncFormats(Locale loc, TimeZone tz) {
+        if (!loc.equals(fmtLocale)) {
+            fmtLocale = loc;
+            fmt24 = new SimpleDateFormat("H:mm", loc);
+            fmt12 = new SimpleDateFormat("h:mm", loc);
+            fmtDate = new SimpleDateFormat("EEEE d MMMM", loc);
+        }
+        fmt24.setTimeZone(tz);
+        fmt12.setTimeZone(tz);
+        fmtDate.setTimeZone(tz);
+    }
+
+    /** The clock, light and small; AM/PM smaller and quiet beside it. */
     void tick(Calendar now) {
+        syncFormats(Locale.getDefault(), now.getTimeZone());
         boolean h24 = DateFormat.is24HourFormat(getContext());
-        String t = new SimpleDateFormat(h24 ? "H:mm" : "h:mm", Locale.getDefault()).format(now.getTime());
+        String t = (h24 ? fmt24 : fmt12).format(now.getTime());
         if (h24) {
             time.setText(t);
         } else {
             String ampm = now.get(Calendar.AM_PM) == Calendar.AM ? "am" : "pm";
             SpannableString s = new SpannableString(t + " " + ampm);
-            s.setSpan(new RelativeSizeSpan(0.3f), t.length(), s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            s.setSpan(new RelativeSizeSpan(0.4f), t.length(), s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             s.setSpan(new ForegroundColorSpan(0x99FFFFFF), t.length(), s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             time.setText(s);
         }
-        String d = new SimpleDateFormat("EEEE d MMMM", Locale.getDefault()).format(now.getTime());
+        String d = fmtDate.format(now.getTime());
         if (weatherLine.isEmpty()) {
             date.setText(d);
         } else {
@@ -159,44 +234,166 @@ final class Story extends FrameLayout implements Backdrop.Tick {
             if (by.length() > 0) by.append("  ·  ");
             by.append(part);
         }
-        change(w.place, about, by.toString(), animate);
+        change(w.place, about, by.toString(), w.logo, animate);
     }
 
     /** Any other scene's caption: {@code context} (where, or what kind of scene) joins the credit line. */
     void set(String context, String place, String text, String by, long ms, boolean animate) {
         shown = null;
         String small = context.isEmpty() ? by : by.isEmpty() ? context : context + "   ·   " + by;
-        change(place, text, small, animate);
+        change(place, text, small, "", animate);
     }
 
-    private void change(String t, String a, String c, boolean animate) {
+    private void change(String t, String a, String c, String logoPath, boolean animate) {
         removeCallbacks(quiet);
         caption.animate().cancel();
-        if (Ui.light && !animate && getAlpha() == 0f) {
-            fill(t, a, c);
+        pendingT = t != null ? t : "";
+        pendingA = a != null ? a : "";
+        pendingC = c != null ? c : "";
+        pendingLogo = logoPath != null ? logoPath : "";
+        if (!animate && (getAlpha() == 0f || getVisibility() != VISIBLE)) {
+            hasPending = false;
+            fill(pendingT, pendingA, pendingC, pendingLogo, false);
             drift(false);
             caption.setAlpha(1f);
             caption.setTranslationY(0f);
             return;
         }
         if (!animate || caption.getAlpha() < 0.05f) {
-            fill(t, a, c);
+            hasPending = false;
+            fill(pendingT, pendingA, pendingC, pendingLogo, true);
             rise();
             return;
         }
+        hasPending = true;
         caption.animate().alpha(0f).translationY(-Ui.dp(6)).setDuration(500).setStartDelay(0).setInterpolator(Ui.SOFT)
                 .withEndAction(() -> {
-                    fill(t, a, c);
+                    if (!hasPending) return;
+                    hasPending = false;
+                    fill(pendingT, pendingA, pendingC, pendingLogo, true);
                     rise();
                 }).start();
     }
 
-    private void fill(String t, String a, String c) {
+    private void applyPendingIfNeeded() {
+        if (hasPending) {
+            hasPending = false;
+            fill(pendingT, pendingA, pendingC, pendingLogo, true);
+        } else if (logoDeferred && !pendingLogo.isEmpty()) {
+            logoDeferred = false;
+            loadLogo(pendingLogo);
+        }
+    }
+
+    private void fill(String t, String a, String c, String logoPath, boolean visible) {
         title.setText(t);
         about.setText(a);
         about.setVisibility(a.isEmpty() ? GONE : VISIBLE);
         credit.setText(c);
         credit.setVisibility(c.isEmpty() ? GONE : VISIBLE);
+        logoGen++;
+        if (logoPath.isEmpty()) {
+            logoDeferred = false;
+            setLogoBitmap(null);
+            logo.setVisibility(GONE);
+            title.setVisibility(VISIBLE);
+            return;
+        }
+        // Hidden on Home: never decode multi-MB logo PNGs or keep duplicate bitmaps off-screen.
+        if (!visible) {
+            logoDeferred = true;
+            setLogoBitmap(null);
+            logo.setVisibility(GONE);
+            title.setVisibility(VISIBLE);
+            return;
+        }
+        logoDeferred = false;
+        loadLogo(logoPath);
+    }
+
+    private void loadLogo(final String logoPath) {
+        final int gen = ++logoGen;
+        final int maxW = Ui.dp(300), maxH = Ui.dp(96);
+        if (!isAttachedToWindow()) {
+            Bitmap art = readLogo(logoPath, maxW, maxH);
+            applyLogo(gen, art);
+            return;
+        }
+        setLogoBitmap(null);
+        logo.setVisibility(GONE);
+        title.setVisibility(VISIBLE);
+        LOGO_IO.execute(() -> {
+            Bitmap art = readLogo(logoPath, maxW, maxH);
+            post(() -> {
+                if (gen != logoGen || !isAttachedToWindow()) {
+                    if (art != null && !art.isRecycled()) art.recycle();
+                    return;
+                }
+                applyLogo(gen, art);
+            });
+        });
+    }
+
+    private void applyLogo(int gen, Bitmap art) {
+        if (gen != logoGen) {
+            if (art != null && !art.isRecycled()) art.recycle();
+            return;
+        }
+        setLogoBitmap(art);
+        logo.setVisibility(art != null ? VISIBLE : GONE);
+        // the name stays as the text a caption is known by, but the logo says it
+        title.setVisibility(art != null ? GONE : VISIBLE);
+    }
+
+    private void setLogoBitmap(Bitmap next) {
+        Bitmap prev = logoBmp;
+        logoBmp = next;
+        if (next != null) logo.setImageBitmap(next);
+        else logo.setImageDrawable(null);
+        if (prev != null && prev != next && !prev.isRecycled()) {
+            if (isAttachedToWindow()) {
+                postOnAnimation(() -> postOnAnimation(() -> {
+                    if (!prev.isRecycled()) prev.recycle();
+                }));
+            } else {
+                prev.recycle();
+            }
+        }
+    }
+
+    /**
+     * A title logo made exactly the size it's drawn, to fit {@code maxW} x {@code maxH}: halved in
+     * filtered steps and then fitted, so its edges stay clean (drawn down from five times its size
+     * in one go, a logo's lettering went soft); never enlarged. Null if it won't read.
+     */
+    static Bitmap readLogo(String path, int maxW, int maxH) {
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(path, o);
+        if (o.outWidth <= 0 || o.outHeight <= 0) return null;
+        float fit = Math.min(1f, Math.min(maxW / (float) o.outWidth, maxH / (float) o.outHeight));
+        int tw = Math.max(1, Math.round(o.outWidth * fit)), th = Math.max(1, Math.round(o.outHeight * fit));
+        o.inJustDecodeBounds = false;
+        o.inSampleSize = 1;
+        // the decoder's own halving stays at twice the final size or more, for the filtered steps to finish
+        while (o.outWidth / (o.inSampleSize * 2) >= tw * 2) o.inSampleSize *= 2;
+        try {
+            Bitmap b = BitmapFactory.decodeFile(path, o);
+            if (b == null) return null;
+            while (b.getWidth() >= tw * 2) {
+                Bitmap h = Bitmap.createScaledBitmap(b, b.getWidth() / 2, Math.max(1, b.getHeight() / 2), true);
+                if (h != b) b.recycle();
+                b = h;
+            }
+            if (b.getWidth() != tw || b.getHeight() != th) {
+                Bitmap f = Bitmap.createScaledBitmap(b, tw, th, true);
+                if (f != b) b.recycle();
+                b = f;
+            }
+            return b;
+        } catch (OutOfMemoryError e) {
+            return null;
+        }
     }
 
     /** The caption rises a few dp as it appears; a little later, it goes. */
@@ -215,43 +412,84 @@ final class Story extends FrameLayout implements Backdrop.Tick {
     /** Moves both blocks a few dp so no edge of the type sits on the same pixels for long. */
     private void drift(boolean glide) {
         driftedAt = SystemClock.uptimeMillis();
-        float x = rnd.nextInt(Ui.dp(24)), y = -rnd.nextInt(Ui.dp(18));
+        float x = -rnd.nextInt(Ui.dp(24)), y = rnd.nextInt(Ui.dp(14));
+        driftY = y;
         // (the caption comes in with a new photograph and has gone again long before a glide: it's just put there)
         caption.setTranslationX(-rnd.nextInt(Ui.dp(24)));
-        if (glide) {
+        if (glide && !Ui.reduceMotion) {
             clock.animate().translationX(x).translationY(y).setStartDelay(0).setDuration(2400).setInterpolator(Ui.SOFT).start();
         } else {
+            clock.animate().cancel();
             clock.setTranslationX(x);
             clock.setTranslationY(y);
         }
     }
 
+    /** Immediately fades/rises the current caption back in and schedules {@link #quiet} after {@link #CAPTION_MS}. */
+    void revealCaption() {
+        applyPendingIfNeeded();
+        if (title.getText().length() == 0) return;
+        removeCallbacks(quiet);
+        caption.animate().cancel();
+        if (Ui.reduceMotion) {
+            caption.setAlpha(1f);
+            caption.setTranslationY(0f);
+        } else {
+            if (caption.getAlpha() < 0.95f) caption.setTranslationY(Ui.dp(10));
+            caption.animate().alpha(1f).translationY(0f).setDuration(500).setStartDelay(0)
+                    .setInterpolator(Ui.EMPHASIZED).withEndAction(null).start();
+        }
+        postDelayed(quiet, CAPTION_MS);
+    }
+
     /** Rises in: the clock first, then the caption. */
     void reveal(long delay) {
         animate().cancel();
+        clock.animate().cancel();
+        caption.animate().cancel();
         if (getVisibility() != VISIBLE) setVisibility(VISIBLE);
         setAlpha(1f);
-        if (Ui.light) {
-            removeCallbacks(quiet);
-            postDelayed(quiet, CAPTION_MS);
+        applyPendingIfNeeded();
+        removeCallbacks(quiet);
+        postDelayed(quiet, CAPTION_MS);
+        if (clock.getVisibility() == VISIBLE) {
+            float rise = Ui.reduceMotion ? 0f : Ui.dp(12);
+            clock.setAlpha(0f);
+            clock.setTranslationY(driftY + rise);
+            clock.animate().alpha(1f).translationY(driftY).setStartDelay(delay).setDuration(1800)
+                    .setInterpolator(Ui.EMPHASIZED).start();
+        } else {
+            clock.setAlpha(1f);
+            clock.setTranslationY(driftY);
         }
-        clock.setAlpha(0f);
-        clock.setTranslationY(clock.getTranslationY() + Ui.dp(12));
-        clock.animate().alpha(1f).translationY(clock.getTranslationY() - Ui.dp(12)).setStartDelay(delay).setDuration(1800)
-                .setInterpolator(Ui.EMPHASIZED).start();
+        if (title.getText().length() > 0 && caption.getAlpha() < 0.99f) {
+            caption.setTranslationY(Ui.reduceMotion ? 0f : Ui.dp(10));
+            caption.animate().alpha(1f).translationY(0f).setStartDelay(delay + 200).setDuration(1400)
+                    .setInterpolator(Ui.EMPHASIZED).withEndAction(null).start();
+        }
     }
 
     void hide(long ms) {
         removeCallbacks(quiet);
         animate().alpha(0f).setStartDelay(0).setDuration(ms).setInterpolator(Ui.SOFT)
-                .withEndAction(Ui.light ? () -> {
-                    if (getAlpha() == 0f) setVisibility(INVISIBLE);
-                } : null).start();
+                .withEndAction(() -> {
+                    if (getAlpha() == 0f) {
+                        if (Ui.light) setVisibility(INVISIBLE);
+                        if (!pendingLogo.isEmpty()) logoDeferred = true;
+                        logoGen++;
+                        setLogoBitmap(null);
+                    }
+                }).start();
     }
 
     @Override
     protected void onDetachedFromWindow() {
         removeCallbacks(quiet);
+        animate().cancel();
+        clock.animate().cancel();
+        caption.animate().cancel();
+        logoGen++;
+        setLogoBitmap(null);
         super.onDetachedFromWindow();
     }
 

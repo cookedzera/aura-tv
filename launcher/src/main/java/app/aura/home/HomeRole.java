@@ -87,7 +87,8 @@ final class HomeRole {
     static Set<String> others(Context c) {
         Set<String> out = new HashSet<>();
         for (ResolveInfo r : c.getPackageManager().queryIntentActivities(home(), 0)) {
-            if (r.activityInfo == null || c.getPackageName().equals(r.activityInfo.packageName)) continue;
+            if (r.activityInfo == null || r.activityInfo.name == null || r.activityInfo.applicationInfo == null
+                    || c.getPackageName().equals(r.activityInfo.packageName)) continue;
             if (r.activityInfo.name.toLowerCase(Locale.ROOT).contains("fallback")) continue;
             if ((r.activityInfo.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) == 0) continue;
             out.add(r.activityInfo.packageName + "/" + r.activityInfo.name);
@@ -142,8 +143,14 @@ final class HomeRole {
             if (!byHand(a)) return restricted(a) ? a.getString(R.string.android_locks_that_switch)
                     : a.getString(R.string.setup_makes_home_open_aura);
             waiting = true;
+            final java.lang.ref.WeakReference<Activity> ref = new java.lang.ref.WeakReference<>(a);
             new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-                if (!openAccessibility(a)) waiting = false;
+                Activity cur = ref.get();
+                if (!waiting || cur == null || cur.isFinishing() || cur.isDestroyed()) {
+                    waiting = false;
+                    return;
+                }
+                if (!openAccessibility(cur)) waiting = false;
             }, 2200);
             return a.getString(R.string.next_aura_switch_it_on, other(a));
         }
@@ -217,10 +224,20 @@ final class HomeRole {
     /** An Android settings page that exists here, and isn't a stub standing in for one. */
     static boolean real(Context c, Intent i) {
         ResolveInfo r = c.getPackageManager().resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY);
-        // a stand-in, by its app (frameworkpackagestubs) or by its own name (Android TV's EmptyStubActivity)
-        return r != null && r.activityInfo != null && !r.activityInfo.packageName.contains("stub")
-                && !r.activityInfo.name.toLowerCase(Locale.ROOT).contains("stub")
-                && !"android".equals(r.activityInfo.packageName);
+        if (r == null || r.activityInfo == null) return false;
+        String pkg = r.activityInfo.packageName;
+        String rawName = r.activityInfo.name;
+        if (pkg == null || rawName == null) return false;
+        String name = rawName.toLowerCase(Locale.ROOT);
+        // a stand-in, by its app (frameworkpackagestubs) or by its own name (Android TV's
+        // EmptyStubActivity, or Fire TV's CTSDummySettingsHandler — though Fire TV's
+        // CTSDummyIntentHandler is its real trampoline for Accessibility settings)
+        boolean fireA11y = Settings.ACTION_ACCESSIBILITY_SETTINGS.equals(i.getAction())
+                && name.contains("ctsdummyintenthandler");
+        return !pkg.contains("stub")
+                && !name.contains("stub")
+                && (fireA11y || (!name.contains("dummy") && !name.contains("ctsdummy")))
+                && !"android".equals(pkg);
     }
 
     /**

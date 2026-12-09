@@ -15,6 +15,7 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.util.SparseArray;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
@@ -50,12 +51,19 @@ public class HomeKeys extends AccessibilityService {
     private static final long TWICE_MS = 150, LATE_TWICE_MS = 340, HOLD_MS = 550, TEACH_MS = 30_000;
     /** How long the window in front must have stayed put before the key filter changes (see {@link #settleLeft}). */
     private static final long SETTLE_MS = 700;
+    /** Maximum time to wait on Android 11+ for HomeActivity's window focus before releasing the key filter. */
+    private static final long FOCUS_WAIT_MS = 2_000;
     /** How long after the screen comes on the filter is looked at again. */
     private static final long WAKE_MS = 800;
     /** A picture of the app in front is refreshed on a press once the last is this old. */
     private static final long REFRESH_MS = 30_000;
     /** Remote buttons given an app: "k<keycode>" (or "s<scancode>" for keys with no code) to a package. */
     static final String KEYS = "remote_keys";
+    /** Built-in Aura system actions assignable to remote buttons alongside app packages. */
+    static final String ACTION_NIGHT_GLASS = "action:night_glass", ACTION_SCREEN_OFF = "action:screen_off",
+            ACTION_CC = "action:cc", ACTION_INPUTS = "action:inputs",
+            ACTION_SWITCHER = "action:switcher", ACTION_ALL_APPS = "action:all_apps",
+            ACTION_TV_SETTINGS = "action:tv_settings";
     /** KeyEvent.KEYCODE_PROFILE_SWITCH, named only from Android 12: Google TV remotes send it on older TVs too. */
     static final int KEYCODE_PROFILE_SWITCH = 288;
     /** Home goes to Aura even where Android hands it to another launcher (on unless switched off). */
@@ -70,10 +78,47 @@ public class HomeKeys extends AccessibilityService {
 
     /** Running in this process right now. */
     static volatile boolean live;
+    /** In-process HomeActivity lifecycle/focus state so Android 11+ refilter waits for window focus. */
+    static volatile boolean homeResumed;
+    static volatile boolean homeWindowFocused;
     /** The app last in front (Aura's own screens aside) and when, by the wall clock: newest in recent apps. */
     static volatile String lastApp;
     static volatile long lastAppAt;
-    private static HomeKeys running;
+
+    static void noteOpened(String pkg) {
+        if (pkg == null || Habits.isSystemNoise(pkg)) return;
+        lastApp = pkg;
+        lastAppAt = System.currentTimeMillis();
+    }
+    private static volatile HomeKeys running;
+
+    static void onHomeResumed(boolean resumed) {
+        homeResumed = resumed;
+        if (!resumed) homeWindowFocused = false;
+    }
+
+    static void onHomeFocusChanged(boolean focused) {
+        homeWindowFocused = focused;
+        if (focused) {
+            HomeKeys r = running;
+            if (r != null) r.handler.post(r::refilter);
+        }
+    }
+
+    /** Whether Aura steps held volume keys inside other apps (user-togglable in Settings). */
+    static boolean volumeFixOn(Context c) {
+        return Prefs.device(c).getBoolean(Prefs.VOLUME_FIX, true);
+    }
+
+    static void setVolumeFix(Context c, boolean on) {
+        Prefs.device(c).edit().putBoolean(Prefs.VOLUME_FIX, on).apply();
+        HomeKeys s = running;
+        if (s != null) {
+            if (on) s.nativeRepeatsWork = false;
+            else s.stopVolumeRepeat();
+            s.refilterSoon();
+        }
+    }
     /**
      * How often {@link #heal} has switched the service off and on in this process, and when it last
      * tried or the service was last switched on: Android takes a while to start a service just
@@ -93,6 +138,8 @@ public class HomeKeys extends AccessibilityService {
      * own: a press on Aura's own screen, answered on its release.
      */
     private boolean waiting, released, taken, holding, own;
+    /** The remote whose Home or mapped button is down right now; -1 when none. */
+    private int pressDevice = -1;
     /** Whether keys come here at all (the XML asks for it; changed as apps come and go). */
     private boolean filtering = true, pad, mouse;
     /** A volume button held down (its key code), and since when; 0 when none. */
@@ -104,14 +151,27 @@ public class HomeKeys extends AccessibilityService {
     private int expectedVolume = -1;
     private int lastVolumeDir;
     private long lastVolumeStepAt;
+    private long lastAuraStepAt;
+    private long lastClampAt;
     private long windowVolumeDownAt;
     private int ignoreShowDialogs;
     private long ignoreShowDialogUntil;
+    /** Set once the TV's own firmware is seen repeating held volume natively, so Aura never double-steps. */
+    private boolean nativeRepeatsWork;
+    /** Number of WindowManager/SystemUI volume steps seen during the current hold. */
+    private int wmStepsThisHold;
+    private long lastHoldStepAt;
+
+    /** One more step during a hold; true once three came less than 250 ms apart, 400 ms into it. */
+    private boolean nativeRepeatStep(long now) {
+        wmStepsThisHold = now - lastHoldStepAt < 250 ? wmStepsThisHold + 1 : 1;
+        lastHoldStepAt = now;
+        return wmStepsThisHold >= 3 && now - volumeSince > 400;
+    }
     /**
      * Without the hardware key log there's no sure sign the button was let go. So a press is taken
      * for a tap, and steps only so far (VOLUME_TAP_STEPS), unless something says it's really held:
-     * the firmware repeating the key (a second WindowManager step soon after the first), or the
-     * TV's volume dialog log answering and no release having come for a while.
+     * the TV's volume dialog log answering and no release having come for a while.
      */
     private static final int VOLUME_TAP_STEPS = 6;
     private int volumeSteps, volumeKeyEvents;
@@ -124,11 +184,22 @@ public class HomeKeys extends AccessibilityService {
      * of full volume (8 s, as before, was enough to go from quiet to the loudest it goes).
      */
     private static final long VOLUME_HW_WAIT_MS = 380, VOLUME_WM_WAIT_MS = 230, VOLUME_STEP_MS = 90, VOLUME_MAX_MS = 3000;
+
+    private boolean volumeFixActive() {
+        return volumeFixOn(this) && !nativeRepeatsWork;
+    }
+
+    private void stopVolumeRepeat() {
+        volumeHeld = 0;
+        wmStepsThisHold = 0;
+        handler.removeCallbacks(volumeRepeat);
+    }
+
     private final Runnable volumeRepeat = new Runnable() {
         @Override
         public void run() {
             long now = SystemClock.uptimeMillis();
-            if (volumeHeld == 0 || !filtering || now - volumeSince > VOLUME_MAX_MS) {
+            if (volumeHeld == 0 || !filtering || !volumeFixActive() || now - volumeSince > VOLUME_MAX_MS) {
                 volumeHeld = 0;
                 return;
             }
@@ -168,6 +239,7 @@ public class HomeKeys extends AccessibilityService {
                 expectedVolume = target;
                 lastVolumeDir = dir;
                 lastVolumeStepAt = now;
+                lastAuraStepAt = now;
                 am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, target, flags);
             } catch (RuntimeException ex) {
                 volumeHeld = 0;
@@ -203,10 +275,10 @@ public class HomeKeys extends AccessibilityService {
     private void volumeKey(int key, boolean up, boolean fromHardwareLog) {
         if (fromHardwareLog) hasHardwareKeyLog = true;
         if (up) {
-            volumeHeld = 0;
-            handler.removeCallbacks(volumeRepeat);
+            stopVolumeRepeat();
             return;
         }
+        if (!volumeFixActive()) return;
         long now = SystemClock.uptimeMillis();
         if (expectedVolume < 0 || now - lastVolumeStepAt > 600) {
             android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
@@ -224,6 +296,7 @@ public class HomeKeys extends AccessibilityService {
         volumeSince = now;
         volumeSteps = 0;
         volumeKeyEvents = 0;
+        wmStepsThisHold = 0;
         holdConfirmed = false;
         handler.removeCallbacks(volumeRepeat);
         handler.postDelayed(volumeRepeat, fromHardwareLog ? VOLUME_HW_WAIT_MS : VOLUME_WM_WAIT_MS);
@@ -231,43 +304,102 @@ public class HomeKeys extends AccessibilityService {
 
     /**
      * Called by {@link ProfileButton} when {@code AudioService} logs a {@code STREAM_MUSIC}
-     * {@code volume_changed} event (`[3,old,new,max,caller]`). Tracks the user's volume ramp and
-     * clamps stale background {@code setStreamVolume} bounces (e.g. Spotify TV).
+     * {@code volume_changed} event (`[3,old,new,max,caller]`). Detects when the TV firmware already
+     * repeats volume natively (to prevent double-stepping/acceleration) and clamps genuine backward
+     * bounces from non-system apps (e.g. Spotify TV) without fighting Volume Regulator or system audio.
      */
     static void onSystemVolumeChanged(int oldVal, int newVal, int maxVal, String caller) {
         HomeKeys s = running;
         if (s == null || caller == null) return;
         long now = SystemClock.uptimeMillis();
-        if ("WindowManager".equals(caller)) {
+        boolean isWm = "WindowManager".equals(caller);
+        boolean isSystemUi = !isWm && caller.toLowerCase(Locale.ROOT).contains("systemui");
+        if (isWm) {
             int dir = Integer.compare(newVal, oldVal);
-            // the firmware stepping again on its own, soon after the first step: the button is really held
-            if (s.volumeHeld != 0 && now - s.volumeSince > 50 && now - s.volumeSince < 500) s.holdConfirmed = true;
+            int heldDir = s.volumeHeld == KeyEvent.KEYCODE_VOLUME_UP ? 1
+                    : s.volumeHeld == KeyEvent.KEYCODE_VOLUME_DOWN ? -1 : 0;
+            if (s.volumeHeld != 0 && dir != 0 && dir == heldDir) {
+                // Three steps close together, well into one hold, prove the TV repeats held volume
+                // natively: stop Aura's 90 ms loop instead of stacking on top of it. Two quick taps,
+                // or firmware that repeats once or twice and stops, never get here.
+                if (s.nativeRepeatStep(now)) {
+                    s.nativeRepeatsWork = true;
+                    s.stopVolumeRepeat();
+                    s.refilterSoon();
+                }
+            }
             s.expectedVolume = newVal;
             if (dir != 0) s.lastVolumeDir = dir;
             s.lastVolumeStepAt = now;
             s.windowVolumeDownAt = now;
             s.ignoreShowDialogs = 1;
             s.ignoreShowDialogUntil = now + 100;
-            if (s.filtering && !s.hasHardwareKeyLog && s.volumeHeld == 0 && dir != 0) {
+            if (s.filtering && !s.hasHardwareKeyLog && s.hasVolEvents && s.volumeHeld == 0 && dir != 0 && s.volumeFixActive()) {
                 s.volumeKey(dir > 0 ? KeyEvent.KEYCODE_VOLUME_UP : KeyEvent.KEYCODE_VOLUME_DOWN, false, false);
+                s.wmStepsThisHold = 1;
+                s.lastHoldStepAt = SystemClock.uptimeMillis();
             }
             return;
         }
-        if (caller.equals(s.getPackageName()) || caller.contains("systemui") || caller.contains("tv.settings")) {
-            s.lastVolumeStepAt = now;
+        if (isSystemUi) {
+            int dir = Integer.compare(newVal, oldVal);
+            int heldDir = s.volumeHeld == KeyEvent.KEYCODE_VOLUME_UP ? 1
+                    : s.volumeHeld == KeyEvent.KEYCODE_VOLUME_DOWN ? -1 : 0;
+            if (s.volumeHeld != 0 && dir != 0 && dir == heldDir
+                    && now - s.volumeSince > 50 && now - s.lastAuraStepAt > 120) {
+                if (s.nativeRepeatStep(now)) {
+                    s.nativeRepeatsWork = true;
+                    s.stopVolumeRepeat();
+                    s.refilterSoon();
+                }
+            }
+            s.expectedVolume = newVal;
             return;
         }
-        // A background app (e.g. com.spotify.tv.android) called setStreamVolume while the user is
-        // actively ramping volume with the remote: clamp back to expectedVolume so it never bounces.
-        if (s.expectedVolume >= 0 && now - s.lastVolumeStepAt < 750 && newVal != s.expectedVolume) {
+        if (caller.equals(s.getPackageName())) {
+            // Never let Aura's own clamp echo refresh lastVolumeStepAt or overwrite expectedVolume.
+            if (now - s.lastClampAt < 150) return;
+            s.expectedVolume = newVal;
+            if (s.volumeHeld != 0) s.lastVolumeStepAt = now;
+            return;
+        }
+        if (s.isExemptVolumeCaller(caller)) {
+            s.expectedVolume = newVal;
+            return;
+        }
+        // Only clamp genuine backward regressions from non-system apps (e.g. Spotify TV) while the
+        // user is actively holding volume with Aura's fix active; never clamp forward steps.
+        if (!s.filtering || s.volumeHeld == 0 || !s.volumeFixActive() || s.lastVolumeDir == 0) return;
+        if ((newVal - oldVal) * s.lastVolumeDir >= 0) return;
+        if (s.expectedVolume >= 0 && now - s.lastVolumeStepAt < 750 && newVal != s.expectedVolume
+                && (newVal - s.expectedVolume) * s.lastVolumeDir < 0) {
             android.media.AudioManager am = (android.media.AudioManager) s.getSystemService(AUDIO_SERVICE);
             if (am != null) {
                 try {
+                    s.lastClampAt = now;
                     am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, s.expectedVolume, 0);
                 } catch (RuntimeException ignored) {
                 }
             }
         }
+    }
+
+    /** System, OEM/vendor TV/audio/CEC/HDMI services, and volume regulators: never clamped. */
+    private boolean isExemptVolumeCaller(String caller) {
+        if ("android".equals(caller) || "system".equals(caller)) return true;
+        String lo = caller.toLowerCase(Locale.ROOT);
+        if (lo.startsWith("com.android.") || lo.contains("systemui") || lo.contains("tv.settings")) return true;
+        if (lo.contains("audio") || lo.contains("volume") || lo.contains("cec") || lo.contains("hdmi")) return true;
+        if (lo.startsWith("vendor.") || lo.startsWith("com.mediatek.") || lo.startsWith("com.realtek.")
+                || lo.contains("tvservice") || lo.contains("tvmanager") || lo.contains("tvinput")
+                || lo.contains("tvhal") || lo.contains("dtv")) return true;
+        if (lo.startsWith("com.google.android.tv") && !lo.contains("youtube")) return true;
+        try {
+            android.content.pm.ApplicationInfo ai = getPackageManager().getApplicationInfo(caller, 0);
+            if ((ai.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0) return true;
+        } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException ignored) {
+        }
+        return false;
     }
 
     /**
@@ -286,8 +418,7 @@ public class HomeKeys extends AccessibilityService {
             // the first key line after the press is the press's own; the next is the release, however
             // quick the tap (a release inside the 120 ms used to be missed, and the ramp ran on)
             if (++s.volumeKeyEvents >= 2 || now - s.volumeSince > 120 && now - s.windowVolumeDownAt > 120) {
-                s.volumeHeld = 0;
-                s.handler.removeCallbacks(s.volumeRepeat);
+                s.stopVolumeRepeat();
             }
             return;
         }
@@ -296,8 +427,7 @@ public class HomeKeys extends AccessibilityService {
             return;
         }
         if (now - s.volumeSince > 120 && now - s.windowVolumeDownAt > 120) {
-            s.volumeHeld = 0;
-            s.handler.removeCallbacks(s.volumeRepeat);
+            s.stopVolumeRepeat();
         }
     }
     /** A mapped remote button held down: short press opens its app, holding reassigns it. */
@@ -324,8 +454,8 @@ public class HomeKeys extends AccessibilityService {
     private long homeReadAt = -1;
     /** Bringing Aura back over the TV's own launcher, kept from ever becoming a tug of war. */
     private long bouncedAt, restUntil;
-    /** Until when the TV's own home may come up once, unanswered: Aura opened the TV's settings. */
-    private static long passUntil;
+    /** Until when the TV's own home may come up unanswered: Aura opened the TV's settings. */
+    private static volatile long passUntil;
 
     /** Aura is opening the TV's settings: the TV's home showing on the way there isn't a Home press. */
     static void letTvHomePass() {
@@ -341,13 +471,20 @@ public class HomeKeys extends AccessibilityService {
         home();
         refilterSoon();
     };
-    /** Still down after a moment: Control Center, over the app. */
+    /** Still down after a moment: Control Center, live over the app in front without stopping it. */
     private final Runnable held = () -> {
         if (!waiting || released || !taken) return;
         handler.removeCallbacks(goHome);
         waiting = false;
         holding = true;
-        if (!open("aura_cc", front)) home();
+        if (Profiles.kids(this)) {
+            home();
+            return;
+        }
+        if (!(front != null && !front.equals(getPackageName()) && LivePanel.show(this, false, false))
+                && !open("aura_cc", front)) {
+            home();
+        }
     };
     private final Runnable refilter = this::refilter;
     /** When the last key came through the filter, so it isn't switched under a held button. */
@@ -358,6 +495,10 @@ public class HomeKeys extends AccessibilityService {
     private final Runnable settleShotLate = () -> {
         if (front != null && !front.equals(getPackageName()) && !midVideo()) shoot(front);
     };
+
+    private boolean inOtherApp() {
+        return front != null && !front.equals(getPackageName());
+    }
 
     /**
      * On a small TV (light mode), no picture is taken of an app while it's playing: the capture
@@ -454,10 +595,9 @@ public class HomeKeys extends AccessibilityService {
         long now = SystemClock.uptimeMillis();
         if (now < restUntil) return;
         // Aura has just opened the TV's settings: on Fire OS 8 they open through Amazon's home (the
-        // settings app starts a Home intent, and the pages live inside Amazon's launcher), so that
-        // one appearance is let be, or the TV's Settings would never stay open
+        // settings app starts a Home intent, and the pages live inside Amazon's launcher), so keep
+        // the pass window active until it expires or the user explicitly presses Home
         if (now < passUntil) {
-            passUntil = 0;
             return;
         }
         if (now - bouncedAt > 10_000) bounces = 0;
@@ -521,6 +661,9 @@ public class HomeKeys extends AccessibilityService {
 
                 @Override
                 public void onInputDeviceRemoved(int id) {
+                    // a Bluetooth remote dropping mid-press never sends the release: the press ends
+                    // here, so no hold opens Control Center and the filter isn't left waiting
+                    if (id == pressDevice && (taken || waiting || holding || mappedKeyDown >= 0)) pressCutShort();
                     padChanged();
                 }
 
@@ -541,6 +684,7 @@ public class HomeKeys extends AccessibilityService {
                     if (Intent.ACTION_SCREEN_OFF.equals(i.getAction())) {
                         asleep();
                     } else {
+                        windowAt = SystemClock.uptimeMillis();
                         handler.removeCallbacks(refilter);
                         handler.postDelayed(refilter, WAKE_MS);
                     }
@@ -554,6 +698,8 @@ public class HomeKeys extends AccessibilityService {
         refilter();
         ProfileButton.start(this);
         DailyJob.healing(this, true);
+        NightGlass.attachService(this);
+        AuraLink.apply(this);
     }
 
     /**
@@ -593,12 +739,13 @@ public class HomeKeys extends AccessibilityService {
     }
 
     private boolean hasInputs() {
+        if (Compat.noTvInputs(this)) return false;
         android.media.tv.TvInputManager tim = (android.media.tv.TvInputManager) getSystemService(Context.TV_INPUT_SERVICE);
         try {
-            return tim != null && !tim.getTvInputList().isEmpty();
+            java.util.List<android.media.tv.TvInputInfo> list = tim != null ? tim.getTvInputList() : null;
+            return list != null && !list.isEmpty();
         } catch (RuntimeException e) {
-            // a Fire Stick's TV input service throws rather than say "none"
-            return !Compat.noTvInputs(this);
+            return true;
         }
     }
 
@@ -620,9 +767,11 @@ public class HomeKeys extends AccessibilityService {
 
     private void handleEvent(AccessibilityEvent e) {
         if (e.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || e.getPackageName() == null) return;
-        windowAt = SystemClock.uptimeMillis();
         String pkg = e.getPackageName().toString();
         String cls = e.getClassName() != null ? e.getClassName().toString() : null;
+        // Screensaver (DreamActivity) and LivePanel start/exit are not app changes: don't overwrite front or refilter.
+        if ("android.service.dreams.DreamActivity".equals(cls) || LivePanel.class.getName().equals(cls)) return;
+        windowAt = SystemClock.uptimeMillis();
         // Aura's home is up: whatever covered the wait for it goes (the cover's own window doesn't count)
         if (pkg.equals(getPackageName()) && HomeActivity.class.getName().equals(cls)) HomeCover.hide(true);
         // the TV's own launcher came up (Google TV's, say, which keeps Home): Aura goes back over it
@@ -656,8 +805,7 @@ public class HomeKeys extends AccessibilityService {
         if (ok) {
             if (!pkg.equals(front) && !pkg.equals(getPackageName()) && !Habits.isSystemNoise(pkg)) {
                 // recent apps learn it here, however it was opened (a remote's own button, another app)
-                lastApp = pkg;
-                lastAppAt = System.currentTimeMillis();
+                noteOpened(pkg);
                 Habits.opened(this, pkg);
                 Categories.launched(this, pkg);
             }
@@ -692,22 +840,33 @@ public class HomeKeys extends AccessibilityService {
         firstFront = null;
         boolean want = wish();
         if (want != filtering) {
-            long settle = settleLeft(SystemClock.uptimeMillis(), windowAt);
+            long now = SystemClock.uptimeMillis();
+            long settle = settleLeft(now, windowAt);
             if (settle > 0) {
                 handler.removeCallbacks(refilter);
                 handler.postDelayed(refilter, settle);
                 return;
             }
+            // Android 11+: wait for HomeActivity's window focus before dropping the key filter so
+            // InputDispatcher does not flush the queued focus message, bounded by FOCUS_WAIT_MS.
+            if (android.os.Build.VERSION.SDK_INT >= 30 && !want && getPackageName().equals(front)
+                    && homeResumed && !homeWindowFocused && windowAt > 0) {
+                long left = windowAt + FOCUS_WAIT_MS - now;
+                if (left > 0) {
+                    handler.removeCallbacks(refilter);
+                    handler.postDelayed(refilter, left);
+                    return;
+                }
+            }
             // changing the flag makes Android drop whatever key is held right now (and its repeats):
             // letting the filter go waits until the remote has been quiet for a moment
-            if (!want && SystemClock.uptimeMillis() - lastKeyAt < 300) {
+            if (!want && now - lastKeyAt < 300) {
                 handler.removeCallbacks(refilter);
                 handler.postDelayed(refilter, 300);
                 return;
             }
             if (!want) {
-                volumeHeld = 0;
-                handler.removeCallbacks(volumeRepeat);
+                stopVolumeRepeat();
             }
             AccessibilityServiceInfo info = getServiceInfo();
             if (info == null) return;
@@ -717,8 +876,8 @@ public class HomeKeys extends AccessibilityService {
             filtering = want;
         }
         // the remote's own presses, for a volume button held in an app (see RawKeys), unless the
-        // TV's log already says when a volume button goes down and up
-        RawKeys.watch(this, filtering && !keyLog);
+        // TV's log already reports volume presses, the user turned the fix off, or native repeats work
+        RawKeys.watch(this, filtering && !keyLog && volumeFixActive());
     }
 
     /**
@@ -728,7 +887,7 @@ public class HomeKeys extends AccessibilityService {
     boolean wish() {
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         return !mouse && (teaching != null || !pad && (front == null ? takeover()
-                : !front.equals(getPackageName()) || !keys(this).isEmpty() || takeover()))
+                : !front.equals(getPackageName()) || hasMappedKeys(this) || takeover()))
                 && (pm == null || pm.isInteractive());
     }
 
@@ -877,6 +1036,14 @@ public class HomeKeys extends AccessibilityService {
         // held volume on devices that do deliver volume keys to onKeyEvent (non-mUseTvRouting builds):
         // Android re-sends every key that passes through here, and a re-sent key gets no repeats of its own.
         if (key == KeyEvent.KEYCODE_VOLUME_UP || key == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (!keyLog) {
+                keyLog = true;
+                RawKeys.watch(this, false);
+            }
+            if (!volumeFixActive()) {
+                if (up || e.isCanceled()) stopVolumeRepeat();
+                return false;
+            }
             if (up || e.isCanceled()) {
                 volumeKey(key, true, false);
                 return false;
@@ -885,6 +1052,7 @@ public class HomeKeys extends AccessibilityService {
                 volumeKey(key, false, false);
                 return false;
             }
+            holdConfirmed = true;
             return true;
         }
         // the switcher's picture of the app: taken as you leave it by Back as well as by Home, and
@@ -901,6 +1069,7 @@ public class HomeKeys extends AccessibilityService {
                 if (e.getRepeatCount() == 0) {
                     mappedKeyDown = key;
                     mappedScanDown = e.getScanCode();
+                    pressDevice = e.getDeviceId();
                     mappedHoldFired = false;
                     handler.removeCallbacks(mappedHold);
                     handler.postDelayed(mappedHold, HOLD_MS);
@@ -912,18 +1081,37 @@ public class HomeKeys extends AccessibilityService {
                 mappedScanDown = -1;
                 mappedHoldFired = false;
                 if (!wasHeld && !e.isCanceled()) {
-                    launch(this, app);
+                    if (!runSystemAction(app)) launch(this, app);
                 }
             }
             return true;
         }
         // Google TV's profile and notification buttons open its own profile picker and side panel over
-        // anything; here they open Aura's profiles and Control Center (over the app in front, if any)
+        // anything; here they open Aura's profiles and Control Center (live over the app in front, if any)
         if (key == KEYCODE_PROFILE_SWITCH || key == KeyEvent.KEYCODE_NOTIFICATION || key == KeyEvent.KEYCODE_SETTINGS) {
             if (up && !e.isCanceled()) {
                 String over = front != null && !front.equals(getPackageName()) ? front : "";
-                if (key == KEYCODE_PROFILE_SWITCH) open("aura_profiles", "");
-                else if (!Profiles.kids(this)) open("aura_cc", over);
+                if (key == KEYCODE_PROFILE_SWITCH) {
+                    open("aura_profiles", "");
+                } else if (!Profiles.kids(this)) {
+                    if (LivePanel.isShowing() || !over.isEmpty()) {
+                        if (!LivePanel.show(this, false, true)) open("aura_cc", over);
+                    } else {
+                        open("aura_cc", "");
+                    }
+                }
+            }
+            return true;
+        }
+        // Physical INPUT/source button (Android's TV_INPUT, or Haier/MediaTek HID scan 0xc006b sent as
+        // KEY_BLUE when firmware binds no panel intent to it): never catch PROG_BLUE itself, so live TV,
+        // teletext and IPTV apps keep their blue button everywhere else.
+        if (key == KeyEvent.KEYCODE_TV_INPUT || e.getScanCode() == 0xc006b) {
+            if (up && !e.isCanceled() && e.getRepeatCount() == 0 && !Profiles.kids(this)) {
+                boolean overApp = front != null && !front.equals(getPackageName());
+                if (!(LivePanel.isShowing() || overApp) || !LivePanel.show(this, true, LivePanel.isShowing())) {
+                    open("aura_panel", "com.amazon.tv.action.NAVIGATE_TO_INPUTS");
+                }
             }
             return true;
         }
@@ -938,6 +1126,7 @@ public class HomeKeys extends AccessibilityService {
             return true;
         }
         if (key != KeyEvent.KEYCODE_HOME) return false;
+        passUntil = 0;
         if (e.getAction() != KeyEvent.ACTION_DOWN) {
             // a release always follows its own press, whatever is in front by now, so Android never
             // sees half a press
@@ -981,7 +1170,8 @@ public class HomeKeys extends AccessibilityService {
         }
         // on Aura's own screen, Aura handles Home itself: Android hands it the press, unless Android
         // would open another launcher, in which case the press goes to Aura from here
-        if (front == null || front.equals(getPackageName())) {
+        pressDevice = e.getDeviceId();
+        if ((front == null || front.equals(getPackageName()))) {
             own = takeover();
             taken = own;
             return own;
@@ -992,7 +1182,7 @@ public class HomeKeys extends AccessibilityService {
         released = false;
         holding = false;
         // the app as you're leaving it, for its card in the switcher: taken while it's still on screen
-        if (Previews.on(this)) shoot(front);
+        if (Previews.on(this) && inOtherApp()) shoot(front);
         handler.removeCallbacks(goHome);
         handler.removeCallbacks(held);
         handler.postDelayed(held, HOLD_MS);
@@ -1039,9 +1229,14 @@ public class HomeKeys extends AccessibilityService {
 
     @Override
     public void onInterrupt() {
-        volumeHeld = 0;
+        stopVolumeRepeat();
+        pressCutShort();
+    }
+
+    /** A press whose release won't come (the service interrupted, the remote gone): ended here. */
+    private void pressCutShort() {
+        pressDevice = -1;
         mappedKeyDown = -1;
-        handler.removeCallbacks(volumeRepeat);
         handler.removeCallbacks(mappedHold);
         handler.removeCallbacks(settleShot);
         handler.removeCallbacks(settleShotLate);
@@ -1072,16 +1267,14 @@ public class HomeKeys extends AccessibilityService {
     @Override
     public boolean onUnbind(Intent intent) {
         HomeCover.hide(false);
-        volumeHeld = 0;
+        stopVolumeRepeat();
         mappedKeyDown = -1;
-        handler.removeCallbacks(volumeRepeat);
-        handler.removeCallbacks(mappedHold);
-        handler.removeCallbacks(settleShot);
-        handler.removeCallbacks(settleShotLate);
-        handler.removeCallbacks(refilter);
-        handler.removeCallbacks(held);
-        handler.removeCallbacks(goHome);
-        if (waiting) goHome.run();
+        if (waiting) {
+            waiting = false;
+            taken = false;
+            home();
+        }
+        handler.removeCallbacksAndMessages(null);
         live = false;
         if (running == this) running = null;
         ProfileButton.stop();
@@ -1091,10 +1284,24 @@ public class HomeKeys extends AccessibilityService {
         InputManager im = (InputManager) getSystemService(Context.INPUT_SERVICE);
         if (im != null && devices != null) im.unregisterInputDeviceListener(devices);
         if (screen != null) {
-            unregisterReceiver(screen);
+            try {
+                unregisterReceiver(screen);
+            } catch (RuntimeException ignored) {
+            }
             screen = null;
         }
+        NightGlass.detachService(this);
         return super.onUnbind(intent);
+    }
+
+    static boolean performBack() {
+        HomeKeys s = running;
+        return s != null && s.performGlobalAction(GLOBAL_ACTION_BACK);
+    }
+
+    static boolean performHome() {
+        HomeKeys s = running;
+        return s != null && s.performGlobalAction(GLOBAL_ACTION_HOME);
     }
 
     /** Standby, as the remote's power button gives it: the sleep timer's way where Aura has no device admin. */
@@ -1114,6 +1321,8 @@ public class HomeKeys extends AccessibilityService {
     private int eatUp = -1;
     private static long teachUntil;
     private static Map<String, String> keys;
+    private static volatile SparseArray<String> mappedKeys;
+    private static volatile SparseArray<String> mappedScans;
 
     /** Waits for the next button on the remote (30 seconds at most). False when the service isn't running. */
     static boolean teach(Taught t) {
@@ -1212,10 +1421,11 @@ public class HomeKeys extends AccessibilityService {
     /** Read afresh next time (a backup was just restored). */
     static synchronized void forgetKeys() {
         keys = null;
+        mappedKeys = null;
+        mappedScans = null;
     }
 
-    /** Every button given an app, in the order they were given. */
-    static synchronized Map<String, String> keys(Context c) {
+    private static Map<String, String> loadKeysLocked(Context c) {
         if (keys == null) {
             keys = new LinkedHashMap<>();
             String s = Prefs.device(c).getString(KEYS, "");
@@ -1223,19 +1433,63 @@ public class HomeKeys extends AccessibilityService {
                 int at = pair.indexOf('=');
                 if (at > 0) keys.put(pair.substring(0, at), pair.substring(at + 1));
             }
+            rebuildMappedCachesLocked();
         }
         return keys;
     }
 
+    private static void rebuildMappedCachesLocked() {
+        if (keys == null) {
+            mappedKeys = null;
+            mappedScans = null;
+            return;
+        }
+        SparseArray<String> kc = new SparseArray<>();
+        SparseArray<String> sc = new SparseArray<>();
+        for (Map.Entry<String, String> e : keys.entrySet()) {
+            String k = e.getKey();
+            String v = e.getValue();
+            if (k == null || k.length() < 2 || v == null) continue;
+            try {
+                int num = Integer.parseInt(k.substring(1));
+                if (k.charAt(0) == 'k') kc.put(num, v);
+                else if (k.charAt(0) == 's') sc.put(num, v);
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        mappedKeys = kc;
+        mappedScans = sc;
+    }
+
+    private static boolean hasMappedKeys(Context c) {
+        SparseArray<String> kc = mappedKeys;
+        SparseArray<String> sc = mappedScans;
+        if (kc == null || sc == null) {
+            synchronized (HomeKeys.class) {
+                loadKeysLocked(c);
+                kc = mappedKeys;
+                sc = mappedScans;
+            }
+        }
+        return (kc != null && kc.size() > 0) || (sc != null && sc.size() > 0);
+    }
+
+    /** Every button given an app, in the order they were given (defensive copy). */
+    static synchronized Map<String, String> keys(Context c) {
+        return new LinkedHashMap<>(loadKeysLocked(c));
+    }
+
     static synchronized void give(Context c, int code, int scan, String pkg) {
-        keys(c).put(id(code, scan), pkg);
+        loadKeysLocked(c).put(id(code, scan), pkg);
+        rebuildMappedCachesLocked();
         save(c);
         HomeKeys s = running;
         if (s != null) s.refilterSoon();
     }
 
     static synchronized void forget(Context c, String id) {
-        keys(c).remove(id);
+        loadKeysLocked(c).remove(id);
+        rebuildMappedCachesLocked();
         save(c);
         HomeKeys s = running;
         if (s != null) s.refilterSoon();
@@ -1247,11 +1501,93 @@ public class HomeKeys extends AccessibilityService {
         Prefs.device(c).edit().putString(KEYS, b.toString()).apply();
     }
 
-    /** The app a button opens, or null. */
+    static boolean isSystemAction(String target) {
+        return target != null && target.startsWith("action:");
+    }
+
+    /** Runs a built-in Aura remote system action; returns true if {@code target} was one. */
+    private boolean runSystemAction(String target) {
+        if (!isSystemAction(target)) return false;
+        if (ACTION_NIGHT_GLASS.equals(target)) {
+            boolean on = NightGlass.active(this);
+            NightGlass.set(this, on ? 0 : 35, on ? 0 : 50);
+            return true;
+        }
+        if (ACTION_SCREEN_OFF.equals(target)) {
+            if (!Profiles.kids(this)) {
+                try {
+                    startActivity(new Intent(this, LivePanel.class)
+                            .putExtra("quiet", true)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
+                } catch (RuntimeException ignored) {
+                }
+            }
+            return true;
+        }
+        if (ACTION_CC.equals(target)) {
+            if (!Profiles.kids(this)) {
+                String over = inOtherApp() ? front : "";
+                if ((LivePanel.isShowing() || !over.isEmpty()) && LivePanel.show(this, false, true)) return true;
+                open("aura_cc", over);
+            }
+            return true;
+        }
+        if (ACTION_INPUTS.equals(target)) {
+            if (!Profiles.kids(this)) {
+                if ((LivePanel.isShowing() || inOtherApp()) && LivePanel.show(this, true, true)) return true;
+                open("aura_panel", "com.amazon.tv.action.NAVIGATE_TO_INPUTS");
+            }
+            return true;
+        }
+        if (ACTION_SWITCHER.equals(target)) {
+            String over = inOtherApp() ? front : null;
+            if (over != null) open("aura_switcher", over);
+            else open("aura_recents", "");
+            return true;
+        }
+        if (ACTION_ALL_APPS.equals(target)) {
+            if (!Profiles.kids(this)) open("aura_apps", "");
+            return true;
+        }
+        if (ACTION_TV_SETTINGS.equals(target)) {
+            openTvSettings(this);
+            return true;
+        }
+        return true;
+    }
+
+    /**
+     * The TV's own Settings, for a remote whose Settings button opened them before Aura took it for
+     * Control Center (TCL's sends the notifications key). Not from a kids' profile, as no way into
+     * settings is; needs no Home button service, so it works from home whatever is switched on.
+     */
+    static void openTvSettings(Context c) {
+        if (Profiles.kids(c)) return;
+        try {
+            c.startActivity(new Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    /** The app or built-in action a button opens, or null. Lock-free on the hot path. */
     static String mapped(Context c, int code, int scan) {
-        Map<String, String> k = keys(c);
-        String pkg = k.isEmpty() ? null : k.get(id(code, scan));
+        SparseArray<String> kc = mappedKeys;
+        SparseArray<String> sc = mappedScans;
+        if (kc == null || sc == null) {
+            synchronized (HomeKeys.class) {
+                loadKeysLocked(c);
+                kc = mappedKeys;
+                sc = mappedScans;
+            }
+        }
+        String pkg = code != KeyEvent.KEYCODE_UNKNOWN
+                ? (kc != null ? kc.get(code) : null)
+                : (sc != null ? sc.get(scan) : null);
         if (pkg == null) return null;
+        if (isSystemAction(pkg)) {
+            if (Profiles.kids(c) && !ACTION_NIGHT_GLASS.equals(pkg) && !ACTION_SWITCHER.equals(pkg)) return "";
+            return pkg;
+        }
         // in a kids' profile, a button given YouTube opens YouTube Kids when installed and allowed;
         // any other hidden app does nothing (and isn't passed on)
         if (!allowed(c, pkg)) {
@@ -1273,6 +1609,15 @@ public class HomeKeys extends AccessibilityService {
 
     static void launch(Context c, String pkg) {
         if (pkg == null || pkg.isEmpty()) return;
+        if (ACTION_TV_SETTINGS.equals(pkg)) {
+            openTvSettings(c);
+            return;
+        }
+        if (isSystemAction(pkg)) {
+            HomeKeys s = running;
+            if (s != null) s.runSystemAction(pkg);
+            return;
+        }
         Intent i = c.getPackageManager().getLeanbackLaunchIntentForPackage(pkg);
         if (i == null) i = c.getPackageManager().getLaunchIntentForPackage(pkg);
         if (i == null) return;
@@ -1335,6 +1680,14 @@ public class HomeKeys extends AccessibilityService {
 
     /** Adds or removes Aura from the TV's accessibility services, leaving any others as they were. */
     static boolean set(Context c, boolean on) {
+        return set(c, on, false);
+    }
+
+    /**
+     * {@code healing}: Aura's own switch-off on the way to switching straight back on ({@link #heal}),
+     * which is nobody's choice. Any other switch-off is, and outranks a heal left half done.
+     */
+    static boolean set(Context c, boolean on, boolean healing) {
         if (!Compat.granted(c, android.Manifest.permission.WRITE_SECURE_SETTINGS)) return false;
         String list = Settings.Secure.getString(c.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
         java.util.List<String> keep = new java.util.ArrayList<>();
@@ -1351,11 +1704,10 @@ public class HomeKeys extends AccessibilityService {
             if (on && !was) healAt = SystemClock.uptimeMillis();
             Settings.Secure.putInt(c.getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, keep.isEmpty() ? 0 : 1);
             android.content.SharedPreferences.Editor ed = Prefs.device(c).edit().putString(LIST, to == null ? "" : to);
-            // heal() switches it off and on: only a real switch-off counts as not wanted
-            if (on || !Prefs.device(c).getBoolean("keys_healing", false)) ed.putBoolean("keys_wanted", on);
+            if (on || !healing) ed.putBoolean("keys_wanted", on).putBoolean("keys_healing", false);
             ed.apply();
             return true;
-        } catch (SecurityException e) {
+        } catch (RuntimeException e) {
             return false;
         }
     }
@@ -1369,13 +1721,38 @@ public class HomeKeys extends AccessibilityService {
      * Wanted, yet not listed. Back on when entries only went missing: Aura's own switch-off with the
      * switch back on cut short, Android dropping the services of force-stopped apps (Xiaomi stops
      * every app in standby, others' services with Aura's), or a list reset at a restart. A service
-     * added meanwhile means someone edited the list by hand in Android's settings: that stands.
+     * added meanwhile means someone edited the list by hand in Android's settings: that stands. From
+     * Android 11 the list alone can't tell a force-stop from a switch-off by hand made while Aura's
+     * process was dead (killed for memory, say), so Android's record of how it last ended decides too.
      */
     static void relist(Context c) {
         if (!wanted(c) || on(c)) return;
-        String was = Prefs.device(c).getString(LIST, null);
-        if (was == null || others(c, was).containsAll(others(c, list(c)))) set(c, true);
+        boolean back = Prefs.device(c).getBoolean("keys_healing", false);
+        if (!back) {
+            String was = Prefs.device(c).getString(LIST, null);
+            back = forceStopped(c) != Boolean.FALSE && (was == null || others(c, was).containsAll(others(c, list(c))));
+        }
+        if (back) set(c, true);
         else Prefs.device(c).edit().putBoolean("keys_wanted", false).apply();
+    }
+
+    /**
+     * Whether Aura's process last ended in a force-stop, the one way Android takes a service off its
+     * list without anyone choosing to (a cleaner, Xiaomi's standby, Force stop in Android's settings).
+     * Null where Android can't say: before Android 11, or with no ending on record.
+     */
+    @android.annotation.TargetApi(30)
+    private static Boolean forceStopped(Context c) {
+        if (android.os.Build.VERSION.SDK_INT < 30) return null;
+        android.app.ActivityManager am = Compat.svc(c, android.app.ActivityManager.class);
+        if (am == null) return null;
+        try {
+            java.util.List<android.app.ApplicationExitInfo> last = am.getHistoricalProcessExitReasons(c.getPackageName(), 0, 1);
+            if (last == null || last.isEmpty()) return null;
+            return last.get(0).getReason() == android.app.ApplicationExitInfo.REASON_USER_REQUESTED;
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     /**
@@ -1445,9 +1822,10 @@ public class HomeKeys extends AccessibilityService {
             if (done != null) done.run();
             return;
         }
-        // a restart cut short (Aura killed between off and on) left it off: on again, first thing
+        // a restart cut short (Aura killed between off and on) left it off: on again, first thing,
+        // unless it was switched off for good meanwhile
         if (Prefs.device(app).getBoolean("keys_healing", false)) {
-            set(app, true);
+            if (wanted(app)) set(app, true);
             Prefs.device(app).edit().putBoolean("keys_healing", false).apply();
             if (done != null) done.run();
             return;
@@ -1464,8 +1842,9 @@ public class HomeKeys extends AccessibilityService {
         }
         healAt = SystemClock.uptimeMillis();
         // written before switching off, so the switch back on survives Aura being killed in between
-        Prefs.device(app).edit().putBoolean("keys_healing", true).commit();
-        if (!set(app, false)) {
+        // (and counts a service switched on by hand before it ever connected as wanted)
+        Prefs.device(app).edit().putBoolean("keys_wanted", true).putBoolean("keys_healing", true).commit();
+        if (!set(app, false, true)) {
             Prefs.device(app).edit().putBoolean("keys_healing", false).apply();
             if (done != null) done.run();
             return;
@@ -1473,7 +1852,8 @@ public class HomeKeys extends AccessibilityService {
         heals++;
         final Handler main = new Handler(Looper.getMainLooper());
         main.postDelayed(() -> {
-            set(app, true);
+            // switched off for good in the meantime (Settings, Safety): that stands
+            if (wanted(app)) set(app, true);
             Prefs.device(app).edit().putBoolean("keys_healing", false).apply();
             if (done != null) done.run();
             main.postDelayed(() -> heal(app), HEAL_WAIT_MS);

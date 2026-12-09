@@ -170,7 +170,7 @@ public class HomeSafetyFixesTest {
         Assert.assertTrue(HomeKeys.set(c, true));
         // heal's switch-off, then its switch back on lost
         Prefs.device(c).edit().putBoolean("keys_healing", true).commit();
-        Assert.assertTrue(HomeKeys.set(c, false));
+        Assert.assertTrue(HomeKeys.set(c, false, true));
         Prefs.device(c).edit().putBoolean("keys_healing", false).commit();
         Assert.assertTrue("Aura's own switching isn't the user's choice", HomeKeys.wanted(c));
         HomeKeys.relist(c);

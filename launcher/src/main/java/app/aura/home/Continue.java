@@ -2,7 +2,6 @@ package app.aura.home;
 
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -32,7 +31,7 @@ import android.text.TextUtils;
 final class Continue {
     static final class Item {
         String title, sub, kicker, pkg, desc;
-        Bitmap art;
+        volatile Bitmap art;
         Intent intent;
         float progress;
         long leftMin;
@@ -103,14 +102,24 @@ final class Continue {
         String who = profileKey(c);
         List<Item> all;
         // one reading at a time: the stack and Top Shelf both ask the moment home comes back, and the
-        // second waits for the first one's list instead of asking the TV's listings all over again
+        // second waits for the first one's list instead of asking the TV's listings all over again.
+        // CACHE_LOCK is held only for an instant, never across read(), so trim() and clearCache() on
+        // the main thread never wait on a slow TV provider or picture download.
         synchronized (READING) {
-            all = cached != null && max <= READ && now - cachedAt < 60_000 && who.equals(cachedFor) ? cached : null;
+            int gen;
+            synchronized (CACHE_LOCK) {
+                all = cached != null && max <= READ && now - cachedAt < 60_000 && who.equals(cachedFor) ? cached : null;
+                gen = cacheGen;
+            }
             if (all == null) {
                 all = read(c, Math.max(READ, max));
-                cached = all;
-                cachedAt = now;
-                cachedFor = who;
+                synchronized (CACHE_LOCK) {
+                    if (gen == cacheGen) {
+                        cached = all;
+                        cachedAt = now;
+                        cachedFor = who;
+                    }
+                }
             }
         }
         // copies: Top Shelf labels its own, and the stack mustn't see a card change under it
@@ -119,25 +128,40 @@ final class Continue {
         return out;
     }
 
+    /** Already-cached unfinished items without blocking on provider/network I/O, or null when uncached/stale. */
+    static List<Item> cached(Context c, int max) {
+        if (max <= 0) return new ArrayList<>();
+        long now = android.os.SystemClock.elapsedRealtime();
+        String who = profileKey(c);
+        List<Item> hit;
+        synchronized (CACHE_LOCK) {
+            hit = cached != null && max <= READ && now - cachedAt < 60_000 && who.equals(cachedFor) ? cached : null;
+        }
+        if (hit == null) return null;
+        List<Item> out = new ArrayList<>();
+        for (int i = 0; i < hit.size() && i < max; i++) out.add(hit.get(i).copy());
+        return out;
+    }
+
     /** As many as anything shows at once. */
     private static final int READ = 8;
     private static final Object READING = new Object();
+    /** Guards the in-memory caches for nanoseconds only; never held across provider or network reads. */
+    private static final Object CACHE_LOCK = new Object();
+    private static int cacheGen;
     private static List<Item> cached;
     private static long cachedAt;
     /** Whose list {@link #cached} is: the profile and, for a kids' one, what it hid when read. */
     private static String cachedFor;
 
-    /** Read afresh next time (the tests' listings change under it, or an app was just left). */
+    /** Read afresh next time (the tests' listings change under it, or an app was just left). Never blocks on readers. */
     static void clearCache() {
-        synchronized (READING) {
+        synchronized (CACHE_LOCK) {
+            cacheGen++;
             cached = null;
             cachedFor = null;
-        }
-        synchronized (PREVIEWS_LOCK) {
             previewsCached.clear();
             previewsAt.clear();
-        }
-        synchronized (CHANNELS_LOCK) {
             channelsCached = null;
             channelsId = null;
             channelsAt = 0;
@@ -221,64 +245,80 @@ final class Continue {
         return raw > 0 && raw < 10_000_000_000L ? raw * 1000 : raw;
     }
 
+    /** Shared bounded pool for fetching Continue / Top Shelf artwork at background priority. */
+    private static final java.util.concurrent.ExecutorService ART_POOL;
+
+    static {
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
+                3, 3, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<Runnable>(),
+                r -> new SafeThread(() -> {
+                    // behind the screen: these used to compete with every frame, worst just after a restart
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    r.run();
+                }, "continue-art"),
+                new java.util.concurrent.ThreadPoolExecutor.DiscardPolicy());
+        pool.allowCoreThreadTimeOut(true);
+        ART_POOL = pool;
+    }
+
     /**
-     * Each item's picture, fetched side by side rather than one after another: eight slow
-     * servers cost the slowest one's wait, not the sum of them all.
+     * Each item's picture, fetched side by side rather than one after another: bounded to three
+     * background workers so slow servers never spawn unbounded threads.
      */
     private static void loadAll(Context c, List<Item> items, List<String> uris) {
-        List<Thread> threads = new ArrayList<>();
+        List<java.util.concurrent.Future<?>> tasks = new ArrayList<>();
         for (int i = 0; i < items.size(); i++) {
             final Item it = items.get(i);
             final String uri = uris.get(i);
             if (uri == null) continue;
-            Thread t = new SafeThread(() -> {
-                // behind the screen: these used to compete with every frame, worst just after a restart
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-                it.art = load(c, uri);
-            }, "continue-art");
-            t.start();
-            threads.add(t);
+            tasks.add(ART_POOL.submit(() -> it.art = load(c, uri)));
         }
         long until = android.os.SystemClock.elapsedRealtime() + 12_000;
-        for (Thread t : threads) {
+        for (java.util.concurrent.Future<?> f : tasks) {
             try {
-                t.join(Math.max(1, until - android.os.SystemClock.elapsedRealtime()));
+                f.get(Math.max(1, until - android.os.SystemClock.elapsedRealtime()), java.util.concurrent.TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
+            } catch (java.util.concurrent.TimeoutException e) {
+                f.cancel(false);
+            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException ignored) {
             }
         }
     }
+
+    /** The last few apps rested on, with their pictures: more would hold tens of megabytes of posters. */
+    private static final int PREVIEWS_KEPT = 3;
+    private static final java.util.LinkedHashMap<String, List<Item>> previewsCached = new java.util.LinkedHashMap<>(8, 0.75f, true);
+    private static final Map<String, Long> previewsAt = new HashMap<>();
 
     /**
      * What {@code pkg} offers on its own Android TV home-screen rows (preview channels), newest
      * first, for Top Shelf. Some TVs only let their own launcher read these: then this is empty.
      * YouTube Music and TizenTube share YouTube's preview rows when they publish none of their own.
      */
-    private static final Object PREVIEWS_LOCK = new Object();
-    /** The last few apps rested on, with their pictures: more would hold tens of megabytes of posters. */
-    private static final int PREVIEWS_KEPT = 3;
-    private static final java.util.LinkedHashMap<String, List<Item>> previewsCached = new java.util.LinkedHashMap<>(8, 0.75f, true);
-    private static final Map<String, Long> previewsAt = new HashMap<>();
-
     static List<Item> previews(Context c, String pkg, int max) {
         List<Item> out = new ArrayList<>();
         if (pkg == null || max <= 0 || !HomeKeys.allowed(c, pkg)
                 || android.os.Build.VERSION.SDK_INT < 26 || !Compat.granted(c, "android.permission.READ_TV_LISTINGS")) return out;
         String cacheKey = profileKey(c) + "|" + pkg;
         long now = android.os.SystemClock.elapsedRealtime();
-        synchronized (PREVIEWS_LOCK) {
+        int gen;
+        synchronized (CACHE_LOCK) {
             List<Item> hit = previewsCached.get(cacheKey);
             Long at = previewsAt.get(cacheKey);
             if (hit != null && at != null && now - at < 60_000 && (max <= READ || hit.size() >= max)) {
                 for (int i = 0; i < hit.size() && i < max; i++) out.add(hit.get(i).copy());
                 return out;
             }
+            gen = cacheGen;
         }
         boolean ytMusic = "com.google.android.youtube.tvmusic".equals(pkg);
         boolean ytClient = "io.gh.reisxd.tizentube.cobalt".equals(pkg)
                 || "com.liskovsoft.smarttubetv".equals(pkg)
-                || "com.liskovsoft.smarttubetv.beta".equals(pkg);
+                || "com.liskovsoft.smarttubetv.beta".equals(pkg)
+                || "com.amazon.firetv.youtube".equals(pkg);
         java.util.Set<Long> musicChannels = ytMusic ? youtubeMusicChannels(c) : Collections.emptySet();
         String[] cols = {TvContract.PreviewPrograms.COLUMN_TITLE, TvContract.PreviewPrograms.COLUMN_SHORT_DESCRIPTION,
                 TvContract.PreviewPrograms.COLUMN_POSTER_ART_URI, TvContract.PreviewPrograms.COLUMN_THUMBNAIL_URI,
@@ -362,15 +402,17 @@ final class Continue {
             if (it.art == null && it.progress <= 0f) missed = true;
             else if (kept.size() < Math.max(READ, max)) kept.add(it);
         }
-        synchronized (PREVIEWS_LOCK) {
-            previewsCached.put(cacheKey, kept);
-            // a picture that didn't come (a slow network, a TV short of memory) is asked for again
-            // in ten seconds, not a minute: Prime Video's cards stayed away while its posters were late
-            previewsAt.put(cacheKey, missed ? now - 50_000 : now);
-            java.util.Iterator<String> old = previewsCached.keySet().iterator();
-            while (previewsCached.size() > PREVIEWS_KEPT && old.hasNext()) {
-                previewsAt.remove(old.next());
-                old.remove();
+        synchronized (CACHE_LOCK) {
+            if (gen == cacheGen) {
+                previewsCached.put(cacheKey, kept);
+                // a picture that didn't come (a slow network, a TV short of memory) is asked for again
+                // in ten seconds, not a minute: Prime Video's cards stayed away while its posters were late
+                previewsAt.put(cacheKey, missed ? now - 50_000 : now);
+                java.util.Iterator<String> old = previewsCached.keySet().iterator();
+                while (previewsCached.size() > PREVIEWS_KEPT && old.hasNext()) {
+                    previewsAt.remove(old.next());
+                    old.remove();
+                }
             }
         }
         for (int i = 0; i < kept.size() && i < max; i++) out.add(kept.get(i).copy());
@@ -447,12 +489,20 @@ final class Continue {
         String id = profileKey(c) + "|" + apps.hashCode() + "|" + skip.hashCode() + "|" + max;
         List<Item> all;
         synchronized (CHANNELS_LOCK) {
-            all = channelsCached != null && id.equals(channelsId) && now - channelsAt < 60_000 ? channelsCached : null;
+            int gen;
+            synchronized (CACHE_LOCK) {
+                all = channelsCached != null && id.equals(channelsId) && now - channelsAt < 60_000 ? channelsCached : null;
+                gen = cacheGen;
+            }
             if (all == null) {
                 all = readChannels(c, apps, skip, max);
-                channelsCached = all;
-                channelsId = id;
-                channelsAt = now;
+                synchronized (CACHE_LOCK) {
+                    if (gen == cacheGen) {
+                        channelsCached = all;
+                        channelsId = id;
+                        channelsAt = now;
+                    }
+                }
             }
         }
         List<Item> out = new ArrayList<>(all.size());
@@ -692,6 +742,50 @@ final class Continue {
         return b;
     }
 
+    /**
+     * A picture saved on this TV, just large enough to cover {@code w} x {@code h} (a small view's
+     * pixels, cropped to fill it), in 16-bit colour. Not kept with the others: its holder keeps it,
+     * and the full-size copy is never read in whole for it.
+     */
+    static Bitmap picture(String path, int w, int h) {
+        if (path == null || path.isEmpty() || w <= 0 || h <= 0) return null;
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(path, o);
+        if (o.outWidth <= 0 || o.outHeight <= 0) return null;
+        o.inJustDecodeBounds = false;
+        o.inSampleSize = 1;
+        while (o.outWidth / (o.inSampleSize * 2) >= w && o.outHeight / (o.inSampleSize * 2) >= h) o.inSampleSize *= 2;
+        o.inPreferredConfig = Bitmap.Config.RGB_565;
+        try {
+            Bitmap b = BitmapFactory.decodeFile(path, o);
+            return b == null ? null : shrink(b, Math.max(w / (float) b.getWidth(), h / (float) b.getHeight()));
+        } catch (OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    /** {@code b} scaled by {@code s} (filtered) when that's a real saving; it never grows. */
+    private static Bitmap shrink(Bitmap b, float s) {
+        if (s >= 0.9f) return b;
+        int w = Math.max(1, Math.round(b.getWidth() * s)), h = Math.max(1, Math.round(b.getHeight() * s));
+        Bitmap out = Bitmap.createScaledBitmap(b, w, h, true);
+        if (out != b) b.recycle();
+        return out;
+    }
+
+    /**
+     * The widest a Top Shelf or Smart Stack card ever needs a picture of this shape, in pixels.
+     * Both set a picture much wider than the card is (16:9 art on a 3:1 card) whole on the right at
+     * the card's height, and fill the card with one nearly as wide; so a picture is never drawn wider
+     * than its own shape at 1/0.62 of a card's height (the shelf's threshold, the lower of the two),
+     * nor wider than the widget row. A home tile showing it (Tiles.screen) is narrower than the floor.
+     */
+    static float cardWidth(float density, int bw, int bh) {
+        float cardH = 142 * density, row = 816 * density;
+        return Math.max(240 * density, Math.min(row, bw / (float) bh * cardH / 0.62f));
+    }
+
     /** The kept pictures read from files under {@code dir} go: whoever showed them has gone. */
     static void forget(java.io.File dir) {
         String prefix = "file:" + dir.getPath();
@@ -706,22 +800,14 @@ final class Continue {
         }
     }
 
-    /** Short on memory: the kept pictures go (cards on show keep their own). */
+    /** Short on memory: the kept pictures go (cards on show keep their own), without waiting on any background read. */
     static void trim() {
         synchronized (ART) {
             ART.clear();
             artBytes = 0;
         }
         // the apps' rows hold their posters too, and so does Top Shelf's list of what it found
-        synchronized (PREVIEWS_LOCK) {
-            previewsCached.clear();
-            previewsAt.clear();
-        }
-        synchronized (CHANNELS_LOCK) {
-            channelsCached = null;
-            channelsId = null;
-            channelsAt = 0;
-        }
+        clearCache();
         TopShelf.clearCache();
     }
 
@@ -789,13 +875,18 @@ final class Continue {
         o.inJustDecodeBounds = false;
         o.inSampleSize = 1;
         // half the screen's width is the most a card ever shows of a picture
-        int want = maxPx > 0 ? maxPx : Math.max(480, Math.max(c.getResources().getDisplayMetrics().widthPixels,
-                c.getResources().getDisplayMetrics().heightPixels) / 2);
-        while (o.outWidth / (o.inSampleSize * 2) >= want) o.inSampleSize *= 2;
+        android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
+        int want = maxPx > 0 ? maxPx : Math.max(480, Math.max(dm.widthPixels, dm.heightPixels) / 2);
+        // a card's picture: no wider than the shelf or the stack ever draws one of its shape (its
+        // height at a card's height, for 16:9 art): halving alone left a 1920 px still at 960 on a
+        // 720p TV, twice what its card shows. A 4K window's density keeps 4K's share
+        float card = maxPx > 0 ? want : Math.min(want, cardWidth(dm.density, o.outWidth, o.outHeight));
+        while (o.outWidth / (o.inSampleSize * 2) >= card) o.inSampleSize *= 2;
         // 16-bit colour is half the memory, and on a card it looks the same; a picture with
         // transparent parts keeps its full depth, as Android ignores the preference for those
         o.inPreferredConfig = Bitmap.Config.RGB_565;
-        return file != null ? BitmapFactory.decodeFile(file.getPath(), o) : BitmapFactory.decodeByteArray(data, 0, data.length, o);
+        Bitmap b = file != null ? BitmapFactory.decodeFile(file.getPath(), o) : BitmapFactory.decodeByteArray(data, 0, data.length, o);
+        return b == null || maxPx > 0 ? b : shrink(b, card / b.getWidth());
     }
 
     /**
@@ -832,6 +923,8 @@ final class Continue {
 
     /** How many pictures wait on disk, counted once and then kept count of (-1 before). */
     private static int artFiles = -1;
+    /** Guards the picture folder's count and pruning, apart from {@link #ART}, so trim() on the main thread never waits on disk. */
+    private static final Object ART_DISK_LOCK = new Object();
 
     /** Where {@code uri}'s picture waits, named as Aura's other saved pictures are. */
     static File artOnDisk(Context c, String uri) {
@@ -855,7 +948,7 @@ final class Continue {
         if (dir == null || !dir.isDirectory() && !dir.mkdirs()) return;
         boolean had = f.isFile();
         if (!Watch.keep(f, data) || had) return;
-        synchronized (ART) {
+        synchronized (ART_DISK_LOCK) {
             if (artFiles < 0) {
                 String[] names = dir.list();
                 artFiles = names != null ? names.length : 0;

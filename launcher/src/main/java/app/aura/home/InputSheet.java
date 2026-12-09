@@ -1,6 +1,6 @@
 package app.aura.home;
 
-import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
@@ -101,7 +101,7 @@ final class InputSheet extends GlassFrame {
     private static final int CARD_H = 86, GAP = 10, PAD = 12;
     /** A source with nothing plugged in sits back, this much of its light. */
     private static final float QUIET = 0.62f;
-    private final Activity act;
+    private final Context act;
     private final Host host;
     private final LinearLayout list;
     private final TextView status;
@@ -116,7 +116,7 @@ final class InputSheet extends GlassFrame {
         setVisibility(View.GONE);
     };
 
-    InputSheet(Activity a, Backdrop b, Host h) {
+    InputSheet(Context a, Backdrop b, Host h) {
         super(a, b, 26, 0.5f);
         act = a;
         host = h;
@@ -126,6 +126,8 @@ final class InputSheet extends GlassFrame {
         col.setPadding(Ui.dp(18), Ui.dp(16), Ui.dp(18), Ui.dp(12));
         col.setClipChildren(false);
         col.setClipToPadding(false);
+        col.setClickable(true);
+        col.setFocusable(false);
         TextView title = Ui.text(a, 21, Ui.heavy, 0xFFFFFFFF);
         title.setText(a.getString(R.string.inputs_title));
         col.addView(title);
@@ -133,6 +135,8 @@ final class InputSheet extends GlassFrame {
         col.addView(status);
         ScrollView scroll = new ScrollView(a);
         scroll.setVerticalScrollBarEnabled(false);
+        scroll.setVerticalFadingEdgeEnabled(true);
+        scroll.setFadingEdgeLength(Ui.dp(18));
         scroll.setClipToPadding(false);
         scroll.setClipChildren(false);
         // room for a focused card to grow into at the deck's edges
@@ -195,12 +199,25 @@ final class InputSheet extends GlassFrame {
             cl.leftMargin = Ui.dp(GAP);
             row.addView(new View(act), cl);
         }
+        int n = cards.size();
+        for (int i = 0; i < n; i++) cards.get(i).setId(View.generateViewId());
+        for (int i = 0; i < n; i++) {
+            Pad c = cards.get(i);
+            int self = c.getId();
+            int colIdx = i % 2;
+            c.setNextFocusLeftId(colIdx == 1 ? cards.get(i - 1).getId() : self);
+            c.setNextFocusRightId(colIdx == 0 && i + 1 < n ? cards.get(i + 1).getId() : self);
+            c.setNextFocusUpId(i - 2 >= 0 ? cards.get(i - 2).getId() : self);
+            int downId = i + 2 < n ? cards.get(i + 2).getId()
+                    : (colIdx == 1 && i + 1 < n ? cards.get(i + 1).getId() : self);
+            c.setNextFocusDownId(downId);
+        }
         closing = false;
         setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
         setVisibility(View.VISIBLE);
         way.in(Ui.LOW_SHEET_IN, null);
-        // HIGH: the cards come up through the sheet one after another, 20 ms apart; LOW arrives whole
-        if (!Ui.light) {
+        // HIGH: the cards come up through the sheet one after another, 20 ms apart; LOW/calm arrives whole
+        if (!Ui.calm()) {
             for (int i = 0; i < cards.size(); i++) {
                 Pad c = cards.get(i);
                 c.setAlpha(0f);
@@ -219,6 +236,14 @@ final class InputSheet extends GlassFrame {
         setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
         for (Pad c : cards) c.animate().cancel();
         way.out(gone);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        hold.stop();
+        way.jump(0f);
+        for (Pad c : cards) c.animate().cancel();
+        super.onDetachedFromWindow();
     }
 
     @Override
@@ -281,7 +306,10 @@ final class InputSheet extends GlassFrame {
         if (!s.live && !s.standby && s.kind != TUNER) {
             // its words and glyph sit back (the card's own alpha is the deck's entrance)
             col.setAlpha(QUIET);
-            p.fillListener = f -> col.setAlpha(QUIET + (1f - QUIET) * f);
+            p.fillListener = f -> {
+                col.setAlpha(QUIET + (1f - QUIET) * f);
+                g.setColor(Ui.mix(0x59FFFFFF, 0x4015171B, f));
+            };
         }
         p.setContentDescription(s.name + (s.port.isEmpty() ? "" : ", " + s.port) + ", " + s.state);
         p.onClick = () -> host.open(s.intent, p);

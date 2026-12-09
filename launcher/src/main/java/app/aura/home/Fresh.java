@@ -61,7 +61,7 @@ final class Fresh {
     // index renamed when the choosing rules change, so an older day's list is fetched again
     private static final String DIR = "fresh", INDEX = "fresh3.json";
     private static final String API = "https://api.tvmaze.com/";
-    private static final String UA = "AuraTV/7 (open-source Android TV home screen)";
+    private static final String UA = "AuraTV/8.0 (open-source Android TV home screen)";
     private static final int KEEP = 6;
 
     private Fresh() { }
@@ -79,6 +79,7 @@ final class Fresh {
 
     static List<Show> load(Context c) {
         List<Show> out = new ArrayList<>();
+        if (Profiles.kids(c)) return out;
         File f = new File(dir(c), INDEX);
         // just updated: the list made under the old rules serves until the day's job makes a new one
         if (!f.isFile()) f = new File(dir(c), "fresh2.json");

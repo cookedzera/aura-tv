@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.view.KeyEvent;
 
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -12,6 +13,7 @@ import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.Shadows;
+import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.GraphicsMode;
 import org.robolectric.annotation.LooperMode;
@@ -30,6 +32,24 @@ import java.util.concurrent.TimeUnit;
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class WhatsNewTest {
     private Context c;
+    private final java.util.List<ActivityController<HomeActivity>> started = new java.util.ArrayList<>();
+
+    private HomeActivity startHome() {
+        ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        started.add(ac);
+        return ac.get();
+    }
+
+    @After
+    public void tearDown() {
+        for (ActivityController<HomeActivity> ac : started) {
+            try {
+                ac.pause().stop().destroy();
+            } catch (Throwable ignored) {
+            }
+        }
+        started.clear();
+    }
 
     private static void run(long ms) {
         for (long t = 0; t < ms; t += 16) ShadowLooper.idleMainLooper(16, TimeUnit.MILLISECONDS);
@@ -75,7 +95,7 @@ public class WhatsNewTest {
     public void anUpdateShowsItOnceThenNeverAgain() throws Exception {
         installed(1_000, 9_000);
         Assert.assertTrue(WhatsNew.due(c));
-        HomeActivity a = Robolectric.buildActivity(HomeActivity.class).setup().get();
+        HomeActivity a = startHome();
         run(4_500);
         WhatsNew news = field(a, "news");
         Assert.assertNotNull("home at rest after an update: What's new is up", news);
@@ -98,78 +118,38 @@ public class WhatsNewTest {
         Assert.assertFalse(news.isOpen());
 
         // home started again: it doesn't come back
-        HomeActivity b = Robolectric.buildActivity(HomeActivity.class).setup().get();
+        HomeActivity b = startHome();
         run(4_500);
         Assert.assertNull(WhatsNewTest.<Object>field(b, "news"));
     }
 
     @Test
-    public void openWatchGoesStraightToWatch() throws Exception {
+    public void startScreensaverPutsThisAwayAndStartsIt() throws Exception {
         installed(1_000, 9_000);
-        HomeActivity a = Robolectric.buildActivity(HomeActivity.class).setup().get();
-        run(4_500);
-        WhatsNew news = field(a, "news");
-        Assert.assertNotNull(news);
-        Pad open = field(news, "open");
-        open.onClick.run();
-        run(600);
-        Assert.assertNull(WhatsNewTest.<Object>field(a, "news"));
-        WatchScreen watch = field(a, "watch");
-        Assert.assertNotNull("Open Watch opens it", watch);
-        Assert.assertTrue(watch.isOpen());
-    }
-
-    @Test
-    public void withWatchOffTryWatchSwitchesItOnAndOpensIt() throws Exception {
-        installed(1_000, 9_000);
-        Prefs.set(c, Prefs.WATCH, false);
-        HomeActivity a = Robolectric.buildActivity(HomeActivity.class).setup().get();
+        HomeActivity a = startHome();
         run(4_500);
         WhatsNew news = field(a, "news");
         Assert.assertNotNull(news);
         Pad open = field(news, "open"), go = field(news, "go");
-        Assert.assertNotNull("Watch is offered to try while it's off", open.getParent());
         Assert.assertTrue("the focus is on " + a.getCurrentFocus(), open.isFocused());
         Assert.assertEquals(go.getId(), open.getNextFocusRightId());
-        Assert.assertFalse("off until then: no tile", hasWatchTile(a));
         open.onClick.run();
         run(600);
         Assert.assertNull(WhatsNewTest.<Object>field(a, "news"));
-        Assert.assertTrue("Try Watch switches it on", Prefs.watch(c));
-        Assert.assertTrue("its tile is among the apps", hasWatchTile(a));
-        WatchScreen watch = field(a, "watch");
-        Assert.assertNotNull("and Watch opens", watch);
-        Assert.assertTrue(watch.isOpen());
-        // Back from Watch: the focus on its new tile
-        a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK));
-        a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK));
-        run(800);
-        Assert.assertFalse(watch.isOpen());
-        java.util.List<?> cells = field(a, "cells");
-        int at = field(a, "gridAt");
-        Assert.assertEquals(HomeActivity.WATCH_TAG, field(cells.get(at), "tag"));
+        Assert.assertNotNull("Start screensaver starts it", WhatsNewTest.<Object>field(a, "saverPreview"));
     }
 
     @Test
-    public void continueLeavesWatchOff() throws Exception {
+    public void continueGoesBackHome() throws Exception {
         installed(1_000, 9_000);
-        Prefs.set(c, Prefs.WATCH, false);
-        HomeActivity a = Robolectric.buildActivity(HomeActivity.class).setup().get();
+        HomeActivity a = startHome();
         run(4_500);
         WhatsNew news = field(a, "news");
         Pad go = field(news, "go");
         go.onClick.run();
         run(400);
         Assert.assertNull(WhatsNewTest.<Object>field(a, "news"));
-        Assert.assertFalse(Prefs.watch(c));
-        Assert.assertNull(WhatsNewTest.<Object>field(a, "watch"));
-    }
-
-    private static boolean hasWatchTile(HomeActivity a) throws Exception {
-        for (Object cell : WhatsNewTest.<java.util.List<?>>field(a, "cells")) {
-            if (HomeActivity.WATCH_TAG.equals(field(cell, "tag"))) return true;
-        }
-        return false;
+        Assert.assertNull(WhatsNewTest.<Object>field(a, "saverPreview"));
     }
 
     @Test

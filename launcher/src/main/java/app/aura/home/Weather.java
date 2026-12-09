@@ -15,7 +15,7 @@ import java.util.Locale;
 
 /**
  * The weather where the TV is, with no account or key: the place from the connection's IP
- * (GeoJS, checked once a day, or a city chosen in Settings), the weather from Open-Meteo (checked
+ * (three lookups that must agree, checked once a day, or a city chosen in Settings), the weather from Open-Meteo (checked
  * at most hourly, only while the home screen is in use). The same coordinates make Sky Sync's
  * sunrise and sunset exact for that city instead of the time zone's estimate.
  */
@@ -81,15 +81,26 @@ final class Weather {
 
     /** The last forecast, read from what the last refresh kept; null before the first. */
     private static Forecast cached;
-    private static String cachedJson;
+    private static String cachedJson, cachedTz;
     private static long cachedHour = -1;
+    private static long cachedOffsetMs;
+    private static boolean cachedHasOffset;
 
     static synchronized Forecast forecast(Context c) {
         String json = prefs(c).getString("wx_json", null);
         if (json == null) return null;
-        long hNow = System.currentTimeMillis() / 3_600_000L;
-        if (cached != null && hNow == cachedHour && json.equals(cachedJson)) return cached;
+        long sys = System.currentTimeMillis();
+        java.util.TimeZone tz = java.util.TimeZone.getDefault();
+        String tzId = tz.getID();
+        long tzOff = tz.getOffset(sys);
+        if (cached != null && json.equals(cachedJson) && tzId.equals(cachedTz)) {
+            long offMs = cachedHasOffset ? cachedOffsetMs : tzOff;
+            if ((sys + offMs) / 3_600_000L == cachedHour) return cached;
+        }
         Forecast f = new Forecast();
+        long hNow;
+        boolean hasOff;
+        long offMs;
         try {
             JSONObject o = new JSONObject(json);
             JSONObject cur = o.optJSONObject("current");
@@ -115,9 +126,12 @@ final class Weather {
                 }
             }
             JSONObject h = o.optJSONObject("hourly");
-            long sys = System.currentTimeMillis(), shift = o.has("utc_offset_seconds")
-                    ? o.optInt("utc_offset_seconds") * 1000L - java.util.TimeZone.getDefault().getOffset(sys) : 0L;
-            long now = sys + shift - 3_600_000L;
+            hasOff = o.has("utc_offset_seconds");
+            offMs = hasOff ? o.optInt("utc_offset_seconds") * 1000L : tzOff;
+            long shift = hasOff ? offMs - tzOff : 0L;
+            // local hour in the forecast's timezone so half-hour zones (e.g. IST UTC+5:30) roll over at :00
+            hNow = (sys + offMs) / 3_600_000L;
+            long now = sys + shift - 3_599_000L;
             if (h != null) {
                 org.json.JSONArray t = h.getJSONArray("time");
                 for (int i = 0; i < t.length() && f.hours.size() < 8; i++) {
@@ -133,7 +147,10 @@ final class Weather {
         }
         cached = f;
         cachedJson = json;
+        cachedTz = tzId;
         cachedHour = hNow;
+        cachedHasOffset = hasOff;
+        cachedOffsetMs = offMs;
         return f;
     }
 
@@ -182,8 +199,15 @@ final class Weather {
         }
     }
 
-    private static final String UA = "AuraTV/6 (open-source Android TV home screen)";
+    /** Whether the cached weather payload was fetched in Fahrenheit (falling back to current unit). */
+    static boolean cachedFahrenheit(Context c) {
+        return Prefs.device(c).getBoolean("wx_f", fahrenheit(c));
+    }
+
+    private static final String UA = "AuraTV/8.0 (open-source Android TV home screen)";
     private static final long PLACE_MS = 24 * 3_600_000L, WEATHER_MS = 50 * 60_000L;
+    private static volatile long geoRetryAfterMs;
+    private static volatile long geoBackoffMs = 5 * 60_000L;
 
     private Weather() { }
 
@@ -204,11 +228,19 @@ final class Weather {
         return loc.length() == 2 ? loc.toUpperCase(Locale.ROOT) : "";
     }
 
-    /** The last reading, or null before the first one. */
+    /** Converts a temperature between °C and °F when the cached unit differs from the active unit. */
+    static int convertTemp(int t, boolean fromF, boolean toF) {
+        if (fromF == toF) return t;
+        return toF ? (int) Math.round(t * 9.0 / 5.0 + 32.0) : (int) Math.round((t - 32.0) * 5.0 / 9.0);
+    }
+
+    /** The last reading, in the user's chosen unit, or null before the first one. */
     static Now now(Context c) {
         SharedPreferences p = prefs(c);
         if (!p.contains("wx_temp")) return null;
-        return new Now(p.getInt("wx_temp", 0), p.getInt("wx_code", 0), p.getBoolean("wx_day", true), p.getString("wx_city", ""));
+        int raw = p.getInt("wx_temp", 0);
+        int temp = convertTemp(raw, cachedFahrenheit(c), fahrenheit(c));
+        return new Now(temp, p.getInt("wx_code", 0), p.getBoolean("wx_day", true), p.getString("wx_city", ""));
     }
 
     /** Hands Sun the saved coordinates, if there are any yet. */
@@ -227,15 +259,32 @@ final class Weather {
         long now = System.currentTimeMillis();
         boolean changed = false;
         try {
-            if (!p.getBoolean("geo_manual", false) && now - p.getLong("geo_at", 0) > PLACE_MS) {
-                JSONObject g = new JSONObject(get("https://get.geojs.io/v1/ip/geo.json"));
-                double lat = g.optDouble("latitude"), lon = g.optDouble("longitude");
-                if (!Double.isNaN(lat) && !Double.isNaN(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
-                    p.edit().putFloat("geo_lat", (float) lat).putFloat("geo_lon", (float) lon)
-                            .putString("wx_city", g.optString("city")).putString("geo_country", g.optString("country_code", ""))
-                            .putLong("geo_at", now).apply();
+            boolean upgrading = p.getInt("geo_way", 0) < GEO_WAY;
+            if (!p.getBoolean("geo_manual", false)
+                    && (now - p.getLong("geo_at", 0) > PLACE_MS || upgrading)
+                    && now >= geoRetryAfterMs) {
+                float pLat = p.getFloat("geo_lat", Float.NaN), pLon = p.getFloat("geo_lon", Float.NaN);
+                Place was = Float.isNaN(pLat) || Float.isNaN(pLon) ? null : new Place(pLat, pLon, p.getString("wx_city", ""), "");
+                Place[] answers = lookUp();
+                int answered = 0;
+                for (Place a : answers) if (a != null) answered++;
+                Place g = agree(answers, was);
+                if (g != null) {
+                    geoBackoffMs = 5 * 60_000L;
+                    geoRetryAfterMs = 0L;
+                    boolean moved = was == null || km(g, was) > SAME_TOWN_KM
+                            || (!g.city.isEmpty() && !g.city.equals(was.city));
+                    SharedPreferences.Editor ed = p.edit().putFloat("geo_lat", (float) g.lat).putFloat("geo_lon", (float) g.lon)
+                            .putString("wx_city", g.city).putString("geo_country", g.country)
+                            .putLong("geo_at", now);
+                    if (!upgrading || answered >= 2) ed.putInt("geo_way", GEO_WAY);
+                    if (moved) ed.putLong("wx_at", 0L);
+                    ed.apply();
                     placeSun(c);
                     changed = true;
+                } else {
+                    geoRetryAfterMs = now + geoBackoffMs;
+                    geoBackoffMs = Math.min(geoBackoffMs * 2, 30 * 60_000L);
                 }
             }
             float lat = p.getFloat("geo_lat", Float.NaN), lon = p.getFloat("geo_lon", Float.NaN);
@@ -259,6 +308,115 @@ final class Weather {
             // offline or the service is down: keep the last reading
         }
         return changed;
+    }
+
+    /** Where one lookup puts the TV. */
+    static final class Place {
+        final double lat, lon;
+        final String city, country;
+
+        Place(double lat, double lon, String city, String country) {
+            this.lat = lat;
+            this.lon = lon;
+            this.city = city;
+            this.country = country;
+        }
+    }
+
+    /**
+     * How the saved place was found: a place saved an older way is looked up again once, so a TV
+     * that was put in the wrong city gets the right one on the first refresh after the update.
+     */
+    private static final int GEO_WAY = 2;
+    /** Two answers this close are the same town. */
+    private static final double SAME_TOWN_KM = 30;
+
+    /**
+     * A single IP lookup can be a city off: a provider's IPv6 range is often filed under the
+     * state's capital (Jio's under Jaipur for a TV in Jodhpur). So three look, at the same time,
+     * and the place two of them agree on wins.
+     */
+    private static Place[] lookUp() {
+        String[] urls = {"https://get.geojs.io/v1/ip/geo.json", "https://ipwho.is/", "https://ipinfo.io/json"};
+        Place[] out = new Place[urls.length];
+        Thread[] ts = new Thread[urls.length];
+        for (int i = 0; i < urls.length; i++) {
+            final int k = i;
+            ts[i] = new Thread(() -> {
+                try {
+                    out[k] = parsePlace(new JSONObject(get(urls[k])));
+                } catch (IOException | org.json.JSONException | RuntimeException ignored) {
+                    // that one is down: the others still count
+                }
+            }, "geo-" + i);
+            ts[i].start();
+        }
+        long deadline = android.os.SystemClock.elapsedRealtime() + 12_000L;
+        for (Thread t : ts) {
+            long left = deadline - android.os.SystemClock.elapsedRealtime();
+            if (left <= 0) break;
+            try {
+                t.join(left);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return out.clone(); // a lookup still running past its wait can't change what is counted
+    }
+
+    private static String optClean(JSONObject g, String key) {
+        if (g == null || g.isNull(key)) return "";
+        String v = g.optString(key, "").trim();
+        return "null".equalsIgnoreCase(v) ? "" : v;
+    }
+
+    /** GeoJS and ipwho.is give latitude and longitude, ipinfo.io a "lat,lon"; null for an answer with no place. */
+    static Place parsePlace(JSONObject g) {
+        double lat = g.optDouble("latitude"), lon = g.optDouble("longitude");
+        String loc = optClean(g, "loc");
+        int comma = loc.indexOf(',');
+        if ((Double.isNaN(lat) || Double.isNaN(lon)) && comma > 0) {
+            try {
+                lat = Double.parseDouble(loc.substring(0, comma).trim());
+                lon = Double.parseDouble(loc.substring(comma + 1).trim());
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+        if (Double.isNaN(lat) || Double.isNaN(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat == 0 && lon == 0)) return null;
+        String city = optClean(g, "city");
+        String country = optClean(g, "country_code");
+        if (country.isEmpty()) country = optClean(g, "country");
+        return new Place(lat, lon, city, country);
+    }
+
+    /**
+     * The place two lookups agree on; with no two agreeing, the one that still matches where the TV
+     * was, else the first that answered. Null when none did.
+     */
+    static Place agree(Place[] answers, Place was) {
+        Place best = null, first = null, stay = null;
+        int bestVotes = 0;
+        for (Place a : answers) {
+            if (a == null) continue;
+            if (first == null) first = a;
+            if (stay == null && was != null && km(a, was) <= SAME_TOWN_KM) stay = a;
+            int votes = 0;
+            for (Place b : answers) if (b != null && b != a && km(a, b) <= SAME_TOWN_KM) votes++;
+            if (votes > bestVotes || (votes > 0 && votes == bestVotes && best != null && best.city.isEmpty() && !a.city.isEmpty())) {
+                bestVotes = votes;
+                best = a;
+            }
+        }
+        return best != null ? best : stay != null ? stay : first;
+    }
+
+    /** Great-circle distance in km. */
+    static double km(Place a, Place b) {
+        double la1 = Math.toRadians(a.lat), la2 = Math.toRadians(b.lat), dLa = la2 - la1, dLo = Math.toRadians(b.lon - a.lon);
+        double h = Math.sin(dLa / 2) * Math.sin(dLa / 2) + Math.cos(la1) * Math.cos(la2) * Math.sin(dLo / 2) * Math.sin(dLo / 2);
+        return 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(h)));
     }
 
     private static String get(String url) throws IOException {

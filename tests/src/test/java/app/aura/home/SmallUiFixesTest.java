@@ -67,6 +67,8 @@ public class SmallUiFixesTest {
     }
 
     private static final class FindHost implements Find.Host {
+        boolean dismissed;
+        @Override public void dismiss() { dismissed = true; }
         @Override public List<AppRepo.App> apps() { return Collections.emptyList(); }
         @Override public List<AppRepo.App> suggested() { return Collections.emptyList(); }
         @Override public Tiles.Painter art(AppRepo.App a) { return Tiles.launch(a); }
@@ -97,13 +99,16 @@ public class SmallUiFixesTest {
     public void findShutAtOnceLeavesNoKeyboard() {
         Activity act = Robolectric.buildActivity(Activity.class).setup().get();
         FrameLayout root = screen(act);
-        Find find = new Find(act, new FindHost());
+        FindHost host = new FindHost();
+        Find find = new Find(act, host);
         root.addView(find, full());
         run(100);
         ShadowInputMethodManager imm = shadowOf(act.getSystemService(InputMethodManager.class));
 
         // a letter on the grid, then Back before the keyboard's turn came: it never comes up over home
         find.open("n");
+        find.getChildAt(0).performClick();
+        Assert.assertTrue("backdrop dismissal returns control to Home", host.dismissed);
         find.close();
         run(500);
         Assert.assertFalse("no keyboard once Find is shut", imm.isSoftInputVisible());

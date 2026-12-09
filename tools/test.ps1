@@ -11,7 +11,12 @@ $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROO
 $jar = Get-ChildItem "$sdk\platforms" -Directory | Sort-Object { [int]($_.Name -replace '[^0-9]', '') } | Select-Object -Last 1 | ForEach-Object { Join-Path $_.FullName "android.jar" }
 if (-not $env:JAVA_HOME) { $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr" }
 $env:Path = "$env:JAVA_HOME\bin;$env:Path"
+$mvn = Get-Command mvn -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+if (-not $mvn) {
+    $mvn = Get-ChildItem "$env:USERPROFILE\.aura-tools\apache-maven-*\bin\mvn.cmd" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+}
+if (-not $mvn) { throw "Maven (mvn) not found on PATH or in $env:USERPROFILE\.aura-tools" }
 $ErrorActionPreference = "Continue"
-& mvn -f (Join-Path $root "tests\pom.xml") -q test "-Dandroid.jar=$jar"
+& $mvn -f (Join-Path $root "tests\pom.xml") -q test "-Dandroid.jar=$jar"
 if ($LASTEXITCODE -ne 0) { throw "Some tests failed: see tests\target\surefire-reports" }
 Write-Host "All tests passed. What each run noted (start times, problem reports) is in tests\target\*.txt"

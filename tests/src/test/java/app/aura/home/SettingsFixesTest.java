@@ -6,12 +6,14 @@ import android.content.pm.PackageInfo;
 import android.graphics.Bitmap;
 import android.graphics.drawable.ColorDrawable;
 import android.text.TextUtils;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -30,6 +32,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -48,6 +51,7 @@ import static org.robolectric.Shadows.shadowOf;
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class SettingsFixesTest {
     private Context c;
+    private final List<ActivityController<?>> controllers = new ArrayList<>();
 
     private static void run(long ms) {
         for (long t = 0; t < ms; t += 100) ShadowLooper.idleMainLooper(100, TimeUnit.MILLISECONDS);
@@ -89,6 +93,85 @@ public class SettingsFixesTest {
         return s.toString();
     }
 
+    @Test
+    public void stylePreviewFollowsFocusAndUpdatesWhenStyleChanges() throws Exception {
+        ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
+        HomeActivity a = ac.get();
+        run(1500);
+        SettingsPanel s = field(a, "settings");
+        call(a, "openSettingsNow", new Class<?>[]{String.class}, "home");
+        run(300);
+        ViewGroup rows = field(s, "rows");
+        View layout = rows.findViewWithTag("layout");
+        View tiles = rows.findViewWithTag("tiles");
+        View preview = field(s, "stylePreview");
+        TextView help = field(s, "help");
+        layout.setFocusableInTouchMode(true);
+        tiles.setFocusableInTouchMode(true);
+
+        assertTrue(layout.requestFocus());
+        assertTrue(tiles.requestFocus());
+        assertTrue(layout.requestFocus());
+        run(300);
+        assertEquals(View.VISIBLE, preview.getVisibility());
+        assertEquals(a.getString(R.string.settings_style_remote_hint), help.getText().toString());
+
+        assertTrue(layout.performClick());
+        assertTrue(Prefs.tvos(a));
+        View newLayout = rows.findViewWithTag("layout");
+        newLayout.setFocusableInTouchMode(true);
+        assertTrue(newLayout.requestFocus());
+        assertEquals(Boolean.TRUE, field(preview, "dock"));
+        View newTiles = rows.findViewWithTag("tiles");
+        newTiles.setFocusableInTouchMode(true);
+        assertTrue(newTiles.requestFocus());
+        assertEquals(View.GONE, preview.getVisibility());
+    }
+
+    @Test
+    public void closingSettingsClearsItsEditor() throws Exception {
+        ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
+        HomeActivity a = ac.get();
+        run(1500);
+        SettingsPanel s = field(a, "settings");
+        call(a, "openSettingsNow", new Class<?>[]{String.class}, (Object) null);
+        call(s, "askCity", new Class<?>[]{});
+        android.widget.EditText editor = field(s, "city");
+        editor.setText("London");
+        assertEquals(View.VISIBLE, editor.getVisibility());
+
+        s.close();
+        s.open();
+        assertEquals(View.GONE, editor.getVisibility());
+        assertEquals(0, editor.length());
+    }
+
+    @Test
+    public void homeAppearanceCyclesFromTheSettingsRow() throws Exception {
+        ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
+        HomeActivity a = ac.get();
+        run(1500);
+        SettingsPanel s = field(a, "settings");
+        call(a, "openSettingsNow", new Class<?>[]{String.class}, "home");
+        run(300);
+        ViewGroup rows = field(s, "rows");
+
+        assertTrue(row(s, Prefs.HOME_APPEARANCE).contains(a.getString(R.string.home_appearance_dark)));
+        assertTrue(rows.findViewWithTag(Prefs.HOME_APPEARANCE).performClick());
+        assertTrue(Prefs.lightHomeGlass(a));
+        assertTrue(row(s, Prefs.HOME_APPEARANCE).contains(a.getString(R.string.home_appearance_light)));
+
+        View appearance = rows.findViewWithTag(Prefs.HOME_APPEARANCE);
+        appearance.setFocusableInTouchMode(true);
+        assertTrue(appearance.requestFocus());
+        assertTrue(s.panel.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT)));
+        assertFalse(Prefs.lightHomeGlass(a));
+        assertTrue(row(s, Prefs.HOME_APPEARANCE).contains(a.getString(R.string.home_appearance_dark)));
+    }
+
     @Before
     public void setUp() throws Exception {
         c = RuntimeEnvironment.getApplication();
@@ -101,9 +184,13 @@ public class SettingsFixesTest {
         w.setAccessible(true);
         w.setBoolean(null, true);
         // the apps a test fills in place are the process's cache too: each test starts with none
-        Field cache = HomeActivity.class.getDeclaredField("cache");
-        cache.setAccessible(true);
-        cache.set(null, null);
+        HomeTestSupport.resetHomeCache();
+    }
+
+    @After
+    public void tearDown() {
+        for (ActivityController<?> ac : controllers) HomeTestSupport.destroyQuietly(ac);
+        controllers.clear();
     }
 
     /** The photo index is read once and kept, and every change to it is seen at once. */
@@ -135,6 +222,7 @@ public class SettingsFixesTest {
     @Test
     public void removeAuraArmedBeforeFromYourPhoneIsForgotten() throws Exception {
         ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
         HomeActivity a = ac.get();
         run(1500);
         Object s = field(a, "settings");
@@ -186,6 +274,7 @@ public class SettingsFixesTest {
         assertEquals(Bitmap.Config.RGB_565, small.getConfig());
 
         ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
         HomeActivity a = ac.get();
         run(1500);
         Object s = field(a, "settings");
@@ -213,8 +302,10 @@ public class SettingsFixesTest {
         pi.applicationInfo = ai;
         shadowOf(c.getPackageManager()).installPackage(pi);
         ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
         HomeActivity a = ac.get();
         run(1500);
+        HomeTestSupport.awaitAppsRead(a);
         AppRepo.App app = new AppRepo.App();
         app.pkg = pkg;
         app.label = "Video";

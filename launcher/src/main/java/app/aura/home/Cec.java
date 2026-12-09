@@ -134,7 +134,8 @@ final class Cec {
                 if (port > 0 && !name.isEmpty()) found.put(port, new Object[]{name, type});
             }
             return found;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            latchIfDenied(t);
             return null;
         }
     }
@@ -157,7 +158,7 @@ final class Cec {
         // a refusal every call (one per input, on every opening) was never given its backoff window
         readAt = now;
         Map<Integer, Object[]> direct = tryHdmiManager(c);
-        if (direct != null && !direct.isEmpty()) {
+        if (direct != null) {
             retryMs = 30_000L;
             keep(direct);
             return;

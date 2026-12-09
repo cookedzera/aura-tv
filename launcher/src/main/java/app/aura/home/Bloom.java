@@ -29,7 +29,7 @@ final class Bloom extends View implements Backdrop.Tick {
     private final Matrix local = new Matrix();
     private final ArgbEvaluator argb = new ArgbEvaluator();
     private final Random rnd = new Random(11);
-    private final Bitmap dot;
+    private Bitmap dot;
     private final RectF area = new RectF(), dst = new RectF();
     private final float[] mx = new float[MOTES], my = new float[MOTES], mr = new float[MOTES],
             ma = new float[MOTES], ms = new float[MOTES], mp = new float[MOTES];
@@ -44,14 +44,20 @@ final class Bloom extends View implements Backdrop.Tick {
         PorterDuffXfermode screen = new PorterDuffXfermode(PorterDuff.Mode.SCREEN);
         glow.setXfermode(screen);
         mote.setXfermode(screen);
-        int s = 48;
-        dot = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888);
-        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        p.setShader(new RadialGradient(s / 2f, s / 2f, s / 2f, new int[]{0xFFFFFFFF, 0x66FFFFFF, 0x00FFFFFF},
-                new float[]{0f, 0.35f, 1f}, Shader.TileMode.CLAMP));
-        new Canvas(dot).drawCircle(s / 2f, s / 2f, s / 2f, p);
         for (int i = 0; i < MOTES; i++) spawn(i, rnd.nextFloat());
         recolor();
+    }
+
+    private Bitmap ensureDot() {
+        if (dot == null) {
+            int s = 48;
+            dot = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setShader(new RadialGradient(s / 2f, s / 2f, s / 2f, new int[]{0xFFFFFFFF, 0x66FFFFFF, 0x00FFFFFF},
+                    new float[]{0f, 0.35f, 1f}, Shader.TileMode.CLAMP));
+            new Canvas(dot).drawCircle(s / 2f, s / 2f, s / 2f, p);
+        }
+        return dot;
     }
 
     /** Motes live in coordinates relative to the light's centre, so they travel with it. */
@@ -75,7 +81,22 @@ final class Bloom extends View implements Backdrop.Tick {
     @Override public void setVisibility(int visibility) {
         boolean wasGone = getVisibility() == GONE;
         super.setVisibility(visibility);
-        if (wasGone && visibility == VISIBLE) {
+        if (visibility != VISIBLE) {
+            if (moveAnim != null) {
+                moveAnim.cancel();
+                moveAnim = null;
+            }
+            if (colorAnim != null) {
+                colorAnim.cancel();
+                colorAnim = null;
+            }
+            if (strengthAnim != null) {
+                strengthAnim.cancel();
+                strengthAnim = null;
+            }
+            return;
+        }
+        if (wasGone) {
             recolor();
             place();
             invalidate();
@@ -151,6 +172,11 @@ final class Bloom extends View implements Backdrop.Tick {
             strength = to;
             return;
         }
+        if (ms <= 0) {
+            strength = to;
+            recolor();
+            return;
+        }
         strengthAnim = ValueAnimator.ofFloat(strength, to);
         strengthAnim.setDuration(Math.max(1, ms));
         strengthAnim.setInterpolator(Ui.SOFT);
@@ -188,6 +214,7 @@ final class Bloom extends View implements Backdrop.Tick {
 
     @Override
     public void onTick(long t) {
+        if (getVisibility() != VISIBLE || strength <= 0.02f || Ui.reduceMotion) return;
         float dt = last == 0 ? 0f : Math.min(0.1f, (t - last) / 1000f);
         last = t;
         now = t;
@@ -196,13 +223,14 @@ final class Bloom extends View implements Backdrop.Tick {
             my[i] -= ms[i] * dt;
             if (my[i] < -RY * 0.75f) spawn(i, 0f);
         }
-        if (strength > 0.02f) place();
+        place();
     }
 
     @Override
     protected void onDraw(Canvas c) {
         if (strength <= 0.01f) return;
         c.drawRect(area, glow);
+        Bitmap moteDot = ensureDot();
         int w = getWidth(), h = getHeight();
         for (int i = 0; i < MOTES; i++) {
             float x = (cx + mx[i] + 0.015f * (float) Math.sin(now / 2600.0 + mp[i])) * w, y = (cy + my[i]) * h;
@@ -211,7 +239,7 @@ final class Bloom extends View implements Backdrop.Tick {
             float r = Ui.dpf(mr[i]) * 3f;
             mote.setAlpha(Math.round(255 * ma[i] * strength * Math.max(0f, 1f - d)));
             dst.set(x - r, y - r, x + r, y + r);
-            c.drawBitmap(dot, null, dst, mote);
+            c.drawBitmap(moteDot, null, dst, mote);
         }
     }
 }

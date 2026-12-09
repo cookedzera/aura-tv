@@ -43,6 +43,7 @@ final class TopShelf extends FrameLayout {
     final List<Card> cards = new ArrayList<>();
     private final LinearLayout row;
     private String shown;
+    private boolean hiding;
 
     TopShelf(Context c) {
         super(c);
@@ -89,13 +90,20 @@ final class TopShelf extends FrameLayout {
         return getVisibility() == VISIBLE;
     }
 
+    /** Actively shown and not fading out via {@link #hide()}. */
+    boolean active() {
+        return getVisibility() == VISIBLE && !hiding;
+    }
+
     /**
      * Focus moved to another app: these cards are no longer its, so they fade at once rather than
      * stand over the new app (in its colour) until the new app's cards arrive.
      */
     void fade() {
         if (getVisibility() != VISIBLE) return;
+        hiding = false;
         shown = null;
+        animate().cancel();
         animate().alpha(0f).translationY(0f).setDuration(140).setStartDelay(0).setInterpolator(Ui.SOFT).withEndAction(null).start();
     }
 
@@ -186,27 +194,34 @@ final class TopShelf extends FrameLayout {
         // another app last played (Prime Video wore JioHotstar's episode, the same cards under each)
         MediaWatch.Playing mp = MediaWatch.forApp(c, pkg);
         if (mp != null) {
-            List<Continue.Item> out = new ArrayList<>();
-            Continue.Item live = new Continue.Item();
-            // the label already says playing or paused: under the song, only who it's by
-            live.title = Ui.songTitle(mp.title);
-            live.sub = mp.by != null && !mp.by.isEmpty() ? mp.by : Words.get(mp.playing ? R.string.playing_now : R.string.paused_2);
             // a paused show is one to go on watching; a paused song, one to go on playing
             boolean song = Watched.listening(c, mp.pkg) || Watched.listening(c, pkg);
-            live.kicker = mp.playing ? "●  " + Words.get(R.string.now_playing_caps)
-                    : "▶  " + Words.get(song ? R.string.continue_playing : R.string.continue_watching_caps);
-            live.pkg = pkg;
-            live.art = MediaWatch.resolveArt(c, mp);
-            live.progress = mp.progress;
-            live.nowPlaying = true;
-            live.intent = launchForMedia(c, pkg, mp);
-            out.add(live);
-            String liveRawKey = Continue.key(mp.title);
-            for (Continue.Item it : base) {
-                if (out.size() >= MAX) break;
-                if (!liveRawKey.equals(Continue.key(it.title)) && !containsTitle(out, it.title)) out.add(it);
+            boolean skipVideo = !song && ((!mp.playing && mp.progress >= 0.95f)
+                    || Taste.view(c).declined(Continue.key(mp.title)));
+            if (!skipVideo) {
+                List<Continue.Item> out = new ArrayList<>();
+                Continue.Item live = new Continue.Item();
+                // the label already says playing or paused: under the song, only who it's by
+                live.title = Ui.songTitle(mp.title);
+                live.sub = mp.by != null && !mp.by.isEmpty() ? mp.by : Words.get(mp.playing ? R.string.playing_now : R.string.paused_2);
+                live.kicker = mp.playing ? "●  " + Words.get(R.string.now_playing_caps)
+                        : "▶  " + Words.get(song ? R.string.continue_playing : R.string.continue_watching_caps);
+                live.pkg = pkg;
+                live.art = MediaWatch.resolveArt(c, mp);
+                live.progress = mp.progress;
+                // Only true music/audio sessions open Aura's audio NowPlaying screen; video sessions launch their app.
+                // Portrait posters or pictureless video cards keep the framed cover card; 16:9 video art uses the wide right-fade painter.
+                live.nowPlaying = song;
+                live.posterCard = !song && (live.art == null || live.art.getHeight() > live.art.getWidth() * 1.2f);
+                live.intent = launchForMedia(c, pkg, mp);
+                out.add(live);
+                String liveRawKey = Continue.key(mp.title);
+                for (Continue.Item it : base) {
+                    if (out.size() >= MAX) break;
+                    if (!liveRawKey.equals(Continue.key(it.title)) && !containsTitle(out, it.title)) out.add(it);
+                }
+                return out;
             }
-            return out;
         }
         if ("com.google.android.youtube.tvmusic".equals(pkg) && base.isEmpty()) {
             List<Continue.Item> out = new ArrayList<>();
@@ -216,7 +231,10 @@ final class TopShelf extends FrameLayout {
             ym.kicker = "♪  " + Words.get(R.string.play_now);
             ym.pkg = pkg;
             ym.nowPlaying = true;
-            ym.intent = c.getPackageManager().getLaunchIntentForPackage(pkg);
+            android.content.pm.PackageManager pm = c.getPackageManager();
+            Intent ymLaunch = pm.getLeanbackLaunchIntentForPackage(pkg);
+            if (ymLaunch == null) ymLaunch = pm.getLaunchIntentForPackage(pkg);
+            ym.intent = ymLaunch;
             out.add(ym);
             return out;
         }
@@ -240,9 +258,12 @@ final class TopShelf extends FrameLayout {
         }
         String target = mp != null && mp.pkg != null && !"com.google.android.youtube.tvmusic".equals(shelfPkg)
                 ? mp.pkg : shelfPkg;
-        Intent launch = c.getPackageManager().getLaunchIntentForPackage(target);
-        if (launch == null && mp != null && mp.pkg != null) {
-            launch = c.getPackageManager().getLaunchIntentForPackage(mp.pkg);
+        android.content.pm.PackageManager pm = c.getPackageManager();
+        Intent launch = pm.getLeanbackLaunchIntentForPackage(target);
+        if (launch == null) launch = pm.getLaunchIntentForPackage(target);
+        if (launch == null && mp != null && mp.pkg != null && !mp.pkg.equals(target)) {
+            launch = pm.getLeanbackLaunchIntentForPackage(mp.pkg);
+            if (launch == null) launch = pm.getLaunchIntentForPackage(mp.pkg);
         }
         if (launch != null) launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         return launch;
@@ -348,6 +369,9 @@ final class TopShelf extends FrameLayout {
 
     /** Lays out up to three cards across the row; {@code open} runs on OK and {@code hold} on hold-OK. */
     void show(String pkg, Ready r, Opener open, Hold hold) {
+        boolean wasHiding = hiding;
+        hiding = false;
+        animate().cancel();
         boolean same = up() && r.sig.equals(sig) && cards.size() == r.items.size();
         shown = pkg;
         if (same) {
@@ -359,7 +383,7 @@ final class TopShelf extends FrameLayout {
                 card.onClick = () -> open.open(it);
                 card.onLongClick = hold != null ? () -> hold.hold(it, card) : null;
             }
-            if (getAlpha() == 1f && getTranslationY() == 0f) return;
+            if (!wasHiding && getAlpha() == 1f && getTranslationY() == 0f) return;
         } else {
             sig = r.sig;
             row.removeAllViews();
@@ -382,7 +406,7 @@ final class TopShelf extends FrameLayout {
                 if (i > 0) l.leftMargin = Ui.dp(18);
                 row.addView(card, l);
                 cards.add(card);
-                if (!Ui.light) {
+                if (!Ui.light && !Ui.reduceMotion) {
                     card.setAlpha(0f);
                     card.setTranslationY(Ui.dpf(10));
                     card.animate().alpha(1f).translationY(0f).setStartDelay(i * 42L).setDuration(360)
@@ -393,7 +417,7 @@ final class TopShelf extends FrameLayout {
         if (getVisibility() != VISIBLE) {
             setVisibility(VISIBLE);
             setAlpha(0f);
-            setTranslationY(Ui.dp(10));
+            setTranslationY(Ui.reduceMotion ? 0f : Ui.dp(10));
         }
         animate().alpha(1f).translationY(0f).setDuration(Ui.light ? Ui.LOW_FOCUS_IN : 420).setStartDelay(0)
                 .setInterpolator(Ui.light ? Ui.EASE_DECEL : Ui.EMPHASIZED).withEndAction(null).start();
@@ -406,10 +430,16 @@ final class TopShelf extends FrameLayout {
 
     void hide() {
         shown = null;
-        if (getVisibility() != VISIBLE) return;
+        if (getVisibility() != VISIBLE) {
+            hiding = false;
+            return;
+        }
+        hiding = true;
         animate().cancel();
-        animate().alpha(0f).translationY(Ui.dp(6)).setDuration(Ui.light ? Ui.CLOSE : 240).setStartDelay(0).setInterpolator(Ui.SOFT)
+        animate().alpha(0f).translationY(Ui.reduceMotion ? 0f : Ui.dp(6)).setDuration(Ui.light ? Ui.CLOSE : 240).setStartDelay(0).setInterpolator(Ui.SOFT)
                 .withEndAction(() -> {
+                    if (!hiding) return;
+                    hiding = false;
                     setVisibility(GONE);
                     row.removeAllViews();
                     cards.clear();
@@ -469,9 +499,15 @@ final class TopShelf extends FrameLayout {
                         Ui.withAlpha(color, !hasArt ? 0x26 : 0x58), 0x00000000, Shader.TileMode.CLAMP));
                 c.drawRect(0, 0, w, h, p);
                 p.setShader(null);
-                // a song's square cover a little smaller than a poster is tall, leaving the words room
-                float ah = h * (it.posterCard ? 0.72f : 0.62f), aw = it.posterCard ? ah * 0.68f : ah, ax = w * 0.052f, ay = (h - ah) / 2f, rad = aw * 0.18f;
+                // a song's square cover a little smaller than a poster is tall, leaving the words room; a
+                // film playing in its app (Sony LIV's poster) keeps a poster's shape, its title uncut
+                boolean poster = it.posterCard || hasArt && b.getHeight() > b.getWidth() * 1.2f;
+                float ah = h * (poster ? 0.72f : 0.62f), aw = poster ? ah * 0.68f : ah, ax = w * 0.052f, ay = (h - ah) / 2f, rad = aw * 0.18f;
                 RectF cover = new RectF(ax, ay, ax + aw, ay + ah);
+                Paint coverShadow = new Paint(Paint.ANTI_ALIAS_FLAG);
+                coverShadow.setColor(0xFF101216);
+                coverShadow.setShadowLayer(Ui.dpf(12), 0f, Ui.dpf(5), 0x8C000000);
+                c.drawRoundRect(cover, rad, rad, coverShadow);
                 // the picture, or else the app's own icon (JioHotstar and most video apps give none),
                 // edge to edge in the cover's rounded square as on the home grid
                 Bitmap pic = hasArt ? b : iconPicture(icon, Math.round(aw), Math.round(ah));
@@ -543,7 +579,7 @@ final class TopShelf extends FrameLayout {
                 float bh = Math.max(Ui.dpf(3.5f), h * 0.030f);
                 float kh = it.kicker != null ? h * 0.066f + h * 0.05f : 0, lh = t.getTextSize() * 1.12f;
                 float block = kh + lh * name.length + (hasSub ? h * 0.03f + u.getTextSize() * 1.1f * subLines.length : 0) + (it.progress > 0f ? h * 0.07f + bh : 0);
-                float y = ay + (ah - block) / 2f;
+                float y = Math.max(ay, ay + (ah - block) / 2f);
                 if (it.kicker != null) {
                     y += h * 0.066f;
                     c.drawText(TextUtils.ellipsize(it.kicker, k, room, TextUtils.TruncateAt.END).toString(), tx, y, k);
@@ -570,7 +606,37 @@ final class TopShelf extends FrameLayout {
                 }
                 return;
             }
-            if (b != null) {
+            // where the words may run to: the whole card, or up to a picture set whole on the right
+            float textEnd = w * 0.93f;
+            if (b != null && b.getWidth() / (float) b.getHeight() < w / (float) h * 0.68f) {
+                // a picture far taller than the card (Sony LIV's 16:9 art, its title lettered in):
+                // filled edge to edge it was cut through its own title, and its lettering ran under
+                // ours. It stands whole at the card's height on the right, as tvOS sets a show's
+                // art, fading on its left into a wash of its own colours where our words sit
+                float bg = Math.max(w / (float) b.getWidth(), h / (float) b.getHeight()) * 1.15f;
+                Matrix bm = new Matrix();
+                bm.setScale(bg, bg);
+                bm.postTranslate((w - b.getWidth() * bg) * 0.5f, (h - b.getHeight() * bg) * 0.5f);
+                p.setAlpha(90);
+                c.drawBitmap(b, bm, p);
+                p.setAlpha(255);
+                p.setShader(new LinearGradient(0, 0, w, 0, 0xF00A0C10, Ui.withAlpha(Ui.mix(0xFF0A0C10, color, 0.22f), 0xD8),
+                        Shader.TileMode.CLAMP));
+                c.drawRect(0, 0, w, h, p);
+                p.setShader(null);
+                float s = h / (float) b.getHeight(), dw = b.getWidth() * s, dx = w - dw;
+                int layer = c.saveLayer(dx, 0, w, h, null);
+                Matrix m = new Matrix();
+                m.setScale(s, s);
+                m.postTranslate(dx, 0);
+                c.drawBitmap(b, m, p);
+                Paint fade = new Paint();
+                fade.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN));
+                fade.setShader(new LinearGradient(dx, 0, dx + dw * 0.42f, 0, 0x00000000, 0xFF000000, Shader.TileMode.CLAMP));
+                c.drawRect(dx, 0, w, h, fade);
+                c.restoreToCount(layer);
+                textEnd = dx + dw * 0.22f;
+            } else if (b != null) {
                 float s = Math.max(w / (float) b.getWidth(), h / (float) b.getHeight());
                 Matrix m = new Matrix();
                 m.setScale(s, s);
@@ -584,30 +650,37 @@ final class TopShelf extends FrameLayout {
                         Ui.withAlpha(color, 0x50), 0x00000000, Shader.TileMode.CLAMP));
                 c.drawRect(0, 0, w, h, p);
             }
-            p.setShader(new LinearGradient(0, h * 0.28f, 0, h, 0x00000000, 0xE0000000, Shader.TileMode.CLAMP));
+            // deep where our words sit: an app's art often letters its own labels there ("Recently
+            // Added", its title), and they showed through under the name and the line beneath it
+            p.setShader(new LinearGradient(0, h * 0.2f, 0, h,
+                    new int[]{0x0006080C, 0x8006080C, 0xE806080C, 0xF806080C},
+                    new float[]{0f, 0.48f, 0.72f, 1f}, Shader.TileMode.CLAMP));
             c.drawRect(0, 0, w, h, p);
             p.setShader(null);
             // laid out from the bottom up: how far in, the line under the name, the name (two lines
             // if it needs them, a little smaller, before anything is cut short), the label above
-            float x = w * 0.07f, room = w * 0.86f;
+            float x = w * 0.07f, room = textEnd - x;
             String kicker = it.kicker != null ? it.kicker : it.progress > 0f ? "▶  " + Words.get(R.string.continue_watching_caps) : null;
             boolean hasSub = it.sub != null && !it.sub.isEmpty();
             android.text.TextPaint t = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
             t.setTypeface(Ui.heavy);
             t.setColor(0xFFFFFFFF);
+            t.setShadowLayer(Ui.dpf(4), 0f, Ui.dpf(1), 0x80000000);
             String[] name = lines(it.title, t, room, h * 0.135f, h * 0.115f, h * 0.092f);
             android.text.TextPaint u = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
             u.setTypeface(Ui.medium);
             u.setColor(0xCCFFFFFF);
+            u.setShadowLayer(Ui.dpf(4), 0f, Ui.dpf(1), 0x80000000);
             u.setTextSize(h * 0.085f);
             if (hasSub) shrink(u, it.sub, room, h * 0.066f);
-            float y = h * (it.progress > 0f ? 0.925f : 0.95f);
+            float y = h * (it.progress > 0f ? 0.905f : 0.945f);
             if (it.progress > 0f) {
                 float bh = Math.max(Ui.dpf(3), h * 0.026f);
                 p.setColor(0x40FFFFFF);
                 c.drawRoundRect(new RectF(x, y, x + room, y + bh), bh / 2f, bh / 2f, p);
                 p.setColor(0xF2FFFFFF);
-                c.drawRoundRect(new RectF(x, y, x + room * Math.min(1f, it.progress), y + bh), bh / 2f, bh / 2f, p);
+                float fillW = Math.max(bh, room * Math.min(1f, it.progress));
+                c.drawRoundRect(new RectF(x, y, x + fillW, y + bh), bh / 2f, bh / 2f, p);
                 y -= h * 0.05f;
             }
             if (hasSub) {

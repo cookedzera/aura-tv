@@ -22,6 +22,7 @@ public class DailyJob extends JobService {
     private static final java.util.concurrent.atomic.AtomicBoolean busy = new java.util.concurrent.atomic.AtomicBoolean();
     private final Handler main = new Handler(Looper.getMainLooper());
     private Thread worker;
+    private int workerJobId;
     private Runnable heal;
 
     @Override
@@ -36,12 +37,17 @@ public class DailyJob extends JobService {
             }
             if (HomeKeys.live) return false;
             // after AuraApp's own look, 6 s into a process this job may just have started
-            heal = () -> HomeKeys.heal(c, () -> jobFinished(params, false));
+            heal = () -> HomeKeys.heal(c, () -> {
+                try {
+                    jobFinished(params, false);
+                } catch (RuntimeException ignored) {
+                }
+            });
             main.postDelayed(heal, 6_500);
             return true;
         }
         // Wait out the post-boot settling window before downloading photos or checking updates so the
-        // home screen and TV services settle first; Android's JobScheduler retries once ready.
+        // home screen and TV services settle first; one-off catch-up asks JobScheduler to retry.
         if (Compat.justBooted()) {
             jobFinished(params, true);
             return true;
@@ -56,6 +62,7 @@ public class DailyJob extends JobService {
             }
         }
         if (!busy.compareAndSet(false, true)) return false;
+        workerJobId = params.getJobId();
         worker = new SafeThread(() -> {
             // Android hears the job is done whatever happens below (the steps catch their own trouble)
             boolean complete = false;
@@ -74,18 +81,21 @@ public class DailyJob extends JobService {
                     Updater.notice(c);
                     return true;
                 });
-                complete &= step("daily", () -> Daily.run(c));
-                // then a few photographs for the wall, from the sources switched on
-                complete &= step("photos", () -> Gallery.run(c));
-                // switched off for everyone, nothing is asked for it
-                complete &= step("picks", () -> {
-                    if (Prefs.picksAnywhere(c)) Picks.refresh(c, false);
-                    return true;
-                });
-                complete &= step("new-today", () -> {
-                    Fresh.refresh(c);
-                    return true;
-                });
+                // Never burn multi-MB background photo/catalogue downloads on a metered hotspot or nearly-full TV.
+                if (!metered(c) && !lowStorage(c)) {
+                    complete &= step("daily", () -> Daily.run(c));
+                    // then a few photographs for the wall, from the sources switched on
+                    complete &= step("photos", () -> Gallery.run(c));
+                    // switched off for everyone, nothing is asked for it
+                    complete &= step("picks", () -> {
+                        if (Prefs.picksAnywhere(c)) Picks.refresh(c, false);
+                        return true;
+                    });
+                    complete &= step("new-today", () -> {
+                        Fresh.refresh(c);
+                        return true;
+                    });
+                }
             } finally {
                 busy.set(false);
                 // stopped by Android (onStopJob): it already knows
@@ -105,6 +115,27 @@ public class DailyJob extends JobService {
             return false;
         }
         return true;
+    }
+
+    private static final long MIN_FREE_BYTES = 150L << 20;
+
+    static boolean metered(android.content.Context c) {
+        try {
+            android.net.ConnectivityManager cm = Compat.svc(c, android.net.ConnectivityManager.class);
+            return cm != null && cm.isActiveNetworkMetered();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    static boolean lowStorage(android.content.Context c) {
+        try {
+            File dir = c.getFilesDir();
+            long free = dir != null ? dir.getUsableSpace() : Long.MAX_VALUE;
+            return free > 0 && free < MIN_FREE_BYTES;
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private interface Step {
@@ -150,8 +181,8 @@ public class DailyJob extends JobService {
             if (heal != null) main.removeCallbacks(heal);
             return false;
         }
-        if (worker != null) worker.interrupt();
-        return true;
+        if (worker != null && params.getJobId() == workerJobId) worker.interrupt();
+        return params.getJobId() == Daily.JOB_NOW;
     }
 
     /**

@@ -7,10 +7,12 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * App folders, as on Apple TV: a few apps gathered into one tile. Kept in Aura's settings as
@@ -84,22 +86,32 @@ final class Folders {
     /** A new folder with the first unused name, holding {@code pkg}; returns it. */
     static synchronized Folder create(Context c, String pkg) {
         Map<String, Folder> all = all(c);
-        String[] names = names(c);
-        String name = names[0];
-        for (String n : names) {
-            boolean used = false;
-            for (Folder f : all.values()) if (f.name.equalsIgnoreCase(n)) used = true;
-            if (!used) {
-                name = n;
-                break;
-            }
-        }
-        long t = System.currentTimeMillis();
-        String id = Long.toString(t, 36);
-        while (all.containsKey(id)) id = Long.toString(++t, 36);
-        Folder f = new Folder(id, name);
+        Folder f = new Folder(nextId(all), firstUnusedName(c, all));
         removeEverywhere(all, pkg);
         f.apps.add(pkg);
+        all.put(f.id, f);
+        save(c, all);
+        return f;
+    }
+
+    /** Creates a new folder with {@code name} (or first unused preset name) holding all non-empty {@code pkgs}. */
+    static synchronized Folder createWith(Context c, String name, List<String> pkgs) {
+        if (pkgs == null || pkgs.isEmpty()) return null;
+        List<String> clean = new ArrayList<>();
+        for (String raw : pkgs) {
+            if (raw == null) continue;
+            String pkg = raw.trim();
+            if (!pkg.isEmpty() && !clean.contains(pkg)) clean.add(pkg);
+        }
+        if (clean.isEmpty()) return null;
+        Map<String, Folder> all = all(c);
+        String trimmed = name != null ? name.trim() : "";
+        String folderName = trimmed.isEmpty() ? firstUnusedName(c, all) : trimmed;
+        Folder f = new Folder(nextId(all), folderName);
+        for (String pkg : clean) {
+            removeEverywhere(all, pkg);
+            f.apps.add(pkg);
+        }
         all.put(f.id, f);
         save(c, all);
         return f;
@@ -112,6 +124,82 @@ final class Folders {
         removeEverywhere(all, pkg);
         f.apps.add(pkg);
         save(c, all);
+    }
+
+    /** Adds every non-empty package in {@code pkgs} to existing folder {@code id}, saving once. */
+    static synchronized void addAll(Context c, String id, List<String> pkgs) {
+        if (id == null || pkgs == null || pkgs.isEmpty()) return;
+        Map<String, Folder> all = all(c);
+        Folder f = all.get(id);
+        if (f == null) return;
+        boolean changed = false;
+        for (String raw : pkgs) {
+            if (raw == null) continue;
+            String pkg = raw.trim();
+            if (pkg.isEmpty()) continue;
+            removeEverywhere(all, pkg);
+            f.apps.add(pkg);
+            changed = true;
+        }
+        if (changed) save(c, all);
+    }
+
+    /** Replaces all folders for the current profile atomically, dropping empty ones and deduplicating apps across folders. */
+    static synchronized void replaceAll(Context c, Map<String, Folder> replacement) {
+        Map<String, Folder> clean = new LinkedHashMap<>();
+        Set<String> seen = new HashSet<>();
+        if (replacement != null) {
+            String fallbackName = c.getString(R.string.folder);
+            for (Map.Entry<String, Folder> e : replacement.entrySet()) {
+                Folder src = e.getValue();
+                if (src == null) continue;
+                String id = src.id != null && !src.id.trim().isEmpty() ? src.id.trim()
+                        : (e.getKey() != null ? e.getKey().trim() : "");
+                if (id.isEmpty() || clean.containsKey(id)) continue;
+                String folderName = src.name != null && !src.name.trim().isEmpty() ? src.name.trim() : fallbackName;
+                Folder dst = new Folder(id, folderName);
+                for (String raw : src.apps) {
+                    if (raw == null) continue;
+                    String pkg = raw.trim();
+                    if (!pkg.isEmpty() && seen.add(pkg)) dst.apps.add(pkg);
+                }
+                if (!dst.apps.isEmpty()) clean.put(id, dst);
+            }
+        }
+        save(c, clean);
+    }
+
+    /** All non-empty folders as {@code [{"id":..., "name":..., "apps":[...]}, ...]}. */
+    static synchronized JSONArray toJsonArray(Context c) {
+        JSONArray out = new JSONArray();
+        try {
+            for (Folder f : all(c).values()) {
+                if (f.apps.isEmpty()) continue;
+                out.put(new JSONObject()
+                        .put("id", f.id)
+                        .put("name", f.name)
+                        .put("apps", new JSONArray(f.apps)));
+            }
+        } catch (JSONException ignored) {
+        }
+        return out;
+    }
+
+    private static String firstUnusedName(Context c, Map<String, Folder> all) {
+        String[] names = names(c);
+        for (String n : names) {
+            boolean used = false;
+            for (Folder f : all.values()) if (f.name.equalsIgnoreCase(n)) used = true;
+            if (!used) return n;
+        }
+        return names[0];
+    }
+
+    private static String nextId(Map<String, Folder> all) {
+        long t = System.currentTimeMillis();
+        String id = Long.toString(t, 36);
+        while (all.containsKey(id)) id = Long.toString(++t, 36);
+        return id;
     }
 
     static synchronized void remove(Context c, String pkg) {

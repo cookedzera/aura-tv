@@ -1,6 +1,7 @@
 package app.aura.home;
 
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.graphics.drawable.ColorDrawable;
@@ -46,6 +47,15 @@ import static org.robolectric.Shadows.shadowOf;
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class AllAppsTest {
     private Context c;
+    private final List<org.robolectric.android.controller.ActivityController<HomeActivity>> controllers = new ArrayList<>();
+
+    @org.junit.After
+    public void tearDown() {
+        for (org.robolectric.android.controller.ActivityController<HomeActivity> ac : controllers) {
+            HomeTestSupport.destroyQuietly(ac);
+        }
+        controllers.clear();
+    }
 
     private static void run(long ms) {
         for (long t = 0; t < ms; t += 16) ShadowLooper.idleMainLooper(16, TimeUnit.MILLISECONDS);
@@ -104,9 +114,7 @@ public class AllAppsTest {
         Field w = HomeActivity.class.getDeclaredField("warm");
         w.setAccessible(true);
         w.setBoolean(null, true);
-        Field cache = HomeActivity.class.getDeclaredField("cache");
-        cache.setAccessible(true);
-        cache.set(null, null);
+        HomeTestSupport.resetHomeCache();
     }
 
     /** Home with {@code video} video apps and {@code tools} apps that say nothing of what they are. */
@@ -120,8 +128,11 @@ public class AllAppsTest {
             install("com.example.tool" + i, "Tool " + i, ApplicationInfo.CATEGORY_UNDEFINED);
             fake.add(app("com.example.tool" + i, "Tool " + i));
         }
-        HomeActivity a = Robolectric.buildActivity(HomeActivity.class).setup().get();
+        org.robolectric.android.controller.ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
+        HomeActivity a = ac.get();
         run(1500);
+        HomeTestSupport.awaitAppsRead(a);
         List<AppRepo.App> apps = field(a, "apps");
         apps.clear();
         apps.addAll(fake);
@@ -204,6 +215,23 @@ public class AllAppsTest {
         List<AllApps.Tab> tabs = field((AllApps) field(a, "allApps"), "tabs");
         for (AllApps.Tab t : tabs) for (AppRepo.App x : t.apps) Assert.assertNotEquals("com.example.tool0", x.pkg);
         Assert.assertEquals(4, tabs.get(0).apps.size());
+    }
+
+    @Test
+    public void hidingTheLastAppLeavesHomeNavigable() throws Exception {
+        HomeActivity a = home(0, 1);
+        AllApps all = field(a, "allApps");
+        call(a, "openAllApps", new Class<?>[]{});
+        run(400);
+        Assert.assertTrue(all.isOpen());
+        Prefs.hide(c, "com.example.tool0", true);
+        call(a, "refreshOverlays", new Class<?>[]{});
+        run(400);
+        Assert.assertFalse(all.isOpen());
+        call(a, "openAllApps", new Class<?>[]{});
+        Assert.assertFalse(all.isOpen());
+        ViewGroup home = field(a, "home");
+        Assert.assertNotEquals(ViewGroup.FOCUS_BLOCK_DESCENDANTS, home.getDescendantFocusability());
     }
 
     @Test
@@ -1016,5 +1044,109 @@ public class AllAppsTest {
         List<String> video = new ArrayList<>();
         for (Cell x : (List<Cell>) field(a, "cells")) video.add(x.tag);
         Assert.assertEquals("the category keeps its new order", Arrays.asList("com.example.video1", "com.example.video0", "com.example.video2"), video);
+    }
+
+    /** The Apps button as Android 9 and later send it on a TV: ACTION_ALL_APPS, through PanelBridge. */
+    private static Intent appsButtonFromAndroid() {
+        PanelBridge b = Robolectric.buildActivity(PanelBridge.class, new Intent(Intent.ACTION_ALL_APPS)).create().get();
+        Assert.assertTrue("the bridge is gone at once", b.isFinishing());
+        return shadowOf(b).getNextStartedActivity();
+    }
+
+    @Test
+    public void androidsAllAppsIntentOpensAllApps() throws Exception {
+        HomeActivity a = home(2, 3);
+        Assert.assertTrue("Android's ALL_APPS reaches Aura's bridge",
+                c.getPackageManager().queryIntentActivities(new Intent(Intent.ACTION_ALL_APPS), 0).stream()
+                        .anyMatch(r -> PanelBridge.class.getName().equals(r.activityInfo.name)));
+        Intent sent = appsButtonFromAndroid();
+        Assert.assertNotNull("handed on to the one home screen", sent);
+        Assert.assertTrue(sent.hasExtra("aura_apps"));
+        controllers.get(0).newIntent(sent);
+        run(600);
+        Assert.assertTrue("the Apps button opens All Apps, not just home", ((AllApps) field(a, "allApps")).isOpen());
+    }
+
+    @Test
+    public void androidsAllAppsIntentClosesSettingsFirst() throws Exception {
+        HomeActivity a = home(2, 3);
+        call(a, "openSettings", new Class<?>[]{String.class}, (Object) null);
+        run(600);
+        Assert.assertTrue(((SettingsPanel) field(a, "settings")).isOpen());
+        controllers.get(0).newIntent(appsButtonFromAndroid());
+        run(800);
+        Assert.assertFalse(((SettingsPanel) field(a, "settings")).isOpen());
+        Assert.assertTrue(((AllApps) field(a, "allApps")).isOpen());
+    }
+
+    @Test
+    public void androidsAllAppsIntentDoesNothingInAKidsProfile() throws Exception {
+        Profiles.Profile p = Profiles.add(c, "Kid");
+        Profiles.setKids(c, p.id, true);
+        Profiles.forget();
+        Profiles.use(c, p.id);
+        try {
+            Assert.assertNull("a kids' profile has no All Apps", appsButtonFromAndroid());
+        } finally {
+            Profiles.forget();
+            Profiles.use(c, Profiles.MAIN);
+        }
+    }
+
+    /** A press of {@code code} on home, given {@code action} in Settings, Remote buttons. */
+    private static void pressGiven(HomeActivity a, int code, String action) {
+        HomeKeys.give(a, code, 0, action);
+        a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
+        a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
+        run(600);
+    }
+
+    @Test
+    public void buttonsGivenAurasActionsWorkOnHomeWithoutTheService() throws Exception {
+        HomeActivity a = home(2, 3);
+        Field running = HomeKeys.class.getDeclaredField("running");
+        running.setAccessible(true);
+        Assert.assertNull("no Home button service running", running.get(null));
+        int red = KeyEvent.KEYCODE_PROG_RED;
+        try {
+            pressGiven(a, red, HomeKeys.ACTION_ALL_APPS);
+            Assert.assertTrue("All Apps", ((AllApps) field(a, "allApps")).isOpen());
+            call(a, "closeAllApps", new Class<?>[]{});
+            run(600);
+
+            pressGiven(a, red, HomeKeys.ACTION_CC);
+            Assert.assertTrue("Control Center", (Boolean) field(a, "ccOpen"));
+            pressGiven(a, red, HomeKeys.ACTION_CC);
+            Assert.assertFalse("and shut again", (Boolean) field(a, "ccOpen"));
+
+            pressGiven(a, red, HomeKeys.ACTION_INPUTS);
+            Assert.assertTrue("Inputs, in Control Center", (Boolean) field(a, "ccOpen"));
+            pressGiven(a, red, HomeKeys.ACTION_INPUTS);
+            Assert.assertFalse((Boolean) field(a, "ccOpen"));
+
+            // two apps used lately, as the TV would have said
+            java.util.LinkedHashMap<String, Long> recent = new java.util.LinkedHashMap<>();
+            recent.put("com.example.video0", 2000L);
+            recent.put("com.example.tool0", 1000L);
+            set(a, "recentCache", recent);
+            set(a, "recentAt", Long.MAX_VALUE);
+            pressGiven(a, red, HomeKeys.ACTION_SWITCHER);
+            run(900);
+            Assert.assertTrue("the switcher", ((Switcher) field(a, "switcher")).isOpen());
+            pressGiven(a, red, HomeKeys.ACTION_SWITCHER);
+            run(600);
+            Assert.assertFalse(((Switcher) field(a, "switcher")).isOpen());
+
+            boolean glass = NightGlass.active(a);
+            pressGiven(a, red, HomeKeys.ACTION_NIGHT_GLASS);
+            Assert.assertNotEquals("Night Glass turns over", glass, NightGlass.active(a));
+            pressGiven(a, red, HomeKeys.ACTION_NIGHT_GLASS);
+            Assert.assertEquals(glass, NightGlass.active(a));
+
+            pressGiven(a, red, HomeKeys.ACTION_SCREEN_OFF);
+            Assert.assertTrue("the screen goes dark", (Boolean) field(a, "quietScreen"));
+        } finally {
+            HomeKeys.forget(a, "k" + red);
+        }
     }
 }

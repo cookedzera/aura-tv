@@ -66,12 +66,45 @@ final class Renderer {
             "http-get:*:audio/x-flac:*", "http-get:*:audio/ogg:*", "http-get:*:audio/wav:*", "http-get:*:audio/x-wav:*",
             "http-get:*:image/jpeg:*", "http-get:*:image/png:*", "http-get:*:image/gif:*", "http-get:*:image/webp:*"});
 
+    /** Guards atomic updates and snapshots of the media fields below so {@link Cast#load} never reads torn state. */
+    static final Object MEDIA_LOCK = new Object();
     /** What's loaded and how far along, kept by {@link Cast} while it plays; read by controllers. */
     static volatile String uri = "", meta = "", title = "", mime = "", by = "";
     static volatile String state = "NO_MEDIA_PRESENT";
     static volatile long posMs, durMs, pendingSeekMs = -1;
     /** The player on screen, when there is one: commands from the network go to it. */
     static volatile Player player;
+
+    static final class Media {
+        final String uri, title, by, mime;
+
+        Media(String uri, String title, String by, String mime) {
+            this.uri = uri;
+            this.title = title;
+            this.by = by;
+            this.mime = mime;
+        }
+    }
+
+    static Media mediaSnapshot() {
+        synchronized (MEDIA_LOCK) {
+            return new Media(uri != null ? uri : "", title != null ? title : "",
+                    by != null ? by : "", mime != null ? mime : "");
+        }
+    }
+
+    static void setDirectMedia(String u, String t, String artist, String m) {
+        synchronized (MEDIA_LOCK) {
+            uri = u != null ? u : "";
+            meta = "";
+            title = t != null ? t : "";
+            by = artist != null ? artist : "";
+            mime = m != null ? m : "video/*";
+            pendingSeekMs = -1;
+            posMs = 0;
+            durMs = 0;
+        }
+    }
 
     interface Player {
         void load(boolean play);
@@ -85,7 +118,7 @@ final class Renderer {
         void seek(long ms);
     }
 
-    private static Renderer running;
+    private static volatile Renderer running;
 
     private final Context app;
     private final String uuid, name;
@@ -100,6 +133,7 @@ final class Renderer {
     // ConcurrentHashMap, not Map: remove(key, value) on Map is Android 7 on, on this type it is always there
     private final ConcurrentHashMap<String, Sub> subs = new ConcurrentHashMap<>();
     private final Random rnd = new Random();
+    private final Object lockGuard = new Object();
     private volatile ServerSocket http;
     private volatile MulticastSocket ssdp;
     private volatile Thread starter;
@@ -144,14 +178,16 @@ final class Renderer {
         // the tests' simulated TV has no network of its own: nothing to open there
         boolean want = Prefs.on(c, Prefs.DLNA) && !"robolectric".equals(Build.FINGERPRINT);
         if (want && running == null) {
-            running = new Renderer(c);
-            final Renderer r = running;
+            Renderer r = new Renderer(c);
+            r.on = true;
+            running = r;
             Thread t = new SafeThread(r::start, "dlna-start");
             r.starter = t;
             t.start();
         } else if (!want && running != null) {
             final Renderer r = running;
             running = null;
+            r.on = false;
             Thread t = r.starter;
             if (t != null) t.interrupt();
             new SafeThread(r::stop, "dlna-stop").start();
@@ -159,8 +195,9 @@ final class Renderer {
     }
 
     private void start() {
-        on = true;
+        boolean started = false;
         try {
+            if (!on || running != this) return;
             ServerSocket s = null;
             for (int port : new int[]{HTTP_PORT, 0}) {
                 try {
@@ -174,6 +211,10 @@ final class Renderer {
                 }
             }
             if (s == null) return;
+            if (!on || running != this) {
+                close(s);
+                return;
+            }
             http = s;
             final ServerSocket hs = s;
             new SafeThread(() -> {
@@ -183,8 +224,12 @@ final class Renderer {
                         // phones and computers on the network only: an app on the TV itself could
                         // otherwise take the screen over through it, unasked
                         if (c.getInetAddress() != null && c.getInetAddress().isLoopbackAddress()) {
-                            c.close();
+                            close(c);
                             continue;
+                        }
+                        if (pool.isShutdown()) {
+                            close(c);
+                            break;
                         }
                         pool.execute(() -> serve(c));
                     } catch (IOException e) {
@@ -194,17 +239,58 @@ final class Renderer {
             }, "dlna-http").start();
             WifiManager wm = (WifiManager) app.getSystemService(Context.WIFI_SERVICE);
             if (wm != null) {
-                lock = wm.createMulticastLock("aura-dlna");
-                lock.setReferenceCounted(false);
-                lock.acquire();
+                synchronized (lockGuard) {
+                    if (!on || running != this) return;
+                    try {
+                        WifiManager.MulticastLock ml = wm.createMulticastLock("aura-dlna");
+                        ml.setReferenceCounted(false);
+                        ml.acquire();
+                        lock = ml;
+                    } catch (SecurityException ignored) {
+                    } catch (RuntimeException ignored) {
+                    }
+                }
             }
+            if (!on || running != this) return;
             MulticastSocket ms = joinSsdp();
             if (ms == null) return;
+            if (!on || running != this) {
+                close(ms);
+                return;
+            }
             ssdp = ms;
+            started = true;
             new SafeThread(this::listen, "dlna-ssdp").start();
             new SafeThread(this::announce, "dlna-notify").start();
         } catch (IOException e) {
             Trouble.caught("DLNA", e);
+        } finally {
+            if (!started || !on || running != this) {
+                on = false;
+                synchronized (Renderer.class) {
+                    if (running == this) running = null;
+                }
+                close(ssdp);
+                close(http);
+                ssdp = null;
+                http = null;
+                releaseLock();
+                subs.clear();
+                pool.shutdown();
+                events.shutdownNow();
+            }
+        }
+    }
+
+    private void releaseLock() {
+        synchronized (lockGuard) {
+            if (lock != null) {
+                try {
+                    if (lock.isHeld()) lock.release();
+                } catch (RuntimeException ignored) {
+                }
+                lock = null;
+            }
         }
     }
 
@@ -254,7 +340,7 @@ final class Renderer {
         close(http);
         ssdp = null;
         http = null;
-        if (lock != null && lock.isHeld()) lock.release();
+        releaseLock();
         subs.clear();
         pool.shutdown();
         events.shutdownNow();
@@ -329,7 +415,20 @@ final class Renderer {
     private void notifyAll(String nts) {
         String loc = location();
         if (loc == null) return;
-        try (java.net.DatagramSocket ds = new java.net.DatagramSocket()) {
+        java.net.DatagramSocket ds = null;
+        try {
+            NetworkInterface ni = lan(app);
+            if (ni != null) {
+                MulticastSocket ms = null;
+                try {
+                    ms = new MulticastSocket();
+                    ms.setNetworkInterface(ni);
+                    ds = ms;
+                } catch (IOException | RuntimeException e) {
+                    close(ms);
+                }
+            }
+            if (ds == null) ds = new java.net.DatagramSocket();
             InetAddress group = InetAddress.getByName(GROUP);
             for (String t : types()) {
                 String m = "NOTIFY * HTTP/1.1\r\nHOST: " + GROUP + ":" + SSDP_PORT + "\r\nCACHE-CONTROL: max-age=" + MAX_AGE
@@ -339,6 +438,8 @@ final class Renderer {
                 ds.send(new DatagramPacket(b, b.length, group, SSDP_PORT));
             }
         } catch (IOException ignored) {
+        } finally {
+            close(ds);
         }
     }
 
@@ -554,8 +655,11 @@ final class Renderer {
                     }
                     int v = Math.max(0, Math.min(100, number(arg(body, "DesiredVolume"))));
                     if (am != null) {
-                        int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-                        am.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(v * max / 100f), AudioManager.FLAG_SHOW_UI);
+                        try {
+                            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                            am.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(v * max / 100f), AudioManager.FLAG_SHOW_UI);
+                        } catch (RuntimeException ignored) {
+                        }
                     }
                     events.execute(() -> event(RC));
                     break;
@@ -571,10 +675,13 @@ final class Renderer {
                     String m = arg(body, "DesiredMute");
                     boolean mute = "1".equals(m) || "true".equalsIgnoreCase(m);
                     if (am != null) {
-                        if (Build.VERSION.SDK_INT >= 23) am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
-                                mute ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI);
-                        else //noinspection deprecation
-                            am.setStreamMute(AudioManager.STREAM_MUSIC, mute);
+                        try {
+                            if (Build.VERSION.SDK_INT >= 23) am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                                    mute ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI);
+                            else //noinspection deprecation
+                                am.setStreamMute(AudioManager.STREAM_MUSIC, mute);
+                        } catch (RuntimeException ignored) {
+                        }
                     }
                     events.execute(() -> event(RC));
                     break;
@@ -628,35 +735,42 @@ final class Renderer {
         String candidate = u == null ? "" : u.trim();
         String lower = candidate.toLowerCase(Locale.ROOT);
         if (!candidate.isEmpty() && !lower.startsWith("http://") && !lower.startsWith("https://")) {
-            uri = "";
+            synchronized (MEDIA_LOCK) {
+                uri = "";
+            }
             return;
         }
-        uri = candidate;
-        pendingSeekMs = -1;
-        meta = m == null ? "" : m;
-        String didl = meta;
-        title = tag(didl, "dc:title");
-        by = tag(didl, "upnp:artist");
-        if (by.isEmpty()) by = tag(didl, "dc:creator");
+        String didl = m == null ? "" : m;
+        String newTitle = tag(didl, "dc:title");
+        String newBy = tag(didl, "upnp:artist");
+        if (newBy.isEmpty()) newBy = tag(didl, "dc:creator");
         String cls = tag(didl, "upnp:class");
         Matcher pi = Pattern.compile("protocolInfo=\"[^:]*:[^:]*:([^:\"]+)").matcher(didl);
-        mime = pi.find() ? pi.group(1) : "";
-        if (mime.isEmpty() || mime.equals("*")) {
-            String path = uri.toLowerCase(Locale.ROOT);
+        String newMime = pi.find() ? pi.group(1) : "";
+        if (newMime.isEmpty() || newMime.equals("*")) {
+            String path = candidate.toLowerCase(Locale.ROOT);
             int q = path.indexOf('?');
             if (q >= 0) path = path.substring(0, q);
-            mime = path.matches(".*\\.(jpe?g|png|gif|webp)$") ? "image/*" : path.matches(".*\\.(mp3|m4a|aac|flac|ogg|wav)$") ? "audio/*" : "video/*";
+            newMime = path.matches(".*\\.(jpe?g|png|gif|webp)$") ? "image/*" : path.matches(".*\\.(mp3|m4a|aac|flac|ogg|wav)$") ? "audio/*" : "video/*";
         }
-        if (cls.contains("imageItem")) mime = mime.startsWith("image/") ? mime : "image/*";
-        else if (cls.contains("audioItem") && !mime.startsWith("audio/")) mime = "audio/*";
-        if (title.isEmpty()) {
-            String path = uri;
+        if (cls.contains("imageItem")) newMime = newMime.startsWith("image/") ? newMime : "image/*";
+        else if (cls.contains("audioItem") && !newMime.startsWith("audio/")) newMime = "audio/*";
+        if (newTitle.isEmpty()) {
+            String path = candidate;
             int q = path.indexOf('?');
             if (q >= 0) path = path.substring(0, q);
-            title = path.substring(path.lastIndexOf('/') + 1);
+            newTitle = path.substring(path.lastIndexOf('/') + 1);
         }
-        posMs = 0;
-        durMs = 0;
+        synchronized (MEDIA_LOCK) {
+            uri = candidate;
+            pendingSeekMs = -1;
+            meta = didl;
+            title = newTitle;
+            by = newBy;
+            mime = newMime;
+            posMs = 0;
+            durMs = 0;
+        }
         setState("STOPPED");
         main.post(() -> {
             Player p = player;

@@ -65,7 +65,8 @@ public class StyleProfileTest {
     @Test
     public void styleWidgetsAndProfiles() throws Exception {
         Context c = RuntimeEnvironment.getApplication();
-        Prefs.device(c).edit().putBoolean("welcomed", true).putString("set_light", "on").commit();
+        // a new 8.0 install (not one updated from 7.8, which keeps its widget row)
+        Prefs.device(c).edit().putBoolean("welcomed", true).putBoolean("widgets_80", true).putString("set_light", "on").commit();
         Prefs.of(c).edit().putString(Prefs.LAYOUT, "aura").commit();
         org.robolectric.shadows.ShadowChoreographer.setPaused(true);
         org.robolectric.shadows.ShadowChoreographer.setFrameDelay(Duration.ofMillis(16));
@@ -101,7 +102,9 @@ public class StyleProfileTest {
         Assert.assertEquals(1f, greeting.getAlpha(), 0.01f);
         Assert.assertEquals(1f, status.getAlpha(), 0.01f);
         List<View> widgets = field(a, "widgets");
-        Assert.assertEquals(3, widgets.size());
+        Assert.assertEquals("Aura 8.0 default shows calm 2-card editorial split (Smart Stack + Quick Hub)", 2, widgets.size());
+        Assert.assertSame(field(a, "fyW"), widgets.get(0));
+        Assert.assertSame(field(a, "hubW"), widgets.get(1));
         for (View v : widgets) {
             Assert.assertEquals(View.VISIBLE, v.getVisibility());
             Assert.assertEquals(1f, v.getAlpha(), 0.01f);
@@ -114,7 +117,7 @@ public class StyleProfileTest {
         Prefs.of(c).edit().putStringSet(Prefs.WIDGETS_HIDDEN, new HashSet<>()).commit();
         apply(a, "widgets");
         widgets = field(a, "widgets");
-        Assert.assertEquals(3, widgets.size());
+        Assert.assertEquals(HomeActivity.WIDGET_IDS.length, widgets.size());
         for (View v : widgets) {
             Assert.assertEquals(View.VISIBLE, v.getVisibility());
             Assert.assertEquals(1f, v.getAlpha(), 0.01f);

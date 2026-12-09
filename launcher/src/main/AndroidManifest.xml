@@ -36,9 +36,20 @@
          own visualizer of what the TV plays. Nothing is recorded or kept -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
 
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.faketouch" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <uses-feature android:name="android.hardware.wifi" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <uses-feature android:name="android.hardware.location.network" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+    <uses-feature android:name="android.software.live_tv" android:required="false" />
 
     <application
         android:name=".AuraApp"
@@ -48,6 +59,7 @@
         android:theme="@style/Aura"
         android:allowBackup="false"
         android:largeHeap="@bool/large_heap"
+        android:localeConfig="@xml/locales_config"
         android:networkSecurityConfig="@xml/network_security_config"
         android:hardwareAccelerated="true">
 
@@ -60,7 +72,7 @@
             android:excludeFromRecents="true"
             android:resumeWhilePausing="true"
             android:windowSoftInputMode="adjustNothing"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale|layoutDirection|locale">
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale|layoutDirection|locale|colorMode|touchscreen|mcc|mnc">
             <!-- CVTE boards send Home (and boot) as COMMON_HOME; OPPO's TV firmware only promotes a
                  home that declares MODERN_HOME. Never LAUNCHER here: the .Open alias gives that -->
             <intent-filter>
@@ -72,7 +84,7 @@
             </intent-filter>
         </activity>
 
-        <!-- The TV's own notifications and inputs buttons: handed on to the one home screen. Sent
+        <!-- The TV's own notifications, inputs and Apps buttons: handed on to the one home screen. Sent
              to the home screen directly, Android made a second copy of it each time -->
         <activity
             android:name=".PanelBridge"
@@ -87,7 +99,23 @@
                 <action android:name="com.amazon.tv.action.NAVIGATE_TO_INPUTS" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+            <!-- the remote's Apps button, where Android answers it (Android 9 and later on a TV) -->
+            <intent-filter>
+                <action android:name="android.intent.action.ALL_APPS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
+
+        <!-- Control Center and Inputs floating directly over a playing app without stopping it -->
+        <activity
+            android:name=".LivePanel"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:taskAffinity="app.aura.home.panel"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar.Fullscreen"
+            android:windowSoftInputMode="adjustNothing"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale|layoutDirection|locale|colorMode|touchscreen|mcc|mnc" />
 
         <!-- what a phone or computer plays on the TV over DLNA: its own task, so Back returns to whatever was on -->
         <activity
@@ -97,7 +125,7 @@
             android:taskAffinity="app.aura.home.cast"
             android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
-            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale" />
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale|layoutDirection|locale|colorMode|touchscreen|mcc|mnc" />
 
         <!-- Aura in the TV's own app list, with an Open button after installing: without it a TV
              that keeps Home for its own launcher gave no way to open Aura at all -->
@@ -161,6 +189,8 @@
         <receiver android:name=".Boot" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
         <receiver android:name=".Updater$Done" android:exported="false" />

@@ -40,6 +40,7 @@ final class TabStrip extends LinearLayout {
     private final Listener listener;
     private final float textSp;
     private final int padX, padY;
+    private final boolean overWallpaper;
     private final List<TextView> tabs = new ArrayList<>();
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -55,6 +56,8 @@ final class TabStrip extends LinearLayout {
     private boolean lit;
     private float litFrac, litFrom, litTo;
     private float dockFrac = -1f;
+    private boolean lastHighContrast, lightSurface;
+    private int[] lastColor = new int[0];
     /** The tab chosen (whose content is on show), -1 before any. */
     private int current = -1;
     /** Off while the screen it's on goes away: no picks, and tabs losing focus snap back to size. */
@@ -65,11 +68,16 @@ final class TabStrip extends LinearLayout {
     private final Runnable held = this::held;
 
     TabStrip(Context c, float textSp, int padX, int padY, Listener l) {
+        this(c, textSp, padX, padY, false, l);
+    }
+
+    TabStrip(Context c, float textSp, int padX, int padY, boolean overWallpaper, Listener l) {
         super(c);
         listener = l;
         this.textSp = textSp;
         this.padX = padX;
         this.padY = padY;
+        this.overWallpaper = overWallpaper;
         setOrientation(HORIZONTAL);
         setWillNotDraw(false);
         int in = Ui.dp(4);
@@ -90,22 +98,42 @@ final class TabStrip extends LinearLayout {
         });
     }
 
+    void setLightSurface(boolean light) {
+        if (lightSurface == light) return;
+        lightSurface = light;
+        float prev = dockFrac < 0f ? 0f : dockFrac;
+        dockFrac = -1f;
+        setDocked(prev);
+    }
+
     /** Deepens the capsule glass as it docks over scrolling rows ({@code 0} at rest, {@code 1} docked). */
     void setDocked(float f) {
         float c = Ui.clamp(f, 0f, 1f);
         if (Ui.light && c > 0f && c < 1f) c = Math.round(c * 4f) / 4f;
-        if (Math.abs(c - dockFrac) < 0.004f) return;
+        if (Math.abs(c - dockFrac) < 0.004f && lastHighContrast == Ui.highContrast) return;
         dockFrac = c;
-        capsule.setColor(Ui.mix(0x1FFFFFFF, 0xCF0D1017, c));
-        capsule.setStroke(Math.max(1, Ui.dp(0.75f)), Ui.mix(0x36FFFFFF, 0x5EFFFFFF, c));
+        lastHighContrast = Ui.highContrast;
+        int rest = lightSurface ? (overWallpaper ? 0x8C2A323F : 0x542A323F)
+                : (overWallpaper ? 0xD90C0E12 : 0x6B0C0E12);
+        int docked = lightSurface ? (overWallpaper ? 0xBD212834 : 0xA8212834)
+                : (overWallpaper ? 0xED0B0D12 : 0xDB0B0D12);
+        capsule.setColor(Ui.mix(rest, docked, c));
+        int strokeColor = Ui.highContrast ? 0xB3FFFFFF
+                : lightSurface ? Ui.mix(0x5CFFFFFF, 0x80FFFFFF, c)
+                : Ui.mix(0x38FFFFFF, 0x59FFFFFF, c);
+        capsule.setStroke(Math.max(1, Ui.dp(Ui.highContrast ? 1.25f : 0.75f)), strokeColor);
         invalidate();
     }
 
     /** New tabs with these names, none chosen yet. */
     void set(List<String> titles) {
         removeCallbacks(pick);
+        removeCallbacks(held);
+        clearLayoutListeners();
+        for (int i = 0; i < tabs.size(); i++) tabs.get(i).animate().cancel();
         removeAllViews();
         tabs.clear();
+        lastColor = new int[titles.size()];
         current = -1;
         on = null;
         for (int i = 0; i < titles.size(); i++) {
@@ -117,19 +145,42 @@ final class TabStrip extends LinearLayout {
             t.setFocusable(true);
             t.setId(View.generateViewId());
             t.setOnFocusChangeListener((v, gained) -> focusChanged(k, v, gained));
+            t.setOnClickListener(v -> {
+                if (!live) return;
+                removeCallbacks(pick);
+                removeCallbacks(held);
+                armed = false;
+                listener.pick(k);
+                if (current != k) choose(k, true);
+            });
             LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) l.leftMargin = Ui.dp(2);
+            if (i > 0) l.setMarginStart(Ui.dp(2));
             addView(t, l);
             tabs.add(t);
         }
+        updateHorizontalFocus();
+    }
+
+    @Override
+    public void onRtlPropertiesChanged(int layoutDirection) {
+        super.onRtlPropertiesChanged(layoutDirection);
+        if (tabs != null) updateHorizontalFocus();
+    }
+
+    private void updateHorizontalFocus() {
+        int step = getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? -1 : 1;
         for (int i = 0; i < tabs.size(); i++) {
             TextView t = tabs.get(i);
-            t.setNextFocusLeftId(i == 0 ? t.getId() : tabs.get(i - 1).getId());
-            t.setNextFocusRightId(i == tabs.size() - 1 ? t.getId() : tabs.get(i + 1).getId());
+            t.setNextFocusLeftId(tabs.get(Math.max(0, Math.min(tabs.size() - 1, i - step))).getId());
+            t.setNextFocusRightId(tabs.get(Math.max(0, Math.min(tabs.size() - 1, i + step))).getId());
         }
     }
 
     private void focusChanged(int k, View v, boolean gained) {
+        if (!gained) {
+            armed = false;
+            removeCallbacks(held);
+        }
         paint();
         // the pill grows with it: the row draws it, so it's drawn again as the tab grows
         if (!live) {
@@ -141,7 +192,7 @@ final class TabStrip extends LinearLayout {
             return;
         }
         float s = gained ? GROW : 1f;
-        boolean pop = gained && !Ui.light;
+        boolean pop = gained && !Ui.light && !Ui.reduceMotion;
         v.animate().scaleX(s).scaleY(s).setStartDelay(0)
                 .setDuration(pop ? Ui.CTRL_POP : gained ? Ui.CTRL_SCALE_IN : Ui.CTRL_SCALE_OUT)
                 .setInterpolator(pop ? Ui.CTRL_POP_CURVE : gained ? Ui.EASE_DECEL : Ui.EASE_STANDARD)
@@ -163,6 +214,17 @@ final class TabStrip extends LinearLayout {
     /** The pill's tab was relabelled and hasn't been laid out since: the one listener waiting on that. */
     private View relaidOn;
     private OnLayoutChangeListener relaid;
+    private View pendingGlideOn;
+    private OnLayoutChangeListener pendingGlide;
+
+    private void clearLayoutListeners() {
+        if (relaid != null && relaidOn != null) relaidOn.removeOnLayoutChangeListener(relaid);
+        relaid = null;
+        relaidOn = null;
+        if (pendingGlide != null && pendingGlideOn != null) pendingGlideOn.removeOnLayoutChangeListener(pendingGlide);
+        pendingGlide = null;
+        pendingGlideOn = null;
+    }
 
     /** Tab {@code k} reads {@code text} from now on; the pill follows the tabs to where they sit once that's laid out. */
     void relabel(int k, CharSequence text) {
@@ -229,7 +291,7 @@ final class TabStrip extends LinearLayout {
             litAnim.cancel();
             litFrom = litFrac;
             litTo = onTabs ? 1f : 0f;
-            if (!live || Ui.light) {
+            if (!live || Ui.light || Ui.reduceMotion) {
                 litFrac = litTo;
             } else {
                 litAnim.setDuration(onTabs ? Ui.CTRL_HILITE_IN : Ui.CTRL_HILITE_OUT);
@@ -241,14 +303,25 @@ final class TabStrip extends LinearLayout {
         invalidate();
     }
 
+    private int pillColor() {
+        if (Ui.highContrast) return Ui.mix(0x4DFFFFFF, 0xFFFFFFFF, litFrac);
+        int base = !Ui.light && Ui.ambientTint != 0 ? Ui.mix(0xFFFFFFFF, Ui.ambientTint | 0xFF000000, 0.14f) : 0xFFFFFFFF;
+        return Ui.mix(Ui.withAlpha(base, 0x2E), Ui.withAlpha(base, 0xF7), litFrac);
+    }
+
     private void paintColors() {
-        paint.setColor(Ui.mix(0x2EFFFFFF, 0xF7FFFFFF, litFrac));
+        if (lastHighContrast != Ui.highContrast) setDocked(dockFrac < 0f ? 0f : dockFrac);
+        paint.setColor(pillColor());
         boolean onTabs = focused() >= 0;
-        int chosenColor = Ui.mix(0xFFFFFFFF, 0xFF1C1C1E, litFrac);
+        int chosenColor = Ui.mix(0xFFFFFFFF, Pad.DARK, litFrac);
         for (int i = 0; i < tabs.size(); i++) {
             TextView t = tabs.get(i);
             boolean chosen = onTabs ? t.isFocused() : i == current;
-            t.setTextColor(chosen ? chosenColor : 0xA6FFFFFF);
+            int col = chosen ? chosenColor : overWallpaper ? 0xE6FFFFFF : 0xA6FFFFFF;
+            if (i >= lastColor.length || lastColor[i] != col) {
+                t.setTextColor(col);
+                if (i < lastColor.length) lastColor[i] = col;
+            }
         }
     }
 
@@ -284,21 +357,32 @@ final class TabStrip extends LinearLayout {
 
     /** The pill to {@code tab}'s place, gliding or there at once. */
     private void glideTo(View tab, boolean glide) {
+        if (pendingGlide != null && pendingGlideOn != null) {
+            pendingGlideOn.removeOnLayoutChangeListener(pendingGlide);
+            pendingGlide = null;
+            pendingGlideOn = null;
+        }
         if (tab.getWidth() == 0) {
             // not laid out yet (the screen's first frame): once it is
-            tab.addOnLayoutChangeListener(new OnLayoutChangeListener() {
+            pendingGlideOn = tab;
+            pendingGlide = new OnLayoutChangeListener() {
                 @Override
                 public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
                     v.removeOnLayoutChangeListener(this);
+                    if (pendingGlide == this) {
+                        pendingGlide = null;
+                        pendingGlideOn = null;
+                    }
                     glideTo(v, false);
                 }
-            });
+            };
+            tab.addOnLayoutChangeListener(pendingGlide);
             return;
         }
         on = tab;
         top = tab.getTop();
         bottom = tab.getBottom();
-        if (glide && right.value() > left.value()) {
+        if (glide && !Ui.reduceMotion && right.value() > left.value()) {
             boolean toLeft = tab.getLeft() < left.target();
             if (toLeft != leftLeads) {
                 // turning round: the other edge leads now, each keeping its speed
@@ -316,6 +400,19 @@ final class TabStrip extends LinearLayout {
     }
 
     @Override
+    protected void onDetachedFromWindow() {
+        left.stop();
+        right.stop();
+        litAnim.cancel();
+        removeCallbacks(pick);
+        removeCallbacks(held);
+        clearLayoutListeners();
+        for (int i = 0; i < tabs.size(); i++) tabs.get(i).animate().cancel();
+        armed = false;
+        super.onDetachedFromWindow();
+    }
+
+    @Override
     protected void onDraw(Canvas c) {
         float l = left.value(), rt = right.value();
         if (rt <= l) return;
@@ -324,9 +421,18 @@ final class TabStrip extends LinearLayout {
         float s = on != null ? on.getScaleX() : 1f;
         if (s != 1f) r.inset(-(rt - l) * (s - 1f) / 2f, -(bottom - top) * (s - 1f) / 2f);
         float rad = r.height() / 2f;
+        paint.setColor(pillColor());
         c.drawRoundRect(r, rad, rad, paint);
-        if (litFrac > 0.02f) {
-            rim.setColor(Ui.alpha(0x52FFFFFF, litFrac));
+        if (Ui.highContrast) {
+            rim.setStrokeWidth(Math.max(2f, Ui.dpf(1.5f)));
+            rim.setColor(Ui.mix(0x99FFFFFF, 0xFFFFFFFF, litFrac));
+            float inset = rim.getStrokeWidth() / 2f;
+            r.inset(inset, inset);
+            c.drawRoundRect(r, rad, rad, rim);
+        } else if (litFrac > 0.02f) {
+            rim.setStrokeWidth(Math.max(1f, Ui.dpf(0.75f)));
+            int rimBase = !Ui.light && Ui.ambientTint != 0 ? Ui.mix(0xFFFFFFFF, Ui.ambientTint | 0xFF000000, 0.14f) : 0xFFFFFFFF;
+            rim.setColor(Ui.alpha(Ui.withAlpha(rimBase, 0x52), litFrac));
             float inset = rim.getStrokeWidth() / 2f;
             r.inset(inset, inset);
             c.drawRoundRect(r, rad, rad, rim);

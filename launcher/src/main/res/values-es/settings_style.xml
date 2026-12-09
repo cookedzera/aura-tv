@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_style_remote_hint">Pulsa Izquierda, Derecha u OK para cambiar de estilo.</string>
+</resources>

@@ -18,6 +18,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Category rows: home as labelled rows (Favorites, Movies &amp; TV, Music, Games, News, All apps)
@@ -47,21 +48,52 @@ final class Categories {
             this.name = name;
             this.auto = auto;
         }
+
+        Cat copy() {
+            Cat c = new Cat(id, name, auto);
+            c.add.addAll(add);
+            c.remove.addAll(remove);
+            c.sort = sort;
+            c.hidden = hidden;
+            return c;
+        }
+    }
+
+    private static final Object CACHE_LOCK = new Object();
+    private static String cachedProfile;
+    private static String cachedRaw;
+    private static List<Cat> cachedParsed;
+
+    private static List<Cat> copyOf(List<Cat> src) {
+        List<Cat> out = new ArrayList<>(src.size());
+        for (Cat k : src) out.add(k.copy());
+        return out;
     }
 
     private Categories() { }
 
     /** The rows in home's order; made the first time with the smart set. */
     static List<Cat> all(Context c) {
+        String profile = Profiles.file(c);
         String saved = Prefs.of(c).getString(KEY, null);
-        if (saved != null) {
-            try {
-                return parse(new JSONArray(saved));
-            } catch (JSONException ignored) {
-                // unreadable: the smart set again, rather than no rows at all
+        if (saved == null) return defaults();
+        synchronized (CACHE_LOCK) {
+            if (profile.equals(cachedProfile) && saved.equals(cachedRaw) && cachedParsed != null) {
+                return copyOf(cachedParsed);
             }
         }
-        return defaults();
+        try {
+            List<Cat> parsed = parse(new JSONArray(saved));
+            synchronized (CACHE_LOCK) {
+                cachedProfile = profile;
+                cachedRaw = saved;
+                cachedParsed = copyOf(parsed);
+            }
+            return parsed;
+        } catch (JSONException ignored) {
+            // unreadable: the smart set again, rather than no rows at all
+            return defaults();
+        }
     }
 
     static List<Cat> defaults() {
@@ -90,6 +122,11 @@ final class Categories {
             return;
         }
         Prefs.of(c).edit().putString(KEY, a.toString()).apply();
+        synchronized (CACHE_LOCK) {
+            cachedProfile = null;
+            cachedRaw = null;
+            cachedParsed = null;
+        }
     }
 
     static List<Cat> parse(JSONArray a) throws JSONException {
@@ -172,27 +209,26 @@ final class Categories {
         }
     }
 
-    private static final Map<String, String> labels = new HashMap<>();
+    private static final ConcurrentHashMap<String, String> labels = new ConcurrentHashMap<>();
 
     /**
      * Off the main thread, as the apps are read: their names and kinds go into the caches, so
      * laying out the rows (on the main thread) never has to ask Android for them one by one.
      */
     static void warm(Context c, List<AppRepo.App> apps) {
-        synchronized (Categories.class) {
-            // each reading's names replace the last one's: the TV's language may have changed in between
-            for (AppRepo.App a : apps) if (a.label != null) labels.put(a.pkg, a.label);
-        }
+        // each reading's names replace the last one's: the TV's language may have changed in between
+        for (AppRepo.App a : apps) if (a.pkg != null && a.label != null) labels.put(a.pkg, a.label);
         for (AppRepo.App a : apps) kind(c, a.pkg);
     }
 
     /** An app's name, asked of Android once (A to Z sorts on every rebuild of home). */
-    private static synchronized String label(PackageManager pm, String pkg) {
+    private static String label(PackageManager pm, String pkg) {
+        if (pkg == null) return "";
         String l = labels.get(pkg);
         if (l != null) return l;
         try {
             l = String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
-        } catch (PackageManager.NameNotFoundException e) {
+        } catch (PackageManager.NameNotFoundException | RuntimeException e) {
             l = pkg;
         }
         labels.put(pkg, l);
@@ -225,10 +261,11 @@ final class Categories {
         }
     }
 
-    private static final Map<String, String> kinds = new HashMap<>();
+    private static final ConcurrentHashMap<String, String> kinds = new ConcurrentHashMap<>();
 
     /** video, music, games, news, or "" when the app says nothing and isn't a known one. */
-    static synchronized String kind(Context c, String pkg) {
+    static String kind(Context c, String pkg) {
+        if (pkg == null) return "";
         String k = kinds.get(pkg);
         if (k != null) return k;
         k = KNOWN.containsKey(pkg) ? KNOWN.get(pkg) : "";
@@ -253,7 +290,8 @@ final class Categories {
     }
 
     /** An app was installed, updated or removed: what it is gets read again. */
-    static synchronized void forget(String pkg) {
+    static void forget(String pkg) {
+        if (pkg == null) return;
         kinds.remove(pkg);
         labels.remove(pkg);
     }

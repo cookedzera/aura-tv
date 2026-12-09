@@ -18,6 +18,7 @@ import android.graphics.RectF;
 import android.graphics.Shader;
 import android.os.SystemClock;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
@@ -73,6 +74,7 @@ final class Card extends View {
      * tinted with the app's colour, and its art (a lifted logo) is laid on top.
      */
     Backdrop glass;
+    private boolean lightHomeGlass;
     /** Runs on every frame the card rises, settles or is pressed: a cell's name rides the tile's growth. */
     Runnable moved;
     /** Its focus shadow is one of {@link FocusLayer}'s shared views (LOW), so it draws none of its own. */
@@ -85,9 +87,11 @@ final class Card extends View {
     private final Paint blur = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG), pane = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] loc = new int[2];
     private int paneKey = -1;
+    private int cardPaneGen = -1;
 
     private Tiles.Painter painter;
-    private final float radius;
+    private final float radius, ringStrokeDp;
+    private int lastRingKey, lastRimKey;
     private final RectF rect = new RectF();
     private final Paint art = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -96,6 +100,8 @@ final class Card extends View {
     private final Paint shade = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint plain = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mark = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint markHalo = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final android.view.animation.LinearInterpolator LINEAR = new android.view.animation.LinearInterpolator();
     private final Paint glint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Matrix glintMatrix = new Matrix(), artMatrix = new Matrix(), spotMatrix = new Matrix();
     private final Paint spot = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -104,14 +110,16 @@ final class Card extends View {
     private LinearGradient glintShader;
     private Bitmap bitmap, reflection, liftShadow;
     private Bitmap restBaked, bakedArt, bakedGlass;
+    /** Draws into {@link #restBaked}; kept with it, so a re-bake makes no new objects. */
+    private Canvas bakeCanvas;
     private int bakedW, bakedH, bakedX = Integer.MIN_VALUE, bakedY = Integer.MIN_VALUE;
-    private boolean bakedBadge, bakedTvos;
+    private boolean bakedBadge, bakedTvos, bakedHc;
     static boolean gridMoving;
     private final Paint shadowPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Matrix shadowMatrix = new Matrix();
     private float focus, dim, glintPos = -1f, artAlpha = 1f;
     private ValueAnimator focusAnim, glintAnim, tween, pressAnim, artFade;
-    private boolean longFired;
+    private boolean longFired, pressedDown, artParallaxApplied, hovered;
 
     /** A poster or a show to continue rather than an app: x1.10, easing in and letting go slowly. */
     private boolean content;
@@ -133,7 +141,10 @@ final class Card extends View {
     /** An app tile's rim and shadow light up over this as it rises; a logo that lands late fades in as long. */
     private static final int LIGHT_IN = 150;
     /** The glass's colour filter at 65 strengths of focus, shared by every card: none is made as a card lights. */
-    private static final ColorMatrixColorFilter[] PANES = new ColorMatrixColorFilter[65];
+    private static final int PANE_STEPS = 65;
+    private static final ColorMatrixColorFilter[] PANES = new ColorMatrixColorFilter[PANE_STEPS * 2];
+    private static int panesTint = -1, panesGen;
+    private static boolean panesLight, panesHc;
     /** It let its picture go ({@link #release}), or shows another tile's until its own lands ({@link #standIn}). */
     private boolean released, stale;
     /** No room for its picture last time, and when: its colour for {@link #STARVED_MS}, then it's painted again. */
@@ -153,6 +164,7 @@ final class Card extends View {
         this.color = color;
         this.radius = Ui.dpf(radiusDp);
         setFocusable(true);
+        setClickable(true);
         setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View v, Outline o) {
@@ -169,12 +181,13 @@ final class Card extends View {
         rim.setStyle(Paint.Style.STROKE);
         rim.setStrokeWidth(Math.max(1f, Ui.dpf(0.75f)));
         rim.setColor(0xFFFFFFFF);
+        ringStrokeDp = radiusDp > 12 ? 2.2f : 1.8f;
         ring.setStyle(Paint.Style.STROKE);
-        ring.setStrokeWidth(Ui.dpf(radiusDp > 12 ? 2.2f : 1.8f));
+        ring.setStrokeWidth(Ui.dpf(ringStrokeDp));
         shade.setColor(0xFF000000);
         plain.setColor(Ui.mix(color, 0xFF000000, 0.55f));
         mark.setColor(0xFFFFFFFF);
-        mark.setShadowLayer(Ui.dpf(3), 0, Ui.dpf(1), 0x99000000);
+        markHalo.setColor(0x66000000);
     }
 
     /** Marks a content card (a poster, a show to continue): it rises to x1.10 and eases in and out like one. */
@@ -242,9 +255,8 @@ final class Card extends View {
             liftShadow = lift ? Ui.shadow(w, h, radius) : null;
         }
         // a hairline all the way round the pane, brightest where the light falls on the top edge
-        rim.setShader(new LinearGradient(0, 0, w * 0.35f, h,
-                new int[]{0x8CFFFDF9, 0x3DFFFDF9, 0x2EFFFFFF}, new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
-        ring.setShader(new LinearGradient(0, 0, 0, h, Ui.RING_TOP, Ui.RING_BOTTOM, Shader.TileMode.CLAMP));
+        syncRim(w, h);
+        syncRing(h);
         sheen.setShader(new LinearGradient(0, 0, w * 0.55f, h, 0x38FFFDF9, 0x00FFFFFF, Shader.TileMode.CLAMP));
         glintShader = new LinearGradient(0, 0, w * 0.42f, h, new int[]{0x00FFFFFF, 0x66FFFFFF, 0x00FFFFFF},
                 new float[]{0.4f, 0.5f, 0.6f}, Shader.TileMode.CLAMP);
@@ -297,6 +309,7 @@ final class Card extends View {
             bs.setLocalMatrix(up);
         }
         art.setShader(bs);
+        artParallaxApplied = false;
     }
 
     /** The picture fading in over the card's colour in 150 ms, a redraw a frame for that long only. */
@@ -322,15 +335,59 @@ final class Card extends View {
     private void noRoom() {
         bitmap = null;
         art.setShader(null);
+        artParallaxApplied = false;
         dropRestBaked();
         Continue.trim();
         Tiles.trim();
         account();
     }
 
+    /** Updates the glass/card perimeter hairline lazily when size, contrast, or wallpaper tint changes. */
+    private void syncRim(int w, int h) {
+        if (w <= 0 || h <= 0) return;
+        int top = Ui.edgeTop(), mid = Ui.edgeMid(), bot = Ui.edgeBot();
+        boolean hc = Ui.highContrast;
+        if (lightHomeGlass && !hc) {
+            top = 0x85FFFFFF;
+            mid = 0x47FFFFFF;
+            // A darker lower rim still separates the tile from bright water, skies and snow.
+            bot = 0x640A0E16;
+        }
+        int key = 17;
+        key = 31 * key + w;
+        key = 31 * key + h;
+        key = 31 * key + top;
+        key = 31 * key + mid;
+        key = 31 * key + bot;
+        key = 31 * key + (hc ? 1 : 0);
+        if (key == 0) key = 1;
+        if (key == lastRimKey) return;
+        lastRimKey = key;
+        rim.setStrokeWidth(hc ? Math.max(2f, Ui.dpf(1.5f)) : Math.max(1f, Ui.dpf(0.75f)));
+        rim.setShader(new LinearGradient(0, 0, w * 0.35f, h,
+                new int[]{top, mid, bot}, new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
+    }
+
+    /** Updates the focus ring gradient and stroke width lazily when size, contrast, or wallpaper tint changes. */
+    private void syncRing(int h) {
+        if (h <= 0) return;
+        int top = Ui.ringTop(), bot = Ui.ringBottom();
+        boolean hc = Ui.highContrast;
+        int key = 17;
+        key = 31 * key + h;
+        key = 31 * key + top;
+        key = 31 * key + bot;
+        key = 31 * key + (hc ? 1 : 0);
+        if (key == 0) key = 1;
+        if (key == lastRingKey) return;
+        lastRingKey = key;
+        ring.setStrokeWidth(Ui.dpf(hc ? ringStrokeDp + 1.0f : ringStrokeDp));
+        ring.setShader(new LinearGradient(0, 0, 0, h, top, bot, Shader.TileMode.CLAMP));
+    }
+
     /** A band of light sweeps once across the card, like a reflection catching glass. */
     void glint() {
-        if (glintShader == null || (glintAnim != null && glintAnim.isRunning())) return;
+        if (Ui.reduceMotion || glintShader == null || (glintAnim != null && glintAnim.isRunning())) return;
         glintAnim = ValueAnimator.ofFloat(0f, 1f);
         glintAnim.setDuration(1150);
         glintAnim.setInterpolator(Ui.SOFT);
@@ -387,10 +444,18 @@ final class Card extends View {
         // not come back half lit or half grown
         stopRise();
         if (pressAnim != null) pressAnim.cancel();
-        if (focusAnim != null && focusAnim.isStarted()) focusAnim.end();
-        if (glintAnim != null) glintAnim.end();
+        if (focusAnim != null) focusAnim.cancel();
+        focus = 0f;
+        if (glintAnim != null) {
+            glintAnim.cancel();
+            glintPos = -1f;
+        }
         if (artFade != null && artFade.isStarted()) artFade.end();
         animate().cancel();
+        removeCallbacks(hold);
+        pressedDown = false;
+        longFired = false;
+        hovered = false;
         risen = riseFrom = riseTo = 0f;
         tx0 = ty0 = tx1 = ty1 = 0f;
         pressed = 1f;
@@ -491,6 +556,7 @@ final class Card extends View {
         stale = false;
         released = true;
         art.setShader(null);
+        artParallaxApplied = false;
         if (artFade != null && artFade.isStarted()) artFade.end();
         invalidate();
         account();
@@ -550,7 +616,7 @@ final class Card extends View {
 
     /** Its pictures counted in {@link #HELD} while it's attached, and taken out as they go or it leaves. Main thread. */
     private void account() {
-        int now = attached ? bytes(bitmap) + (ready != bitmap ? bytes(ready) : 0) + bytes(reflection) : 0;
+        int now = attached ? bytes(bitmap) + (ready != bitmap ? bytes(ready) : 0) + bytes(reflection) + bytes(restBaked) : 0;
         if (now == counted) return;
         HELD.addAndGet(now - counted);
         PICTURED.addAndGet((now > 0 ? 1 : 0) - (counted > 0 ? 1 : 0));
@@ -562,14 +628,23 @@ final class Card extends View {
     }
 
     void dropRestBaked() {
-        if (restBaked != null) {
-            restBaked.recycle();
-            restBaked = null;
-        }
+        // never synchronously recycle: RenderThread may still read the previous frame's display list
+        restBaked = null;
+        bakeCanvas = null;
         bakedArt = null;
         bakedGlass = null;
         bakedW = bakedH = 0;
         bakedX = bakedY = Integer.MIN_VALUE;
+        account();
+    }
+
+    /** Changes only wallpaper-backed home tiles, including those already holding their artwork. */
+    void setLightHomeGlass(boolean lightGlass) {
+        boolean enabled = lightGlass && glass != null;
+        if (lightHomeGlass == enabled) return;
+        lightHomeGlass = enabled;
+        dropRestBaked();
+        invalidate();
     }
 
     int pooledBytes() {
@@ -585,8 +660,10 @@ final class Card extends View {
     @Override
     protected void onDraw(Canvas c) {
         int w = getWidth(), h = getHeight();
-        if (!Ui.light && restBaked != null) dropRestBaked();
-        if (Ui.light && w > 0 && h > 0 && art.getShader() != null
+        // only glass is worth baking: a plain tile's badge is two circles, cheaper drawn than kept
+        boolean needsBake = glass != null;
+        if ((!Ui.light || !needsBake) && restBaked != null) dropRestBaked();
+        if (Ui.light && needsBake && !hovered && w > 0 && h > 0 && art.getShader() != null
                 && focus == 0f && risen == 0f && pressed == 1f
                 && dim == 0f && glintPos < 0f && artAlpha == 1f
                 && getScaleX() == 1f && getScaleY() == 1f
@@ -609,19 +686,27 @@ final class Card extends View {
             }
             if (canBake) {
                 if (restBaked != null && bakedW == w && bakedH == h
-                        && bakedArt == bitmap && bakedBadge == badge && bakedTvos == tvos
+                        && bakedArt == bitmap && bakedBadge == badge && bakedTvos == tvos && bakedHc == Ui.highContrast
                         && (glass == null || (bakedGlass == curBlur && (!glass.hasImage() || (bakedX == lx && bakedY == ly))))) {
                     c.drawBitmap(restBaked, 0f, 0f, null);
                     return;
                 }
+                // the budget is for the screen's frames; a picture drawn into a bitmap (a snapshot) bakes at once
+                canBake = !c.isHardwareAccelerated() || bakeTurn(getDrawingTime());
+                if (!canBake) postInvalidateOnAnimation();
+            }
+            if (canBake) {
                 try {
-                    if (restBaked == null || restBaked.getWidth() != w || restBaked.getHeight() != h) {
-                        if (restBaked != null) restBaked.recycle();
+                    // reused while its size holds: a new full-size picture per bake (every scroll stop,
+                    // every photo change) was megabytes of garbage a minute on a small TV. Android
+                    // uploads it again whenever its pixels change, so clearing it in place is safe.
+                    if (restBaked == null || bakeCanvas == null || restBaked.getWidth() != w || restBaked.getHeight() != h) {
                         restBaked = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                        bakeCanvas = new Canvas(restBaked);
                     } else {
                         restBaked.eraseColor(0);
                     }
-                    drawCard(new Canvas(restBaked), w, h, lx, ly, glass != null);
+                    drawCard(bakeCanvas, w, h, lx, ly, glass != null);
                     if (android.os.Build.VERSION.SDK_INT >= 24) restBaked.prepareToDraw();
                     bakedW = w;
                     bakedH = h;
@@ -631,6 +716,8 @@ final class Card extends View {
                     bakedArt = bitmap;
                     bakedBadge = badge;
                     bakedTvos = tvos;
+                    bakedHc = Ui.highContrast;
+                    account();
                     c.drawBitmap(restBaked, 0f, 0f, null);
                     return;
                 } catch (OutOfMemoryError e) {
@@ -639,6 +726,20 @@ final class Card extends View {
             }
         }
         drawCard(c, w, h, 0, 0, false);
+    }
+
+    /** Bakes a frame may take: home coming back re-bakes every tile, and all at once that was a 38-frame stall. */
+    private static final int BAKES_PER_FRAME = 2;
+    private static long bakeFrame = -1;
+    private static int bakesThisFrame;
+
+    /** Whether this frame still has a bake to spare; the tiles past it draw directly and bake in the next frames. Main thread. */
+    private static boolean bakeTurn(long frame) {
+        if (frame != bakeFrame) {
+            bakeFrame = frame;
+            bakesThisFrame = 0;
+        }
+        return bakesThisFrame++ < BAKES_PER_FRAME;
     }
 
     private void drawCard(Canvas c, int w, int h, int lx, int ly, boolean haveLoc) {
@@ -651,11 +752,15 @@ final class Card extends View {
         }
         if (glass != null) {
             // neutral frosted glass, the same on every wallpaper; focused, the pane fills with light
+            boolean bright = lightHomeGlass && !Ui.highContrast;
             if (glass.hasImage()) {
                 // one slice of the shared, pre-blurred photograph with the tints folded into its filter
-                int key = Math.max(0, Math.min(64, Math.round(focus * 64)));
-                if (key != paneKey) {
+                int phase = Math.round(Ui.clamp(focus, 0f, 1f) * (PANE_STEPS - 1));
+                int key = bright ? phase + PANE_STEPS : phase;
+                int gen = syncPanesCache();
+                if (key != paneKey || cardPaneGen != gen) {
                     paneKey = key;
+                    cardPaneGen = gen;
                     blur.setColorFilter(paneFilter(key));
                 }
                 if (!haveLoc) {
@@ -665,24 +770,25 @@ final class Card extends View {
                 }
                 glass.drawBlurRound(c, rect, radius, lx, ly, blur);
             } else {
-                int smoke = Ui.withAlpha(Ui.SMOKE, Math.round(255 * (0.40f - 0.16f * focus)));
-                int frost = Ui.withAlpha(Ui.IVORY, Math.round(255 * (0.11f + 0.21f * focus)));
-                pane.setColor(Ui.over(smoke, frost));
+                pane.setColor(Ui.over(paneSmoke(focus, bright), paneFrost(focus, bright)));
                 c.drawRoundRect(rect, radius, radius, pane);
             }
         }
         float ry = getRotationY(), rx = getRotationX();
-        boolean depth = parallax && sway && focus > 0f && (ry != 0f || rx != 0f);
-        if (depth && art.getShader() != null) {
+        boolean depth = parallax && sway && !Ui.reduceMotion && focus > 0f && (ry != 0f || rx != 0f);
+        if (depth && art.getShader() != null && bitmap != null) {
             // the art sits a layer deeper than the glass: it slides against the tilt, a touch
             // enlarged so no edge shows, as an Apple TV icon's layers do
             float k = Ui.dpf(1.6f) * focus;
-            artMatrix.setScale(1.04f, 1.04f, w / 2f, h / 2f);
+            artMatrix.setScale(w / (float) bitmap.getWidth(), h / (float) bitmap.getHeight());
+            artMatrix.postScale(1.04f, 1.04f, w / 2f, h / 2f);
             artMatrix.postTranslate(-ry * k, rx * k);
             Ui.place(art, artMatrix);
-        } else if (art.getShader() != null && !artMatrix.isIdentity()) {
-            artMatrix.reset();
+            artParallaxApplied = true;
+        } else if (artParallaxApplied && art.getShader() != null && bitmap != null) {
+            artMatrix.setScale(w / (float) bitmap.getWidth(), h / (float) bitmap.getHeight());
             Ui.place(art, artMatrix);
+            artParallaxApplied = false;
         }
         if (art.getShader() != null) {
             if (artAlpha < 1f) {
@@ -699,6 +805,9 @@ final class Card extends View {
         }
         if (focus > 0f) {
             sheen.setAlpha(Math.round(255 * focus));
+            c.drawRoundRect(rect, radius, radius, sheen);
+        } else if (hovered) {
+            sheen.setAlpha(90);
             c.drawRoundRect(rect, radius, radius, sheen);
         }
         if (depth) {
@@ -720,34 +829,62 @@ final class Card extends View {
             c.drawRoundRect(rect, radius, radius, shade);
         }
         if (!tvos) {
+            syncRim(w, h);
             rim.setAlpha(Math.round((glass != null ? 255 : 110) * (1f - 0.6f * focus)));
             float i = rim.getStrokeWidth() / 2f;
             c.drawRoundRect(i, i, w - i, h - i, radius, radius, rim);
         }
-        if (focus > 0f && bezel && !tvos) {
+        if (focus > 0f && bezel && (!tvos || Ui.highContrast)) {
+            syncRing(h);
             // the ring sits just outside the art, a hair of the photo between them, like a lit bezel;
             // it settles outward into place as it lights
             float o = ring.getStrokeWidth() / 2f + Ui.dpf(1f) * (0.4f + 0.6f * focus);
             ring.setAlpha(Math.round(255 * focus));
             c.drawRoundRect(-o, -o, w + o, h + o, radius + o, radius + o, ring);
         }
-        if (badge) c.drawCircle(w - Ui.dpf(9), Ui.dpf(9), Ui.dpf(3.5f), mark);
+        if (badge) {
+            c.drawCircle(w - Ui.dpf(9), Ui.dpf(9.6f), Ui.dpf(5f), markHalo);
+            c.drawCircle(w - Ui.dpf(9), Ui.dpf(9), Ui.dpf(3.5f), mark);
+        }
+    }
+
+    private static int syncPanesCache() {
+        if (Ui.ambientTint != panesTint || Ui.light != panesLight || Ui.highContrast != panesHc) {
+            panesTint = Ui.ambientTint;
+            panesLight = Ui.light;
+            panesHc = Ui.highContrast;
+            java.util.Arrays.fill(PANES, null);
+            panesGen++;
+        }
+        return panesGen;
     }
 
     private static ColorMatrixColorFilter paneFilter(int key) {
+        syncPanesCache();
         ColorMatrixColorFilter f = PANES[key];
         if (f == null) {
-            float k = key / 64f;
-            f = Ui.glass(Ui.GLASS_SAT, Ui.withAlpha(Ui.SMOKE, Math.round(255 * (0.40f - 0.16f * k))),
-                    Ui.withAlpha(Ui.IVORY, Math.round(255 * (0.11f + 0.21f * k))));
+            boolean bright = key >= PANE_STEPS;
+            float phase = (key % PANE_STEPS) / (float) (PANE_STEPS - 1);
+            f = Ui.glass(bright ? 0.72f : Ui.GLASS_SAT, paneSmoke(phase, bright), paneFrost(phase, bright));
             PANES[key] = f;
         }
         return f;
     }
 
+    private static int paneSmoke(float focus, boolean bright) {
+        float alpha = bright ? 0.27f - 0.09f * focus : 0.44f - 0.22f * focus;
+        return Ui.withAlpha(Ui.SMOKE, Math.round(255 * alpha));
+    }
+
+    private static int paneFrost(float focus, boolean bright) {
+        float alpha = bright ? 0.15f + 0.10f * focus : 0.09f + 0.17f * focus;
+        return Ui.withAlpha(Ui.IVORY, Math.round(255 * alpha));
+    }
+
     @Override
     protected void onFocusChanged(boolean gained, int direction, Rect previous) {
         super.onFocusChanged(gained, direction, previous);
+        hovered = false;
         long now = SystemClock.uptimeMillis(), dt = now - movedAt;
         // a clock started again (a test) reads as a long rest
         if (dt < 0) dt = Long.MAX_VALUE / 4;
@@ -770,7 +907,14 @@ final class Card extends View {
             }
             sway(gained);
         }
-        if (!gained) removeCallbacks(hold);
+        if (!gained) {
+            removeCallbacks(hold);
+            if (pressedDown) {
+                pressedDown = false;
+                press(false);
+            }
+            longFired = false;
+        }
         if (focusListener != null) focusListener.onFocus(this, gained);
     }
 
@@ -821,11 +965,11 @@ final class Card extends View {
         leanY = across ? 0f : Math.signum(dy) * n;
     }
 
-    /** Rising into focus: HIGH on its spring, LOW in a short ease-out with no overshoot. */
+    /** Rising into focus: HIGH on its spring, LOW or Reduce motion in a short ease-out with no overshoot. */
     private void riseIn() {
         stopRise();
-        startMove(1f, leanX, leanY);
-        if (Ui.light) {
+        startMove(1f, Ui.reduceMotion ? 0f : leanX, Ui.reduceMotion ? 0f : leanY);
+        if (Ui.light || Ui.reduceMotion) {
             tweenRise(1f, (content ? Ui.CONTENT_FOCUS_IN : Ui.LOW_FOCUS_IN) * pace, Ui.EASE_DECEL);
             return;
         }
@@ -925,7 +1069,7 @@ final class Card extends View {
      */
     private void sway(boolean gained) {
         if (swayAnim != null) swayAnim.cancel();
-        boolean swaying = gained && sway && !Ui.light;
+        boolean swaying = gained && sway && !Ui.light && !Ui.reduceMotion;
         if (swaying) {
             setCameraDistance(Ui.density * 5200);
             // tvOS entry bank: the leading edge dips into the step
@@ -935,24 +1079,26 @@ final class Card extends View {
             else if (leanY < 0f) setRotationX(3.4f);
         }
         if (swaying || getRotationX() != 0f || getRotationY() != 0f) {
-            animate().rotationX(0f).rotationY(0f).setInterpolator(gained ? Ui.SPRING : Ui.DECEL)
+            animate().rotationX(0f).rotationY(0f).setInterpolator(gained && !Ui.reduceMotion ? Ui.SPRING : Ui.DECEL)
                     .setDuration(gained ? 460 : 240).setStartDelay(0).setUpdateListener(null).start();
         }
         if (!swaying) return;
-        swayAnim = ValueAnimator.ofFloat(0f, 1f);
-        swayAnim.setDuration(3600);
-        swayAnim.setInterpolator(new android.view.animation.LinearInterpolator());
-        swayAnim.setStartDelay(450);
-        swayAnim.addUpdateListener(a -> {
-            float f = a.getAnimatedFraction();
-            double p = f * Math.PI * 2;
-            float amp = (float) Math.sin(Math.PI * f);
-            // a little more tilt with parallax on, so the layers can be seen moving
-            float more = parallax ? 1.5f : 1f;
-            setRotationY(amp * 2.4f * more * (float) Math.sin(p));
-            setRotationX(amp * 1.6f * more * (float) Math.sin(2 * p + 0.8));
-            if (parallax) invalidate();
-        });
+        if (swayAnim == null) {
+            swayAnim = ValueAnimator.ofFloat(0f, 1f);
+            swayAnim.setDuration(3600);
+            swayAnim.setInterpolator(LINEAR);
+            swayAnim.setStartDelay(460);
+            swayAnim.addUpdateListener(a -> {
+                float f = a.getAnimatedFraction();
+                double p = f * Math.PI * 2;
+                float amp = (float) Math.sin(Math.PI * f);
+                // a little more tilt with parallax on, so the layers can be seen moving
+                float more = parallax ? 1.5f : 1f;
+                setRotationY(amp * 2.4f * more * (float) Math.sin(p));
+                setRotationX(amp * 1.6f * more * (float) Math.sin(2 * p + 0.8));
+                if (parallax) invalidate();
+            });
+        }
         swayAnim.start();
     }
 
@@ -963,6 +1109,7 @@ final class Card extends View {
     private final Runnable hold = () -> {
         if (onLongClick == null || !isFocused()) return;
         longFired = true;
+        pressedDown = false;
         press(false);
         onLongClick.run();
     };
@@ -971,6 +1118,7 @@ final class Card extends View {
     public boolean onKeyDown(int code, KeyEvent e) {
         if (Pad.isConfirm(code)) {
             if (e.getRepeatCount() == 0) {
+                pressedDown = true;
                 longFired = false;
                 press(true);
                 removeCallbacks(hold);
@@ -988,12 +1136,64 @@ final class Card extends View {
     public boolean onKeyUp(int code, KeyEvent e) {
         if (Pad.isConfirm(code)) {
             removeCallbacks(hold);
-            if (!longFired) press(false);
-            if (!longFired && !e.isCanceled() && onClick != null) onClick.run();
+            boolean wasPressed = pressedDown;
+            pressedDown = false;
+            if (!longFired && wasPressed) press(false);
+            if (wasPressed && !longFired && !e.isCanceled() && onClick != null) onClick.run();
             longFired = false;
             return true;
         }
         return super.onKeyUp(code, e);
+    }
+
+    @Override
+    public boolean performClick() {
+        super.performClick();
+        if (onClick != null) {
+            onClick.run();
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean performLongClick() {
+        if (onLongClick != null) {
+            onLongClick.run();
+            return true;
+        }
+        return super.performLongClick();
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        if (!isEnabled()) return super.onTouchEvent(e);
+        int act = e.getActionMasked();
+        if (act == MotionEvent.ACTION_DOWN) {
+            setLongClickable(onLongClick != null);
+            press(true);
+        } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+            press(false);
+        }
+        return super.onTouchEvent(e);
+    }
+
+    @Override
+    public boolean onHoverEvent(MotionEvent e) {
+        if (!isEnabled()) return super.onHoverEvent(e);
+        int act = e.getActionMasked();
+        if (act == MotionEvent.ACTION_HOVER_ENTER) {
+            if (!hovered) {
+                hovered = true;
+                if (!isFocused() && focus == 0f) invalidate();
+            }
+        } else if (act == MotionEvent.ACTION_HOVER_EXIT) {
+            if (hovered) {
+                hovered = false;
+                if (!isFocused() && focus == 0f) invalidate();
+            }
+        }
+        return super.onHoverEvent(e);
     }
 
     /** OK held down sinks the card to 0.95 of its focused size in 100 ms; let go, it comes back in 250 ms. */

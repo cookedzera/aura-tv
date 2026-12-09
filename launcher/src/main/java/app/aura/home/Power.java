@@ -33,13 +33,33 @@ final class Power {
     }
 
     private static boolean admin(Context c) {
-        DevicePolicyManager dpm = Compat.svc(c, DevicePolicyManager.class);
-        return dpm != null && dpm.isAdminActive(new ComponentName(c, SleepAdmin.class));
+        try {
+            DevicePolicyManager dpm = Compat.svc(c, DevicePolicyManager.class);
+            return dpm != null && dpm.isAdminActive(new ComponentName(c, SleepAdmin.class));
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     /** Whether Aura can put the TV to standby at all: without a way, a sleep timer would only fade the sound. */
     static boolean canSleep(Context c) {
         return admin(c) || android.os.Build.VERSION.SDK_INT >= 28 && HomeKeys.live || Adb.on(c);
+    }
+
+    /** How often a dark "Screen off" screen checks whether the sound is still playing. */
+    static final long QUIET_CHECK_MS = 30_000;
+
+    /**
+     * Screen off with the sound on: the TV is kept awake only while something plays, so once the
+     * music ends (or is paused) its own sleep timer turns it off as usual.
+     */
+    static void holdWhilePlaying(android.app.Activity a) {
+        MediaWatch.Playing p = MediaWatch.now(a);
+        try {
+            if (p != null && p.playing) a.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else a.getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } catch (RuntimeException ignored) {
+        }
     }
 
     static boolean screenOff(Context c) {
@@ -53,9 +73,15 @@ final class Power {
      */
     static boolean screenOff(Context c, Runnable then) {
         if (admin(c)) {
-            Compat.svc(c, DevicePolicyManager.class).lockNow();
-            if (then != null) then.run();
-            return true;
+            try {
+                DevicePolicyManager dpm = Compat.svc(c, DevicePolicyManager.class);
+                if (dpm != null) {
+                    dpm.lockNow();
+                    if (then != null) then.run();
+                    return true;
+                }
+            } catch (RuntimeException ignored) {
+            }
         }
         if (HomeKeys.sleep()) {
             if (then != null) then.run();
@@ -66,8 +92,9 @@ final class Power {
         final Context app = c.getApplicationContext();
         new SafeThread(() -> {
             java.util.List<String> out = Adb.run(app, "input keyevent 223");
-            if (then == null || out == null || out.isEmpty() || out.get(0).contains("Exception") || out.get(0).contains("Error")) return;
-            new android.os.Handler(android.os.Looper.getMainLooper()).post(then);
+            if (then == null) return;
+            boolean ok = out != null && !out.isEmpty() && !out.get(0).contains("Exception") && !out.get(0).contains("Error");
+            if (ok) new android.os.Handler(android.os.Looper.getMainLooper()).post(then);
         }, "standby").start();
         return true;
     }
@@ -80,10 +107,17 @@ final class Power {
     static void schedule(Context c, String action, int step, long at) {
         AlarmManager am = Compat.svc(c, AlarmManager.class);
         if (am == null) return;
+        PendingIntent pi = intent(c, action, step);
         try {
             // Doze, and the alarm that pierces it, arrived in Android 6
-            if (android.os.Build.VERSION.SDK_INT >= 23) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, intent(c, action, step));
-            else am.setExact(AlarmManager.RTC_WAKEUP, at, intent(c, action, step));
+            if (android.os.Build.VERSION.SDK_INT >= 23) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+            else am.setExact(AlarmManager.RTC_WAKEUP, at, pi);
+        } catch (SecurityException e) {
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 23) am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+                else am.set(AlarmManager.RTC_WAKEUP, at, pi);
+            } catch (RuntimeException ignored) {
+            }
         } catch (RuntimeException ignored) {
         }
     }
@@ -116,7 +150,11 @@ final class Power {
         return prefs(c).getBoolean("sleepEnd", false) && prefs(c).contains("sleepAt");
     }
 
+    /** The longest sleep timer: a day. */
+    static final int MAX_SLEEP_MIN = 1440;
+
     static void setSleep(Context c, int minutes) {
+        minutes = Math.min(minutes, MAX_SLEEP_MIN);
         prefs(c).edit().remove("sleepEnd").apply();
         AlarmManager am = Compat.svc(c, AlarmManager.class);
         if (am != null) {
@@ -232,7 +270,7 @@ final class Power {
             postSleepNotification(c, c.getString(R.string.sleep_timer),
                     c.getString(R.string.tv_will_fade_out_and_sleep, Words.minutes(1)), true, FADE_MS);
         }
-        if (am.isVolumeFixed()) {
+        if (am == null || am.isVolumeFixed()) {
             long at = p.getLong("sleepAt", 0);
             if (at > System.currentTimeMillis() + 1_000) schedule(c, SLEEP, 0, at);
             else sleepNow(c);
@@ -252,7 +290,7 @@ final class Power {
         int to = Math.round(start * left * left);
         try {
             am.setStreamVolume(AudioManager.STREAM_MUSIC, to, 0);
-        } catch (SecurityException ignored) {
+        } catch (RuntimeException ignored) {
         }
         p.edit().putInt("sleepSet", to).apply();
         long next = System.currentTimeMillis() + FADE_MS / FADE_STEPS;
@@ -261,6 +299,10 @@ final class Power {
     }
 
     static void sleepNow(Context c) {
+        sleepNow(c, null);
+    }
+
+    static void sleepNow(Context c, Runnable done) {
         cancelSleepNotification(c);
         prefs(c).edit().remove("sleepAt").remove("sleepEnd").apply();
         cachedSleepAt = 0;
@@ -268,7 +310,38 @@ final class Power {
         // nothing switched it off, the sound stays faded rather than coming back loud in the night:
         // it's put back when Aura is next on screen
         final Context app = c.getApplicationContext();
-        screenOff(c, () -> schedule(app, RESTORE, 0, System.currentTimeMillis() + 4_000));
+        if (admin(c)) {
+            try {
+                DevicePolicyManager dpm = Compat.svc(c, DevicePolicyManager.class);
+                if (dpm != null) {
+                    dpm.lockNow();
+                    schedule(app, RESTORE, 0, System.currentTimeMillis() + 4_000);
+                    if (done != null) done.run();
+                    return;
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+        if (HomeKeys.sleep()) {
+            schedule(app, RESTORE, 0, System.currentTimeMillis() + 4_000);
+            if (done != null) done.run();
+            return;
+        }
+        if (!Adb.on(c)) {
+            if (done != null) done.run();
+            return;
+        }
+        new SafeThread(() -> {
+            try {
+                java.util.List<String> out = Adb.run(app, "input keyevent 223");
+                if (out != null && !out.isEmpty() && !out.get(0).contains("Exception") && !out.get(0).contains("Error")) {
+                    new android.os.Handler(android.os.Looper.getMainLooper())
+                            .post(() -> schedule(app, RESTORE, 0, System.currentTimeMillis() + 4_000));
+                }
+            } finally {
+                if (done != null) done.run();
+            }
+        }, "standby").start();
     }
 
     /** A fade that ended without standby left the volume low: back to normal now someone's here. */
@@ -283,7 +356,7 @@ final class Power {
         try {
             AudioManager am = Compat.svc(c, AudioManager.class);
             if (am != null) am.setStreamVolume(AudioManager.STREAM_MUSIC, p.getInt("sleepVol", 0), 0);
-        } catch (SecurityException ignored) {
+        } catch (RuntimeException ignored) {
         }
         p.edit().remove("sleepVol").remove("sleepSet").apply();
     }

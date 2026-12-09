@@ -41,20 +41,30 @@ class GlassFrame extends FrameLayout {
     private final Paint blurPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint edge = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint outerEdge = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shine = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint depth = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF box = new RectF();
     private final int[] loc = new int[2];
     private int tintKey, frostKey = -1;
+    private int lastEdgeKey;
+    private final float baseDarkness;
+    private float baseFrost = -1f;
+    private boolean lightSurface;
 
     GlassFrame(Context c, Backdrop backdrop, float radiusDp, float darkness) {
         super(c);
         this.backdrop = backdrop;
         this.radius = Ui.dpf(radiusDp);
         this.darkness = darkness;
+        this.baseDarkness = darkness;
         saturation = radiusDp > 0 ? Ui.GLASS_SAT : 0.85f;
         setWillNotDraw(false);
         edge.setStyle(Paint.Style.STROKE);
         edge.setStrokeWidth(Math.max(1f, Ui.dpf(0.75f)));
+        outerEdge.setStyle(Paint.Style.STROKE);
+        outerEdge.setColor(0x38000000);
+        outerEdge.setStrokeWidth(Ui.hair());
         setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View v, Outline o) {
@@ -73,6 +83,23 @@ class GlassFrame extends FrameLayout {
     void setClipContent(boolean clip) {
         setClipToOutline(clip);
         setClipChildren(clip);
+    }
+
+    /** Shifts home chrome smoothly between dark smoked glass and lighter frosted glass. */
+    void setLightSurface(boolean light) {
+        if (baseFrost < 0f) baseFrost = frost;
+        if (lightSurface == light) return;
+        lightSurface = light;
+        if (light) {
+            darkness = Math.min(baseDarkness, 0.24f);
+            frost = Math.max(baseFrost, 0.22f);
+        } else {
+            darkness = baseDarkness;
+            frost = baseFrost;
+        }
+        tintKey = 0;
+        frostKey = -1;
+        invalidate();
     }
 
     /**
@@ -96,14 +123,37 @@ class GlassFrame extends FrameLayout {
         super.onDetachedFromWindow();
     }
 
+    private int edgeKey(int w, int h) {
+        int key = 17;
+        key = 31 * key + w;
+        key = 31 * key + h;
+        key = 31 * key + (Ui.highContrast ? 1 : 0);
+        key = 31 * key + (Ui.light ? 0 : Ui.ambientTint);
+        return key == 0 ? 1 : key;
+    }
+
+    private void syncEdge(int w, int h) {
+        if (w <= 0 || h <= 0) return;
+        int key = edgeKey(w, h);
+        if (key == lastEdgeKey) return;
+        lastEdgeKey = key;
+        edge.setStrokeWidth(Ui.highContrast ? Math.max(2f, Ui.dpf(1.5f)) : Math.max(1f, Ui.dpf(0.75f)));
+        // a hairline all the way round, brightest where the light falls on the top edge
+        edge.setShader(new LinearGradient(0, 0, w * 0.35f, h,
+                new int[]{Ui.edgeTop(), Ui.edgeMid(), Ui.edgeBot()}, new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
+    }
+
     @Override
     protected void onSizeChanged(int w, int h, int ow, int oh) {
         super.onSizeChanged(w, h, ow, oh);
         box.set(0, 0, w, h);
-        // a hairline all the way round, brightest where the light falls on the top edge
-        edge.setShader(new LinearGradient(0, 0, w * 0.35f, h,
-                new int[]{0x8CFFFDF9, 0x3DFFFDF9, 0x2EFFFFFF}, new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
-        if (sheen && !Ui.light) shine.setShader(new LinearGradient(0, 0, 0, h * 0.5f, 0x1CFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+        syncEdge(w, h);
+        if (sheen && h > 0) shine.setShader(new LinearGradient(0, 0, 0, h * 0.5f, 0x1CFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+        if (radius > 0f && h > 0) {
+            depth.setShader(new LinearGradient(0, 0, 0, h,
+                    new int[]{0x1CFFFFFF, 0x06FFFFFF, 0x00000000, 0x22000000},
+                    new float[]{0f, 0.24f, 0.65f, 1f}, Shader.TileMode.CLAMP));
+        }
     }
 
     @Override
@@ -117,13 +167,16 @@ class GlassFrame extends FrameLayout {
                 fill.setColor(col);
                 c.drawRoundRect(box, radius, radius, fill);
             }
-            if (sheen && !Ui.light && highlight < 1f) {
+            if (sheen && !Ui.light && highlight < 1f && getHeight() > 0) {
+                if (shine.getShader() == null) {
+                    shine.setShader(new LinearGradient(0, 0, 0, getHeight() * 0.5f, 0x1CFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+                }
                 shine.setAlpha(Math.round(255 * (1f - highlight)));
                 c.drawRoundRect(box, radius, radius, shine);
             }
             return;
         }
-        int tint = Ui.withAlpha(Ui.SMOKE, Math.round(255 * darkness));
+        int tint = Ui.glassSmoke(darkness);
         if (!backdrop.hasImage()) {
             fill.setColor(Ui.over(Ui.over(tint, frostC), hi));
             c.drawRoundRect(box, radius, radius, fill);
@@ -136,6 +189,15 @@ class GlassFrame extends FrameLayout {
         }
         getLocationInWindow(loc);
         backdrop.drawBlurRound(c, box, radius, loc[0], loc[1], blurPaint);
+        if (!Ui.light && radius > 0f && highlight < 1f && getHeight() > 0) {
+            if (depth.getShader() == null) {
+                depth.setShader(new LinearGradient(0, 0, 0, getHeight(),
+                        new int[]{0x1CFFFFFF, 0x06FFFFFF, 0x00000000, 0x22000000},
+                        new float[]{0f, 0.24f, 0.65f, 1f}, Shader.TileMode.CLAMP));
+            }
+            depth.setAlpha(Math.round(255 * (1f - highlight)));
+            c.drawRoundRect(box, radius, radius, depth);
+        }
         // the focus light as a pass of its own: folded into the filter, it made a new filter every frame of a focus change
         if (highlight > 0f) {
             fill.setColor(hi);
@@ -147,9 +209,22 @@ class GlassFrame extends FrameLayout {
     protected void dispatchDraw(Canvas c) {
         super.dispatchDraw(c);
         if (edgeLight) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            syncEdge(w, h);
             float i = edge.getStrokeWidth() / 2f;
+            float r = radius;
+            if (!Ui.light && radius > 0f) {
+                float hair = Ui.hair();
+                outerEdge.setStrokeWidth(hair);
+                outerEdge.setAlpha(Math.round(0x38 * edgeStrength * (1f - highlight * 0.7f)));
+                float o = hair / 2f;
+                c.drawRoundRect(o, o, w - o, h - o, radius, radius, outerEdge);
+                i += hair;
+                r = Math.max(0f, radius - hair);
+            }
             edge.setAlpha(Math.round(255 * edgeStrength * (1f - highlight * 0.7f)));
-            c.drawRoundRect(i, i, getWidth() - i, getHeight() - i, radius, radius, edge);
+            c.drawRoundRect(i, i, w - i, h - i, r, r, edge);
         }
     }
 
@@ -157,10 +232,10 @@ class GlassFrame extends FrameLayout {
     static Spring.Sink sheetAt(View v) {
         return p -> {
             v.setAlpha(Ui.clamp(p, 0f, 1f));
-            float s = Ui.light ? 1f : 0.94f + 0.06f * p;
+            float s = Ui.calm() ? 1f : 0.94f + 0.06f * p;
             v.setScaleX(s);
             v.setScaleY(s);
-            v.setTranslationY(Ui.light ? Ui.dpf(12) * (1f - p) : 0f);
+            v.setTranslationY(Ui.light && !Ui.reduceMotion ? Ui.dpf(12) * (1f - p) : 0f);
         };
     }
 
@@ -246,6 +321,7 @@ class GlassFrame extends FrameLayout {
         private float at, from, to;
         private boolean halting;
         private Runnable end;
+        private android.view.ViewTreeObserver.OnPreDrawListener pendingLayer;
 
         Way(View layered, Spring.Sink sink) {
             this.layered = layered;
@@ -265,7 +341,7 @@ class GlassFrame extends FrameLayout {
             halt();
             end = settled;
             layer(true);
-            if (Ui.light) {
+            if (Ui.calm()) {
                 run(1f, lowMs, Ui.EASE_DECEL);
                 return;
             }
@@ -305,10 +381,19 @@ class GlassFrame extends FrameLayout {
 
         private void halt() {
             end = null;
+            clearPendingLayer();
             halting = true;
             timed.cancel();
             halting = false;
             spring.stop();
+        }
+
+        private void clearPendingLayer() {
+            if (pendingLayer != null && layered != null) {
+                android.view.ViewTreeObserver vto = layered.getViewTreeObserver();
+                if (vto.isAlive()) vto.removeOnPreDrawListener(pendingLayer);
+            }
+            pendingLayer = null;
         }
 
         private void arrived() {
@@ -325,7 +410,26 @@ class GlassFrame extends FrameLayout {
 
         private void layer(boolean on) {
             if (layered == null) return;
-            int type = on && !Ui.light ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE;
+            clearPendingLayer();
+            if (on && !Ui.light && (layered.getWidth() <= 0 || layered.getHeight() <= 0)) {
+                android.view.ViewTreeObserver vto = layered.getViewTreeObserver();
+                if (vto.isAlive()) {
+                    pendingLayer = new android.view.ViewTreeObserver.OnPreDrawListener() {
+                        @Override
+                        public boolean onPreDraw() {
+                            clearPendingLayer();
+                            if ((spring.moving() || timed.isRunning()) && Ui.canLayer(layered)
+                                    && layered.getLayerType() != View.LAYER_TYPE_HARDWARE) {
+                                layered.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                            }
+                            return true;
+                        }
+                    };
+                    vto.addOnPreDrawListener(pendingLayer);
+                }
+                return;
+            }
+            int type = on && Ui.canLayer(layered) ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE;
             if (layered.getLayerType() != type) layered.setLayerType(type, null);
         }
     }

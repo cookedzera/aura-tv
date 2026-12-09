@@ -20,9 +20,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -66,22 +64,29 @@ final class Switcher extends FrameLayout {
     private static final int STEP_OLDER = 64, STEP_NEWER = 36;
     private static final float SHRINK = 0.07f;
     /** The deck stands a little right of centre: the slices of older apps take the left. */
-    private static final int DECK_SHIFT = 66;
+    private static final int DECK_SHIFT = 54;
     private static final int RISE = 560;
 
     private final Activity act;
     private final Host host;
     private final View veil;
     private final Deck deck;
-    private final View shadow;
+    private final ImageView shadow;
+    private Bitmap shadowBmp;
     private final LinearLayout closeAll;
     private final FrameLayout closeDisc;
+    private final GradientDrawable closeIdle, closeLit;
     private final ImageView closeIcon;
     private final TextView empty, hint, closeLabel, memText;
     private final View memFill;
+    private final Paint activeRim = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF activeRimRect = new RectF();
+    private final int touchSlop;
     private final List<AppRepo.App> apps = new ArrayList<>();
     private final List<LinearLayout> items = new ArrayList<>();
     private int at;
+    /** The card a first Up lifted (-1 none): a second Up closes its app, any other key sets it down. */
+    private int lifted = -1;
     /** On Close all rather than the cards. */
     private boolean onButton;
     private boolean busy;
@@ -99,16 +104,25 @@ final class Switcher extends FrameLayout {
 
         void reorder(int focus) {
             int n = getChildCount();
-            Integer[] idx = new Integer[n];
-            for (int i = 0; i < n; i++) idx[i] = i;
+            if (order.length != n) order = new int[n];
+            for (int i = 0; i < n; i++) order[i] = i;
             // farthest first; at the same distance the newer (right) ones go under the older
-            Arrays.sort(idx, (x, y) -> {
-                int dx = Math.abs(x - focus), dy = Math.abs(y - focus);
-                if (dx != dy) return dy - dx;
-                return x - y;
-            });
-            order = new int[n];
-            for (int i = 0; i < n; i++) order[i] = idx[i];
+            for (int i = 1; i < n; i++) {
+                int key = order[i];
+                int dk = Math.abs(key - focus);
+                int j = i - 1;
+                while (j >= 0) {
+                    int cur = order[j];
+                    int dc = Math.abs(cur - focus);
+                    if (dc < dk || (dc == dk && cur > key)) {
+                        order[j + 1] = cur;
+                        j--;
+                    } else {
+                        break;
+                    }
+                }
+                order[j + 1] = key;
+            }
             invalidate();
         }
 
@@ -127,25 +141,24 @@ final class Switcher extends FrameLayout {
         super(a);
         act = a;
         host = h;
+        touchSlop = android.view.ViewConfiguration.get(a).getScaledTouchSlop();
+        activeRim.setStyle(Paint.Style.STROKE);
+        activeRim.setStrokeWidth(Math.max(1f, Ui.dpf(1f)));
+        activeRim.setColor(0x40D8DEE9);
         setVisibility(GONE);
         setClipChildren(false);
-        // a deep night-blue room, lit a little from above, as tvOS has it: a gradient costs this GPU
-        // next to nothing, where the frosted photograph cost ~18 ms a frame and had to be uploaded
-        // again each time Aura came back from an app
+        // smoked-obsidian studio gradient: costs this GPU next to nothing
         veil = new View(a);
         GradientDrawable room = new GradientDrawable();
         room.setGradientType(GradientDrawable.RADIAL_GRADIENT);
         room.setGradientCenter(0.42f, 0.3f);
         room.setGradientRadius(Ui.dp(900));
-        room.setColors(new int[]{0xFF232B3B, 0xFF10141C, 0xFF05070A});
+        room.setColors(new int[]{0xFF1A1D24, 0xFF0D0F14, 0xFF050608});
         veil.setBackground(room);
         addView(veil, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // the focused card's shadow, always in the same place and painted once: only the band
-        // that shows below its edge (a whole card's worth hid under the card, costing the GPU a
-        // third of a screen every frame)
+        // the focused card's shadow, built lazily on first open and dropped in trim()
         shadow = new ImageView(a);
-        ((ImageView) shadow).setImageBitmap(shadowBitmap());
         LayoutParams sl = new LayoutParams(Ui.dp(CARD_W + 80), Ui.dp(SHADOW_H), Gravity.CENTER);
         sl.leftMargin = Ui.dp(DECK_SHIFT);
         // its top sits SHADOW_UNDER above the card's bottom edge (a centred view moves by half its margin)
@@ -162,6 +175,15 @@ final class Switcher extends FrameLayout {
         closeAll.setOrientation(LinearLayout.VERTICAL);
         closeAll.setGravity(Gravity.CENTER_HORIZONTAL);
         closeDisc = new FrameLayout(a);
+        closeIdle = new GradientDrawable();
+        closeIdle.setShape(GradientDrawable.OVAL);
+        closeIdle.setColor(0x29FFFFFF);
+        closeIdle.setStroke(Ui.dp(1), 0x33FFFFFF);
+        closeLit = new GradientDrawable();
+        closeLit.setShape(GradientDrawable.OVAL);
+        closeLit.setColor(0xFFFFFFFF);
+        closeDisc.setOnClickListener(v -> clearAll());
+        closeAll.setOnClickListener(v -> clearAll());
         closeIcon = new ImageView(a);
         closeIcon.setImageResource(R.drawable.ic_trash);
         closeDisc.addView(closeIcon, new FrameLayout.LayoutParams(Ui.dp(24), Ui.dp(24), Gravity.CENTER));
@@ -172,6 +194,7 @@ final class Switcher extends FrameLayout {
         cll.topMargin = Ui.dp(10);
         closeAll.addView(closeLabel, cll);
         memText = Ui.text(a, 11, Ui.medium, 0x99FFFFFF);
+        Ui.tabular(memText);
         LinearLayout.LayoutParams ml = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         ml.topMargin = Ui.dp(26);
         closeAll.addView(memText, ml);
@@ -191,14 +214,14 @@ final class Switcher extends FrameLayout {
         tl.topMargin = Ui.dp(7);
         closeAll.addView(track, tl);
         LayoutParams cal = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END | Gravity.CENTER_VERTICAL);
-        cal.rightMargin = Ui.dp(14);
+        cal.rightMargin = Ui.dp(28);
         cal.topMargin = Ui.dp(HEAD + HEAD_GAP) + Ui.dp(40);
         addView(closeAll, cal);
 
         hint = Ui.text(a, 11.5f, Ui.regular, 0x73FFFFFF);
         hint.setText(act.getString(R.string.ok_opens_on_an_app));
         LayoutParams hl = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        hl.bottomMargin = Ui.dp(10);
+        hl.bottomMargin = Ui.dp(24);
         addView(hint, hl);
 
         empty = Ui.text(a, 17, Ui.medium, 0xCCFFFFFF);
@@ -235,6 +258,17 @@ final class Switcher extends FrameLayout {
 
     /** A soft shadow the size of the focused card, blurred once in software (an alpha mask, ~0.3 MB). */
     private static final int SHADOW_H = 90, SHADOW_UNDER = 50;
+
+    /** Lazily creates the focused-card shadow bitmap on first open so cold start pays zero allocation. */
+    private void ensureShadow() {
+        if (shadowBmp != null) return;
+        try {
+            shadowBmp = shadowBitmap();
+        } catch (OutOfMemoryError e) {
+            shadowBmp = null;
+        }
+        shadow.setImageBitmap(shadowBmp);
+    }
 
     /** The bottom of a soft shadow, card-wide, blurred once in software (an alpha mask, ~0.1 MB). */
     private static Bitmap shadowBitmap() {
@@ -383,31 +417,42 @@ final class Switcher extends FrameLayout {
         shadow.setVisibility(INVISIBLE);
         dress(a, from);
         zoom.setVisibility(VISIBLE);
-        runZoom(0f, 1f, Ui.light ? Ui.CLOSE : 420, () -> {
+        runZoom(0f, 1f, Ui.reduceMotion ? 0 : Ui.light ? Ui.CLOSE : 420, () -> {
             // fully covered, and from here on perfectly still: the app's picture (or its icon and
             // name) waits without a single further frame, leaving the GPU to the app that's loading
             veil.setVisibility(INVISIBLE);
         });
         // the first frame of the zoom goes out before the app's own start takes the CPU
-        postDelayed(start, 48);
+        removeCallbacks(launchStart);
+        launchStart = () -> {
+            launchStart = null;
+            if (start != null) start.run();
+        };
+        postDelayed(launchStart, 48);
     }
 
     /** The app is in front now (or never came): everything put back, out of sight, ready for next time. */
     void reset() {
         removeCallbacks(closeDone);
         removeCallbacks(clearedLater);
+        removeCallbacks(launchStart);
         closeDone = null;
         clearedLater = null;
+        launchStart = null;
         if (zoomAnim != null) zoomAnim.cancel();
         zoom.setVisibility(GONE);
-        zoomShot.setImageBitmap(null);
+        zoomShot.setImageDrawable(null);
         zoomMid.setAlpha(1f);
         veil.setVisibility(VISIBLE);
         deck.setVisibility(VISIBLE);
         shadow.setVisibility(VISIBLE);
+        for (LinearLayout v : items) {
+            v.animate().cancel();
+            if (v.getChildCount() > 1) v.getChildAt(1).setVisibility(VISIBLE);
+        }
         for (LinearLayout it : made.values()) {
             it.animate().cancel();
-            it.getChildAt(1).setVisibility(VISIBLE);
+            if (it.getChildCount() > 1) it.getChildAt(1).setVisibility(VISIBLE);
         }
         launching = false;
         busy = false;
@@ -445,8 +490,10 @@ final class Switcher extends FrameLayout {
         // tear down this one, nor a stale fold move this one's zoom
         removeCallbacks(closeDone);
         removeCallbacks(clearedLater);
+        removeCallbacks(launchStart);
         closeDone = null;
         clearedLater = null;
+        launchStart = null;
         if (zoomAnim != null) zoomAnim.cancel();
         deck.removeAllViews();
         apps.clear();
@@ -479,6 +526,7 @@ final class Switcher extends FrameLayout {
         veil.setVisibility(VISIBLE);
         deck.setVisibility(VISIBLE);
         onButton = false;
+        lifted = -1;
         paintButton();
         memory(false);
         setVisibility(VISIBLE);
@@ -490,22 +538,34 @@ final class Switcher extends FrameLayout {
             empty.requestFocus();
             return;
         }
+        ensureShadow();
         at = Math.min(start, apps.size() - 1);
         layoutDeck(false);
         long riseDur = Ui.light ? Ui.LOW_SHEET_IN : 560;
         long riseStagger = Ui.light ? 0L : 35L;
-        for (int k = 0; k < items.size(); k++) {
-            LinearLayout v = items.get(k);
-            // they rise from below the screen, nearest first: a slide, which this GPU draws for free
-            v.setTranslationY(Ui.dp(RISE));
-            v.animate().translationY(0f).setStartDelay(riseStagger * Math.abs(k - at)).setDuration(riseDur).setInterpolator(Ui.EMPHASIZED).start();
+        if (Ui.reduceMotion) {
+            for (LinearLayout v : items) {
+                v.animate().cancel();
+                v.setTranslationY(0f);
+            }
+            shadow.animate().cancel();
+            shadow.setTranslationY(0f);
+            closeAll.animate().cancel();
+            closeAll.setTranslationX(0f);
+        } else {
+            for (int k = 0; k < items.size(); k++) {
+                LinearLayout v = items.get(k);
+                // they rise from below the screen, nearest first: a slide, which this GPU draws for free
+                v.setTranslationY(Ui.dp(RISE));
+                v.animate().translationY(0f).setStartDelay(riseStagger * Math.abs(k - at)).setDuration(riseDur).setInterpolator(Ui.EMPHASIZED).start();
+            }
+            shadow.setTranslationY(Ui.dp(RISE));
+            shadow.animate().translationY(0f).setStartDelay(0).setDuration(riseDur).setInterpolator(Ui.EMPHASIZED).start();
+            closeAll.setTranslationX(Ui.dp(140));
+            closeAll.animate().translationX(0f).setStartDelay(Ui.light ? 0L : 120L).setDuration(riseDur).setInterpolator(Ui.EMPHASIZED).start();
         }
-        shadow.setTranslationY(Ui.dp(RISE));
-        shadow.animate().translationY(0f).setStartDelay(0).setDuration(riseDur).setInterpolator(Ui.EMPHASIZED).start();
-        closeAll.setTranslationX(Ui.dp(140));
-        closeAll.animate().translationX(0f).setStartDelay(Ui.light ? 0L : 120L).setDuration(riseDur).setInterpolator(Ui.EMPHASIZED).start();
         // the app you were in (when it's in the list) folds from full screen into its card
-        final int from = cur;
+        final int from = Ui.reduceMotion ? -1 : cur;
         if (from >= 0 && from < items.size()) {
             // the app you were in fills the screen from the very first frame, then folds away
             dress(apps.get(from), host.shot(apps.get(from).pkg));
@@ -520,6 +580,7 @@ final class Switcher extends FrameLayout {
             zoom.setVisibility(VISIBLE);
         }
         deck.post(() -> {
+            if (!isOpen() || at < 0 || at >= items.size()) return;
             card(at).requestFocus();
             if (from >= 0 && from < items.size()) foldInto(from);
         });
@@ -540,17 +601,18 @@ final class Switcher extends FrameLayout {
             v.setPivotX(Ui.dp(CARD_W) / 2f);
             v.setPivotY(Ui.dp(HEAD + HEAD_GAP) + Ui.dp(CARD_H) / 2f);
             if (show) v.setVisibility(VISIBLE);
-            if (animate) {
+            if (animate && !Ui.reduceMotion) {
                 v.animate().translationX(x).scaleX(s).scaleY(s).setStartDelay(0)
                         .setDuration(Ui.light ? Ui.LOW_FOCUS_IN : 440).setInterpolator(Ui.EMPHASIZED)
                         .withEndAction(show ? null : () -> v.setVisibility(INVISIBLE)).start();
             } else {
+                v.animate().cancel();
                 v.setTranslationX(x);
                 v.setScaleX(s);
                 v.setScaleY(s);
                 v.setVisibility(show ? VISIBLE : INVISIBLE);
             }
-            dim(v, d, animate);
+            dim(v, d, animate && !Ui.reduceMotion);
         }
         deck.reorder(at);
     }
@@ -565,7 +627,7 @@ final class Switcher extends FrameLayout {
         float gb = 1024f * 1024f * 1024f, used = (mi.totalMem - mi.availMem) / gb, total = mi.totalMem / gb;
         memText.setText(act.getString(R.string.gb_of_gb, used, total));
         float f = Math.max(0.03f, Math.min(1f, used / total));
-        if (animate) memFill.animate().scaleX(f).setStartDelay(0).setDuration(700).setInterpolator(Ui.EMPHASIZED).start();
+        if (animate && !Ui.reduceMotion) memFill.animate().scaleX(f).setStartDelay(0).setDuration(700).setInterpolator(Ui.EMPHASIZED).start();
         else memFill.setScaleX(f);
     }
 
@@ -585,6 +647,12 @@ final class Switcher extends FrameLayout {
             return;
         }
         closing = true;
+        if (zoomAnim != null) {
+            zoomAnim.cancel();
+            zoomAnim = null;
+        }
+        zoom.setVisibility(GONE);
+        zoomShot.setImageDrawable(null);
         int dur = Ui.light ? Ui.CLOSE : 200;
         for (View v : items) {
             // cards already flown off the top (Close all) stay gone
@@ -605,12 +673,57 @@ final class Switcher extends FrameLayout {
         postDelayed(closeDone, Ui.light ? Ui.CLOSE : 210);
     }
 
-    /** The end of a close, and Close all's word that it's done: dropped should the deck open again first. */
-    private Runnable closeDone, clearedLater;
+    /** The end of a close, Close all's word that it's done, and pending launch start: dropped on reset/reopen. */
+    private Runnable closeDone, clearedLater, launchStart;
+
+    @Override
+    protected void onDetachedFromWindow() {
+        removeCallbacks(closeDone);
+        removeCallbacks(clearedLater);
+        removeCallbacks(launchStart);
+        removeCallbacks(paintNext);
+        closeDone = clearedLater = launchStart = null;
+        if (zoomAnim != null) zoomAnim.cancel();
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(android.view.MotionEvent ev) {
+        if (isOpen() && !busy && !apps.isEmpty()
+                && (ev.getSource() & android.view.InputDevice.SOURCE_CLASS_POINTER) != 0
+                && ev.getAction() == android.view.MotionEvent.ACTION_SCROLL) {
+            float v = ev.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL);
+            float h = ev.getAxisValue(android.view.MotionEvent.AXIS_HSCROLL);
+            float d = h != 0f ? h : v;
+            if (d != 0f) {
+                key(d > 0f ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT);
+                return true;
+            }
+        }
+        return super.onGenericMotionEvent(ev);
+    }
 
     /** Every key while it's open; false only for the ones HomeActivity handles (Back, Home). */
     boolean key(int code) {
+        if (Pad.isBack(code)) {
+            lower();
+            return false;
+        }
         if (busy || apps.isEmpty()) return true;
+        if (code == KeyEvent.KEYCODE_DPAD_UP && !onButton) {
+            // one Up only lifts the card, so a stray press never closes an app: a second one does
+            if (lifted == at) {
+                lifted = -1;
+                closeAt(at, true);
+            } else {
+                lower();
+                lifted = at;
+                items.get(at).animate().translationY(-Ui.dp(LIFT)).setStartDelay(0)
+                        .setDuration(Ui.reduceMotion ? 0 : 220).setInterpolator(Ui.EMPHASIZED).start();
+            }
+            return true;
+        }
+        lower();
         if (onButton) {
             if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
                 onButton = false;
@@ -634,10 +747,6 @@ final class Switcher extends FrameLayout {
             }
             return true;
         }
-        if (code == KeyEvent.KEYCODE_DPAD_UP) {
-            closeAt(at, true);
-            return true;
-        }
         if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
             onButton = true;
             paintButton();
@@ -650,6 +759,17 @@ final class Switcher extends FrameLayout {
         return true;
     }
 
+    private static final int LIFT = 34;
+
+    /** The lifted card, if any, settles back into the deck. */
+    private void lower() {
+        int i = lifted;
+        lifted = -1;
+        if (i < 0 || i >= items.size()) return;
+        items.get(i).animate().translationY(0f).setStartDelay(0)
+                .setDuration(Ui.reduceMotion ? 0 : 200).setInterpolator(Ui.SOFT).start();
+    }
+
     private void move(int to) {
         at = to;
         layoutDeck(true);
@@ -658,13 +778,14 @@ final class Switcher extends FrameLayout {
 
     /** The card flies up and away, the deck closes the gap, and the memory it held shows as freed. */
     private void closeAt(int i, boolean swipe) {
-        if (busy) return;
+        if (busy || i < 0 || i >= items.size() || i >= apps.size()) return;
         busy = true;
         AppRepo.App a = apps.get(i);
         LinearLayout v = items.get(i);
         host.close(a);
         v.animate().translationY(-Ui.dp(swipe ? 380 : 320)).setStartDelay(0)
                 .setDuration(Ui.light ? Ui.CLOSE : 320).setInterpolator(Ui.SOFT).withEndAction(() -> {
+            if (!isOpen() || i >= items.size() || items.get(i) != v) return;
             deck.removeView(v);
             items.remove(i);
             apps.remove(i);
@@ -710,9 +831,14 @@ final class Switcher extends FrameLayout {
      * the older ones only their icon, the newer ones nothing above them, tucked in as they are.
      */
     private void dim(LinearLayout item, int d, boolean animate) {
+        boolean active = d == 0;
+        if (item.isSelected() != active) {
+            item.setSelected(active);
+            item.invalidate();
+        }
         LinearLayout head = (LinearLayout) item.getChildAt(0);
         Card c = (Card) item.getChildAt(1);
-        c.setDim(d == 0 ? 0f : Math.min(0.72f, 0.38f + 0.12f * (Math.abs(d) - 1)));
+        c.setDim(active ? 0f : Math.min(0.72f, 0.38f + 0.12f * (Math.abs(d) - 1)));
         float chip = d == 0 ? 1f : d > 0 ? 0.7f : 0f, words = d == 0 ? 1f : 0f;
         View icon = head.getChildAt(0), names = head.getChildAt(1);
         if (animate) {
@@ -725,6 +851,19 @@ final class Switcher extends FrameLayout {
         }
     }
 
+    private static void releaseItem(LinearLayout col) {
+        if (col != null && col.getChildCount() > 1 && col.getChildAt(1) instanceof Card) {
+            ((Card) col.getChildAt(1)).release();
+        }
+    }
+
+    private int indexOfCard(Card c) {
+        for (int i = 0; i < items.size(); i++) {
+            if (items.get(i).getChildCount() > 1 && items.get(i).getChildAt(1) == c) return i;
+        }
+        return -1;
+    }
+
     /**
      * Cards kept between openings, painted ahead of time: building and painting eight at the moment
      * Home is pressed twice made the first frames stutter. Each costs ~2 MB at this size; at most eight.
@@ -732,7 +871,15 @@ final class Switcher extends FrameLayout {
     private final Map<String, LinearLayout> made = new java.util.LinkedHashMap<String, LinearLayout>(16, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, LinearLayout> eldest) {
-            return size() > 8;
+            if (size() > 8) {
+                // a card still in the deck (the open deck, or the one being built: nine apps
+                // push out the first card of the same deck) is on screen: it only leaves the
+                // cache, and its bitmap goes with the view, not blanked under the viewer
+                LinearLayout col = eldest.getValue();
+                if (col != null && col.getParent() == null) releaseItem(col);
+                return true;
+            }
+            return false;
         }
     };
     private final java.util.ArrayDeque<AppRepo.App> toPaint = new java.util.ArrayDeque<>();
@@ -788,11 +935,34 @@ final class Switcher extends FrameLayout {
         if (!toPaint.isEmpty()) postDelayed(paintNext, 32);
     }
 
-    /** The tile look changed: cards are made again in the new one. */
+    /** The tile look changed: detached cards are released so they rebuild in the new look (open deck untouched). */
     void forget() {
         removeCallbacks(paintNext);
-        made.clear();
         toPaint.clear();
+        java.util.Iterator<java.util.Map.Entry<String, LinearLayout>> it = made.entrySet().iterator();
+        while (it.hasNext()) {
+            java.util.Map.Entry<String, LinearLayout> e = it.next();
+            if (e.getValue().getParent() == null) {
+                releaseItem(e.getValue());
+                madeStamp.remove(e.getKey());
+                it.remove();
+            }
+        }
+    }
+
+    /** Releases detached switcher cards, bitmaps, and the lazy shadow when Aura is in the background. */
+    void trim() {
+        if (isOpen() || closing) return;
+        removeCallbacks(paintNext);
+        toPaint.clear();
+        for (LinearLayout col : made.values()) releaseItem(col);
+        made.clear();
+        madeStamp.clear();
+        zoomShot.setImageDrawable(null);
+        if (shadowBmp != null) {
+            shadow.setImageBitmap(null);
+            shadowBmp = null;
+        }
     }
 
     private boolean stale(String pkg) {
@@ -805,6 +975,7 @@ final class Switcher extends FrameLayout {
         LinearLayout kept = made.get(a.pkg);
         if (kept != null && stale(a.pkg)) {
             made.remove(a.pkg);
+            releaseItem(kept);
             kept = null;
         }
         if (kept != null) {
@@ -819,6 +990,20 @@ final class Switcher extends FrameLayout {
             @Override
             public boolean hasOverlappingRendering() {
                 return !Ui.light && super.hasOverlappingRendering();
+            }
+
+            @Override
+            protected void dispatchDraw(Canvas c) {
+                super.dispatchDraw(c);
+                if (isSelected() && getChildCount() > 1) {
+                    View cv = getChildAt(1);
+                    if (cv.getVisibility() == VISIBLE && cv.getWidth() > 0 && cv.getHeight() > 0) {
+                        activeRim.setColor(Ui.highContrast ? 0xB3FFFFFF : 0x40D8DEE9);
+                        float ins = activeRim.getStrokeWidth() / 2f;
+                        activeRimRect.set(cv.getLeft() + ins, cv.getTop() + ins, cv.getRight() - ins, cv.getBottom() - ins);
+                        c.drawRoundRect(activeRimRect, Ui.dpf(22), Ui.dpf(22), activeRim);
+                    }
+                }
             }
         };
         col.setOrientation(LinearLayout.VERTICAL);
@@ -856,6 +1041,7 @@ final class Switcher extends FrameLayout {
         name.setText(a.label);
         names.addView(name);
         TextView ago = Ui.text(act, 12.5f, Ui.regular, 0x8CFFFFFF);
+        Ui.tabular(ago);
         ago.setText(when);
         LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         al.leftMargin = Ui.dp(10);
@@ -872,25 +1058,82 @@ final class Switcher extends FrameLayout {
         Card card = host.card(a);
         card.lift = false;
         card.bezel = false;
-        card.res = 0.6f;
+        // Previews are 640x360; never upscale backing bitmaps above 640px wide on 1080p/4K UIs.
+        int cw = Ui.dp(CARD_W);
+        card.res = cw > 0 ? Math.min(0.6f, 640f / cw) : 0.6f;
         card.onClick = () -> host.launch(a, card);
+        card.setOnTouchListener(new OnTouchListener() {
+            private float downX, downY;
+            private boolean swipingUp;
+
+            @Override
+            public boolean onTouch(View v, android.view.MotionEvent e) {
+                if (busy || !isOpen()) return true;
+                int idx = indexOfCard(card);
+                if (idx < 0 || idx >= apps.size()) return false;
+                switch (e.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        downX = e.getRawX();
+                        downY = e.getRawY();
+                        swipingUp = false;
+                        return true;
+                    case android.view.MotionEvent.ACTION_MOVE:
+                        if (idx == at && !onButton) {
+                            float dy = e.getRawY() - downY;
+                            if (!swipingUp && dy < -touchSlop && Math.abs(dy) > Math.abs(e.getRawX() - downX)) {
+                                swipingUp = true;
+                            }
+                            if (swipingUp) items.get(idx).setTranslationY(Math.min(0f, dy));
+                        }
+                        return true;
+                    case android.view.MotionEvent.ACTION_UP:
+                        if (swipingUp) {
+                            swipingUp = false;
+                            if (e.getRawY() - downY < -Ui.dp(72)) closeAt(idx, true);
+                            else items.get(idx).animate().translationY(0f).setDuration(Ui.reduceMotion ? 0 : 180)
+                                    .setInterpolator(Ui.EASE_DECEL).start();
+                        } else if (Math.abs(e.getRawX() - downX) < touchSlop && Math.abs(e.getRawY() - downY) < touchSlop) {
+                            if (onButton) {
+                                onButton = false;
+                                paintButton();
+                            }
+                            if (idx == at) host.launch(apps.get(idx), card);
+                            else move(idx);
+                        }
+                        return true;
+                    case android.view.MotionEvent.ACTION_CANCEL:
+                        if (swipingUp) {
+                            swipingUp = false;
+                            items.get(idx).animate().translationY(0f).setDuration(Ui.reduceMotion ? 0 : 180)
+                                    .setInterpolator(Ui.EASE_DECEL).start();
+                        }
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
         col.addView(card, new LinearLayout.LayoutParams(Ui.dp(CARD_W), Ui.dp(CARD_H)));
 
-        made.put(a.pkg, col);
+        LinearLayout prev = made.put(a.pkg, col);
+        if (prev != null && prev != col) releaseItem(prev);
         madeStamp.put(a.pkg, stamps.get(a.pkg));
         return col;
     }
 
     /** Close all: a frosted disc; focused, it turns white and the bin dark, and grows a touch. */
     private void paintButton() {
-        GradientDrawable g = new GradientDrawable();
-        g.setShape(GradientDrawable.OVAL);
-        g.setColor(onButton ? 0xFFFFFFFF : 0x29FFFFFF);
-        if (!onButton) g.setStroke(Ui.dp(1), 0x33FFFFFF);
-        closeDisc.setBackground(g);
+        closeDisc.setBackground(onButton ? closeLit : closeIdle);
         closeIcon.setColorFilter(onButton ? 0xFF111111 : 0xFFFFFFFF);
         closeLabel.setTextColor(onButton ? 0xFFFFFFFF : 0xB3FFFFFF);
-        closeDisc.animate().scaleX(onButton ? 1.1f : 1f).scaleY(onButton ? 1.1f : 1f).setDuration(260).setStartDelay(0).setInterpolator(Ui.EMPHASIZED).start();
+        float s = onButton ? 1.1f : 1f;
+        if (Ui.reduceMotion) {
+            closeDisc.animate().cancel();
+            closeDisc.setScaleX(s);
+            closeDisc.setScaleY(s);
+        } else {
+            closeDisc.animate().scaleX(s).scaleY(s).setDuration(260).setStartDelay(0).setInterpolator(Ui.EMPHASIZED).start();
+        }
         if (onButton) {
             closeDisc.setFocusable(true);
             closeDisc.requestFocus();

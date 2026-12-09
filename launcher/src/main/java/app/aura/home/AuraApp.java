@@ -15,11 +15,14 @@ public class AuraApp extends Application {
         // (a job, the screensaver, Control Center's tiles): the home screen applies it again as it opens
         Ui.light = Perf.light(this);
         Words.init(this);
+        Ui.syncPrefs(this);
+        Backdrop.calm = Ui.light || Ui.reduceMotion;
         Trouble.init(this);
         Safety.watch(this);
         // phones and computers can play on the TV whenever Aura's process runs (the Home button
         // service keeps it running), not only while home is on screen
         Renderer.apply(this);
+        AuraLink.apply(this);
         HomeKeys.watchList(this);
         // the process is back (a job, a cast, a remote command) after Android ended it for memory:
         // on Android 11+ that put the Home button service on a "crashed" list, where only a switch

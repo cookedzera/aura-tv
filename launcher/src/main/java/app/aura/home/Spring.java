@@ -47,8 +47,10 @@ final class Spring {
         return new Spring(0.45, 0);
     }
 
-    /** Below API 26 the animator duration scale can't be read without a context: {@link Ui#init} keeps it here. */
+    /** Where the animator duration scale can't be read without a context (below API 26, or a TV missing the call): {@link Ui#init} keeps it here. */
     static volatile float legacyScale = 1f;
+    /** Whether ValueAnimator.getDurationScale() can be called here (it's missing on some TVs before Android 13). */
+    private static volatile boolean hiddenScale = true;
 
     private final double w, z, g;
     private double a, b, target;
@@ -103,7 +105,15 @@ final class Spring {
 
     /** The TV's animation speed (Settings → Animations): 1 normal, 0.5 fast, 0 off. */
     static float timeScale() {
-        if (android.os.Build.VERSION.SDK_INT >= 26) return ValueAnimator.getDurationScale();
+        // public from Android 13; before that hidden, read live where it's there, and missing on some
+        // TVs' builds: those keep the setting as it was when Aura started
+        if (android.os.Build.VERSION.SDK_INT >= 26 && hiddenScale) {
+            try {
+                return ValueAnimator.getDurationScale();
+            } catch (LinkageError e) {
+                hiddenScale = false;
+            }
+        }
         return legacyScale;
     }
 

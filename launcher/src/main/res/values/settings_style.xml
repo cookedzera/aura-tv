@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_style_aura" translatable="false">Aura</string>
+    <string name="settings_style_tvos" translatable="false">tvOS</string>
+    <string name="settings_style_remote_hint">Press Left, Right, or OK to change style.</string>
+</resources>

@@ -26,7 +26,19 @@
     letter-spacing: .28em; text-transform: uppercase; }
   .brand svg { width: 34px; height: 20px; }
   h1 { font-size: 40px; line-height: 1.02; letter-spacing: -.035em; margin: 18px 0 10px; font-weight: 800; }
-  .lede { color: var(--dim); margin: 0 0 26px; }
+  .lede { color: var(--dim); margin: 0 0 18px; }
+  .nav-pill {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%;
+    margin: 0 0 14px; padding: 14px 16px; border-radius: 20px; text-decoration: none; color: var(--ink);
+    background: linear-gradient(135deg, rgba(255,255,255,.095), rgba(255,255,255,.055));
+    border: 1px solid rgba(255,194,122,.24);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    transition: transform .2s cubic-bezier(.2,.8,.2,1), background .2s;
+  }
+  .nav-pill:active { transform: scale(.985); background: rgba(255,255,255,.13); }
+  .nav-pill .np-t { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 14.5px; letter-spacing: -.01em; }
+  .nav-pill .np-t svg { width: 18px; height: 18px; color: var(--sun); flex: none; }
+  .nav-pill .np-arr { color: var(--sun); font-size: 17px; font-weight: 700; flex: none; }
   .pick {
     position: relative; display: flex; align-items: center; justify-content: center; gap: 12px; width: 100%;
     padding: 22px; border-radius: 26px; border: 1px solid rgba(255,255,255,.22); cursor: pointer;
@@ -80,6 +92,10 @@
     background: #fff; transition: transform .3s cubic-bezier(.2,.8,.2,1); box-shadow: 0 2px 6px rgba(0,0,0,.3); }
   .on .tog { background: #34c77b; }
   .on .tog::after { transform: translateX(20px); }
+  .banner { margin: 0 0 14px; padding: 12px 15px; border-radius: 16px; font-size: 13.5px; line-height: 1.4;
+    background: rgba(255,194,122,.11); border: 1px solid rgba(255,194,122,.3); color: var(--sun); }
+  .banner.err { background: rgba(255,122,122,.12); border-color: rgba(255,122,122,.34); color: #ffb2b2; }
+  .locked { opacity: .48; pointer-events: none; }
   footer { color: var(--faint); font-size: 12px; text-align: center; margin-top: 36px; }
   @keyframes rise { from { opacity: 0; transform: translateY(10px); } }
 </style>
@@ -94,8 +110,19 @@
   </div>
   <h1>Send to your TV</h1>
   <p class="lede">Pick photos or GIFs and they go straight onto your TV's wall. Send an app (.apk) and the TV asks before installing it. Nothing leaves your home network.</p>
+  <div class="banner" id="banner" role="status" aria-live="polite" hidden></div>
 
-  <label class="pick">
+  <a class="nav-pill" href="layout">
+    <span class="np-t">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/>
+        <rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg>
+      Organize grid, Wallpaper, Actions &amp; Bedtime
+    </span>
+    <span class="np-arr" aria-hidden="true">→</span>
+  </a>
+
+  <label class="pick" id="pick-lbl">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
       <rect x="3" y="4" width="18" height="16" rx="4"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-8 9"/></svg>
     Choose photos, GIFs or apps
@@ -117,7 +144,7 @@
   <div class="hint" id="full" hidden>The TV keeps as many as it's set to. Remove some here, or raise the limit on the TV under Settings › From your phone.</div>
   <div class="grid" id="grid"></div>
   <div class="empty" id="empty" hidden>Nothing yet. What you send appears here.</div>
-  <div class="switch" id="only" role="switch" tabindex="0">
+  <div class="switch" id="only" role="switch" aria-checked="false" tabindex="0">
     <div><b>Only show my photos</b><small>Leave out Aura's own landscapes and the Picture of the Day</small></div>
     <div class="tog"></div>
   </div>
@@ -129,12 +156,38 @@ const base = location.pathname.replace(/\/$/, '');
 const $ = id => document.getElementById(id);
 const MAX = 40 * 1024 * 1024, MAX_APK = 500 * 1024 * 1024;
 // how many the TV keeps (it says, with its list); the queue stops at that rather than sending into a full TV
-let keep = 60, full = false;
+let keep = 60, full = false, kidsLocked = false, blackNotice = false;
+
+function showBanner(msg, isErr) {
+  const b = $('banner');
+  if (!msg) { b.hidden = true; b.textContent = ''; b.className = 'banner'; return; }
+  b.textContent = msg;
+  b.className = isErr ? 'banner err' : 'banner';
+  b.hidden = false;
+}
+
+function applyKidsLock(locked) {
+  kidsLocked = !!locked;
+  $('pick-lbl').classList.toggle('locked', kidsLocked);
+  $('files').disabled = kidsLocked;
+  $('title').disabled = kidsLocked;
+  $('tbox').disabled = kidsLocked;
+  $('tform').querySelector('button').disabled = kidsLocked;
+  $('only').classList.toggle('locked', kidsLocked);
+  $('only').setAttribute('aria-disabled', kidsLocked ? 'true' : 'false');
+}
 
 async function refresh() {
   try {
     const r = await fetch(base + '/list', {cache: 'no-store'});
+    if (!r.ok) return;
     const j = await r.json();
+    applyKidsLock(!!j.kids);
+    if (kidsLocked) {
+      showBanner('Kids profile is active on the TV — photos and uploads are read-only until you switch back to a grown-up profile.', false);
+    } else if (!blackNotice) {
+      showBanner(j.black ? 'Pure black wallpaper is on — uploading a photo or enabling "Only show my photos" will turn it off automatically.' : '', false);
+    }
     const grid = $('grid');
     grid.innerHTML = '';
     for (const it of j.items) {
@@ -143,10 +196,23 @@ async function refresh() {
       t.innerHTML = '<img loading="lazy" alt="">' + (it.gif ? '<span class="gif">GIF</span>' : '') + '<button aria-label="Remove">×</button>';
       t.querySelector('img').src = base + '/t/' + encodeURIComponent(it.id);
       t.querySelector('img').alt = it.title;
-      t.querySelector('button').onclick = async () => {
+      const delBtn = t.querySelector('button');
+      if (kidsLocked) delBtn.hidden = true;
+      delBtn.onclick = async () => {
+        if (kidsLocked) return;
         t.style.opacity = .35;
-        await fetch(base + '/del/' + encodeURIComponent(it.id), {method: 'POST', headers: {'X-Aura': '1'}});
-        refresh();
+        try {
+          const dr = await fetch(base + '/del/' + encodeURIComponent(it.id), {method: 'POST', headers: {'X-Aura': '1'}});
+          if (!dr.ok) {
+            t.style.opacity = '';
+            showBanner(dr.status === 403 ? 'Kids profile is active — cannot remove photos.' : 'Could not remove photo from the TV.', true);
+            return;
+          }
+          refresh();
+        } catch (err) {
+          t.style.opacity = '';
+          showBanner('Could not reach the TV.', true);
+        }
       };
       grid.appendChild(t);
     }
@@ -154,7 +220,8 @@ async function refresh() {
     keep = j.keep || keep;
     $('count').textContent = j.items.length ? j.items.length + ' of ' + keep : '';
     $('full').hidden = j.items.length < keep;
-    $('only').classList.toggle('on', j.only);
+    $('only').classList.toggle('on', !!j.only);
+    $('only').setAttribute('aria-checked', j.only ? 'true' : 'false');
   } catch (e) { /* the TV closed the page */ }
 }
 
@@ -189,7 +256,13 @@ function send(file, el, i, n, title) {
       let j = {};
       try { j = JSON.parse(x.responseText); } catch (e) {}
       if (x.status === 200 && j.ok && j.apk) { el.classList.add('done'); bar.style.width = '100%'; s.textContent = 'Sent · press Install on the TV'; }
-      else if (x.status === 200 && j.ok) { el.classList.add('done'); bar.style.width = '100%'; s.textContent = 'On your TV · ' + j.title; }
+      else if (x.status === 200 && j.ok) {
+        el.classList.add('done'); bar.style.width = '100%'; s.textContent = 'On your TV · ' + j.title;
+        if (j.blackCleared) {
+          blackNotice = true;
+          showBanner('Pure black wallpaper was turned off automatically so your photo can appear on the TV.', false);
+        }
+      }
       else {
         el.classList.add('bad');
         s.textContent = j.error || 'The TV couldn\'t take this one';
@@ -225,11 +298,42 @@ $('files').addEventListener('change', async e => {
   $('title').value = '';
 });
 
-$('only').onclick = async () => {
-  const on = !$('only').classList.contains('on');
-  $('only').classList.toggle('on', on);
-  await fetch(base + '/only?on=' + (on ? 1 : 0), {method: 'POST', headers: {'X-Aura': '1'}});
-};
+async function toggleOnly() {
+  if (kidsLocked) {
+    showBanner('Kids profile is active — switch to a grown-up profile on the TV to change this.', true);
+    return;
+  }
+  const prev = $('only').classList.contains('on');
+  const next = !prev;
+  $('only').classList.toggle('on', next);
+  $('only').setAttribute('aria-checked', next ? 'true' : 'false');
+  try {
+    const r = await fetch(base + '/only?on=' + (next ? 1 : 0), {method: 'POST', headers: {'X-Aura': '1'}});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.ok === false) {
+      $('only').classList.toggle('on', prev);
+      $('only').setAttribute('aria-checked', prev ? 'true' : 'false');
+      showBanner(r.status === 403 ? 'Kids profile is active — switch to a grown-up profile on the TV to change this.' : 'Could not update setting on the TV.', true);
+      return;
+    }
+    if (j.blackCleared) {
+      blackNotice = true;
+      showBanner('Pure black wallpaper was turned off automatically so your photos can show.', false);
+    }
+  } catch (err) {
+    $('only').classList.toggle('on', prev);
+    $('only').setAttribute('aria-checked', prev ? 'true' : 'false');
+    showBanner('Could not reach the TV.', true);
+  }
+}
+
+$('only').onclick = toggleOnly;
+$('only').addEventListener('keydown', e => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    toggleOnly();
+  }
+});
 
 $('tform').onsubmit = async e => {
   e.preventDefault();

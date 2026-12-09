@@ -28,7 +28,6 @@ import android.widget.TextView;
 import java.util.Calendar;
 import java.util.List;
 import java.util.Locale;
-import java.util.Random;
 
 /**
  * Music scenes: while a song plays and home rests, one of Apple's aerial videos fills the screen
@@ -41,11 +40,10 @@ import java.util.Random;
  * the top; Back puts them away, and Back again leaves for home. Each new song brings a new scene.
  */
 final class MusicScene extends FrameLayout {
-    private static final long WHISPER_MS = 30_000, CONTROLS_MS = 7_000, KIND_SETTLE_MS = 1_200;
+    private static final long WHISPER_MS = 30_000, CONTROLS_MS = 7_000, KIND_SETTLE_MS = 1_200, PAUSED_EXIT_MS = 120_000;
     private static final int[] SLEEP_STEPS = {0, 15, 30, 60};
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Random rnd = new Random();
     private final Runnable gone;
 
     // the scene: the aerial video, the song's colour, the glow
@@ -54,7 +52,7 @@ final class MusicScene extends FrameLayout {
     private BeatGlow glow;
 
     // the player
-    private final View shade;
+    private final View shade, topShade;
     private final LinearLayout player, chips;
     private final ImageView cover;
     private final TextView kicker, title, by, time, clock, date, credit, nextHead, nextTitle;
@@ -62,6 +60,8 @@ final class MusicScene extends FrameLayout {
     private final Line bar;
     private final Button prev, play, next, sleep, quiet;
     private final TextView[] kinds = new TextView[Aerials.KINDS.length];
+    private final GradientDrawable[] kindPills = new GradientDrawable[Aerials.KINDS.length];
+    private String cachedPkg, cachedAppLabel;
     Runnable onQuiet;
     /** A video now covers the screen (or stopped covering it): home rests the photograph beneath, or starts it again. */
     Runnable onShown, onLost;
@@ -103,6 +103,14 @@ final class MusicScene extends FrameLayout {
         shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[]{0xC0080C10, 0x66080C10, 0x00080C10}));
         shade.setAlpha(0f);
         addView(shade, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(330), Gravity.BOTTOM));
+        topShade = new View(c) {
+            @Override
+            public boolean hasOverlappingRendering() {
+                return false;
+            }
+        };
+        topShade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0x99080C10, 0x33080C10, 0x00080C10}));
+        addView(topShade, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(140), Gravity.TOP));
 
         // top: the kinds of scene (with the controls), the time
         chips = new LinearLayout(c);
@@ -116,6 +124,11 @@ final class MusicScene extends FrameLayout {
             TextView k = Ui.text(c, 11, Ui.medium, 0xCCFFFFFF);
             k.setText(c.getString(Aerials.KIND_NAMES[i]));
             k.setPadding(Ui.dp(12), Ui.dp(5), Ui.dp(12), Ui.dp(5));
+            GradientDrawable pill = new GradientDrawable();
+            pill.setCornerRadius(Ui.dpf(14));
+            pill.setColor(0x00000000);
+            kindPills[i] = pill;
+            k.setBackground(pill);
             kinds[i] = k;
             chips.addView(k, wrap(i == 0 ? 12 : 6, 0));
         }
@@ -127,8 +140,11 @@ final class MusicScene extends FrameLayout {
         when.setOrientation(LinearLayout.VERTICAL);
         when.setGravity(Gravity.END);
         clock = Ui.text(c, 30, Ui.lightFace, 0xF2FFFFFF);
+        Ui.tabular(clock);
+        Ui.lift(clock, 8);
         when.addView(clock);
         date = Ui.text(c, 11, Ui.regular, 0xB3FFFFFF);
+        Ui.lift(date, 6);
         when.addView(date);
         addView(when, new LayoutParams(WRAP, WRAP, Gravity.TOP | Gravity.END) {{
             rightMargin = Ui.dp(48);
@@ -138,6 +154,7 @@ final class MusicScene extends FrameLayout {
         // bottom left: the player
         player = new LinearLayout(c);
         player.setGravity(Gravity.CENTER_VERTICAL);
+        player.setClipChildren(false);
         cover = new ImageView(c);
         cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
         cover.setClipToOutline(true);
@@ -153,12 +170,14 @@ final class MusicScene extends FrameLayout {
         LinearLayout col = new LinearLayout(c);
         words = col;
         col.setOrientation(LinearLayout.VERTICAL);
+        col.setClipChildren(false);
         kicker = Ui.caps(c, 6.5f, 0xCCFFFFFF, 0.3f);
         col.addView(kicker);
         title = Ui.text(c, 18, Ui.semibold, 0xF7FFFFFF);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setMaxWidth(Ui.dp(420));
+        Ui.lift(title, 6);
         col.addView(title, wrap(0, 3));
         by = Ui.text(c, 12.5f, Ui.regular, 0xC0FFFFFF);
         by.setSingleLine(true);
@@ -170,10 +189,13 @@ final class MusicScene extends FrameLayout {
         bar = new Line(c);
         line.addView(bar, new LinearLayout.LayoutParams(Ui.dp(230), Ui.dp(3)));
         time = Ui.text(c, 9.5f, Ui.medium, 0x99FFFFFF);
+        Ui.tabular(time);
         line.addView(time, wrap(10, 0));
         col.addView(line, wrap(0, 9));
         buttons = new LinearLayout(c);
         buttons.setGravity(Gravity.CENTER_VERTICAL);
+        buttons.setClipChildren(false);
+        buttons.setClipToPadding(false);
         buttons.setAlpha(0f);
         buttons.setVisibility(GONE);
         prev = new Button(c, R.drawable.ic_prev, 34);
@@ -227,14 +249,18 @@ final class MusicScene extends FrameLayout {
     /** Follows {@code c}'s song; the first scene loads out of sight and takes the photograph's place when ready. */
     void start(MediaController c) {
         controller = c;
-        c.registerCallback(watch, handler);
+        try {
+            c.registerCallback(watch, handler);
+        } catch (RuntimeException ignored) {
+        }
         md = c.getMetadata();
         st = c.getPlaybackState();
         queue(c.getQueue());
         show();
         tickClock();
-        // a song can run longer than the TV's wait for its screensaver: while a scene shows, it stays away
-        setKeepScreenOn(true);
+        // a song can run longer than the TV's wait for its screensaver: stay awake only while actively playing
+        syncPlaybackPower();
+        MediaWatch.follow(follow, true);
         for (View v : new View[]{player, clock, date, credit}) {
             v.animate().alpha(1f).setDuration(1200).setStartDelay(500).setInterpolator(Ui.SOFT).start();
         }
@@ -263,6 +289,8 @@ final class MusicScene extends FrameLayout {
     void stop() {
         if (stopping) return;
         stopping = true;
+        pausedScheduled = false;
+        MediaWatch.follow(follow, false);
         handler.removeCallbacksAndMessages(null);
         setKeepScreenOn(false);
         if (controller != null) {
@@ -294,7 +322,72 @@ final class MusicScene extends FrameLayout {
         }
     }
 
-    private boolean stopping;
+    @Override
+    protected void onDetachedFromWindow() {
+        pausedScheduled = false;
+        MediaWatch.follow(follow, false);
+        handler.removeCallbacksAndMessages(null);
+        setKeepScreenOn(false);
+        if (controller != null) {
+            try {
+                controller.unregisterCallback(watch);
+            } catch (RuntimeException ignored) {
+            }
+            controller = null;
+        }
+        if (glow != null) glow.stop();
+        aerial.release();
+        for (int i = 0; i < getChildCount(); i++) getChildAt(i).animate().cancel();
+        super.onDetachedFromWindow();
+    }
+
+    private boolean stopping, pausedScheduled;
+    private String lastTimeText;
+    private final Runnable follow = this::follow;
+    private final Runnable pausedExit = this::stop;
+
+    /** Another player started and the remote's Play key would reach it now: switch seamlessly. */
+    private void follow() {
+        if (stopping || controller == null) return;
+        MediaController to = MediaWatch.moveTo(getContext(), controller, watch, handler);
+        if (to == null) return;
+        controller = to;
+        md = MediaWatch.meta(to);
+        if (md == null) {
+            try {
+                md = to.getMetadata();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        st = MediaWatch.state(to);
+        if (st == null) {
+            try {
+                st = to.getPlaybackState();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        try {
+            queue(to.getQueue());
+        } catch (RuntimeException ignored) {
+        }
+        show();
+        syncPlaybackPower();
+    }
+
+    /** Keeps screen awake only while actively playing; pauses/stops auto-exit after 120s. */
+    private void syncPlaybackPower() {
+        if (stopping) return;
+        int state = st != null ? st.getState() : PlaybackState.STATE_NONE;
+        boolean active = state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING;
+        setKeepScreenOn(active);
+        if (active) {
+            pausedScheduled = false;
+            handler.removeCallbacks(pausedExit);
+        } else if (controller != null && !pausedScheduled) {
+            pausedScheduled = true;
+            handler.postDelayed(pausedExit, PAUSED_EXIT_MS);
+        }
+    }
 
     private static boolean night() {
         return Sun.phase(System.currentTimeMillis()) == Sun.Phase.NIGHT;
@@ -307,6 +400,7 @@ final class MusicScene extends FrameLayout {
         public void onPlaybackStateChanged(PlaybackState state) {
             st = state;
             show();
+            syncPlaybackPower();
         }
 
         @Override
@@ -351,12 +445,17 @@ final class MusicScene extends FrameLayout {
         if (controls && album != null && !album.isEmpty() && !album.equals(t)) line = line.isEmpty() ? album : line + "  ·  " + album;
         by.setText(line);
         by.setVisibility(line.isEmpty() ? GONE : VISIBLE);
-        String app = "";
-        try {
-            app = String.valueOf(getContext().getPackageManager().getApplicationLabel(
-                    getContext().getPackageManager().getApplicationInfo(controller.getPackageName(), 0)));
-        } catch (Exception ignored) {
+        String pkg = controller.getPackageName();
+        if (!java.util.Objects.equals(pkg, cachedPkg)) {
+            cachedPkg = pkg;
+            cachedAppLabel = "";
+            try {
+                cachedAppLabel = String.valueOf(getContext().getPackageManager().getApplicationLabel(
+                        getContext().getPackageManager().getApplicationInfo(pkg, 0)));
+            } catch (Exception ignored) {
+            }
         }
+        String app = cachedAppLabel != null ? cachedAppLabel : "";
         kicker.setText((getContext().getString(R.string.now_playing) + (app.isEmpty() ? "" : "  ·  " + app)).toUpperCase(Locale.getDefault()));
         boolean on = st != null && st.getState() == PlaybackState.STATE_PLAYING;
         play.setIcon(on ? R.drawable.ic_pause : R.drawable.ic_play);
@@ -442,7 +541,11 @@ final class MusicScene extends FrameLayout {
         boolean on = st != null && st.getState() == PlaybackState.STATE_PLAYING;
         if (st == null || dur <= 0) {
             bar.setVisibility(INVISIBLE);
-            time.setText(st != null && !on ? getContext().getString(R.string.paused_2) : "");
+            String label = st != null && !on ? getContext().getString(R.string.paused_2) : "";
+            if (!label.equals(lastTimeText)) {
+                lastTimeText = label;
+                time.setText(label);
+            }
             return;
         }
         long pos = st.getPosition();
@@ -453,7 +556,11 @@ final class MusicScene extends FrameLayout {
         bar.setVisibility(VISIBLE);
         bar.set(pos / (float) dur);
         String clockText = NowPlaying.clock(pos) + " / " + NowPlaying.clock(dur);
-        time.setText(on ? clockText : getContext().getString(R.string.paused_value, clockText));
+        String label = on ? clockText : getContext().getString(R.string.paused_value, clockText);
+        if (!label.equals(lastTimeText)) {
+            lastTimeText = label;
+            time.setText(label);
+        }
     }
 
     private int shownMinute = -1;
@@ -514,6 +621,10 @@ final class MusicScene extends FrameLayout {
      * puts the controls away; with them away it returns false, and home comes back.
      */
     boolean key(int code) {
+        if (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_SETTINGS
+                || code == KeyEvent.KEYCODE_TV_INPUT || code == KeyEvent.KEYCODE_SEARCH) {
+            return false;
+        }
         MediaController.TransportControls t = controller != null ? controller.getTransportControls() : null;
         switch (code) {
             case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
@@ -628,10 +739,7 @@ final class MusicScene extends FrameLayout {
         for (int i = 0; i < kinds.length; i++) {
             boolean chosen = i == kindAt, here = chosen && onChips && controls;
             kinds[i].setTextColor(chosen ? (here ? 0xFF0B0E16 : 0xFFFFFFFF) : 0xB3FFFFFF);
-            GradientDrawable pill = new GradientDrawable();
-            pill.setCornerRadius(Ui.dpf(14));
-            pill.setColor(here ? 0xF2FFFFFF : chosen ? 0x33FFFFFF : 0x00000000);
-            kinds[i].setBackground(pill);
+            kindPills[i].setColor(here ? 0xF2FFFFFF : chosen ? 0x33FFFFFF : 0x00000000);
         }
         sleep.setVisibility(Power.canSleep(getContext()) ? VISIBLE : GONE);
         Button[] vis = visibleButtons();
@@ -646,14 +754,20 @@ final class MusicScene extends FrameLayout {
     private static final class Button extends LinearLayout {
         private final ImageView icon;
         private final TextView text;
-        private final int size;
+        private final GradientDrawable dot = new GradientDrawable();
+        private boolean initialized, isLit;
 
         Button(Context c, int iconRes, int sizeDp) {
             super(c);
-            size = sizeDp;
             setGravity(Gravity.CENTER_VERTICAL);
+            setClipChildren(false);
             icon = new ImageView(c);
             icon.setScaleType(ImageView.ScaleType.CENTER);
+            dot.setShape(GradientDrawable.OVAL);
+            dot.setColor(0x26FFFFFF);
+            icon.setBackground(dot);
+            int pad = Ui.dp(sizeDp / 4);
+            icon.setPadding(pad, pad, pad, pad);
             addView(icon, new LayoutParams(Ui.dp(sizeDp), Ui.dp(sizeDp)));
             text = Ui.text(c, 11, Ui.medium, 0xCCFFFFFF);
             text.setVisibility(GONE);
@@ -674,12 +788,20 @@ final class MusicScene extends FrameLayout {
         }
 
         void setLit(boolean lit) {
-            GradientDrawable dot = new GradientDrawable();
-            dot.setShape(GradientDrawable.OVAL);
+            if (initialized && lit == isLit) return;
+            initialized = true;
+            isLit = lit;
             dot.setColor(lit ? 0xF2FFFFFF : 0x26FFFFFF);
-            icon.setBackground(dot);
             icon.setColorFilter(lit ? 0xFF0B0E16 : 0xFFFFFFFF);
-            icon.setPadding(Ui.dp(size / 4), Ui.dp(size / 4), Ui.dp(size / 4), Ui.dp(size / 4));
+            if (Ui.reduceMotion) {
+                icon.animate().cancel();
+                icon.setScaleX(1f);
+                icon.setScaleY(1f);
+            } else {
+                float sc = lit ? 1.10f : 1f;
+                icon.animate().scaleX(sc).scaleY(sc).setDuration(lit ? Ui.CTRL_SCALE_IN : Ui.CTRL_SCALE_OUT)
+                        .setStartDelay(0).setInterpolator(lit ? Ui.EASE_DECEL : Ui.EASE_STANDARD).start();
+            }
         }
     }
 

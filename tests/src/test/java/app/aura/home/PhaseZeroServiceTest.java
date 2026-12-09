@@ -235,4 +235,46 @@ public class PhaseZeroServiceTest {
         DailyJob.healing(c, false);
         Assert.assertNull("no longer wanted: no more looks", js.getPendingJob(DailyJob.HEAL_JOB));
     }
+
+    /** A remote's Home press, from the device {@code id}. */
+    private static KeyEvent homeDown(int id) {
+        long now = android.os.SystemClock.uptimeMillis();
+        return new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_HOME, 0, 0, id, 0);
+    }
+
+    private static void assertPressOver(HomeKeys hk) {
+        Assert.assertFalse((boolean) ReflectionHelpers.getField(hk, "taken"));
+        Assert.assertFalse((boolean) ReflectionHelpers.getField(hk, "waiting"));
+        Assert.assertFalse("the filter isn't left waiting for a release", (boolean) ReflectionHelpers.getField(hk, "holding"));
+    }
+
+    @Test
+    public void aRemoteDroppingMidPressOpensNoControlCenter() {
+        Previews.set(c, false);
+        HomeKeys hk = connected();
+        InputManager.InputDeviceListener devices = ReflectionHelpers.getField(hk, "devices");
+        Assert.assertTrue(hk.onKeyEvent(homeDown(5)));
+        run(300);
+        // the Bluetooth link goes before the hold's 550 ms: no release will ever come
+        devices.onInputDeviceRemoved(5);
+        run(1_500);
+        assertPressOver(hk);
+        hk.onUnbind(new Intent());
+    }
+
+    @Test
+    public void aRemoteDroppingDuringAHoldLetsTheFilterGo() {
+        Previews.set(c, false);
+        HomeKeys hk = connected();
+        InputManager.InputDeviceListener devices = ReflectionHelpers.getField(hk, "devices");
+        Assert.assertTrue(hk.onKeyEvent(homeDown(5)));
+        run(700);
+        Assert.assertTrue("held: Control Center's hold", (boolean) ReflectionHelpers.getField(hk, "holding"));
+        // the link times out seconds later, the release never sent
+        devices.onInputDeviceRemoved(6);
+        Assert.assertTrue("another device going changes nothing", (boolean) ReflectionHelpers.getField(hk, "holding"));
+        devices.onInputDeviceRemoved(5);
+        assertPressOver(hk);
+        hk.onUnbind(new Intent());
+    }
 }

@@ -87,18 +87,15 @@ public class SpeedSheetTest {
         Field w = HomeActivity.class.getDeclaredField("warm");
         w.setAccessible(true);
         w.setBoolean(null, true);
+        HomeTestSupport.resetHomeCache();
         // no press waiting from another test's clock: the frames are looked at at once
         HomeActivity.lastKeyAt = 0;
     }
 
     @After
     public void tearDown() throws Exception {
-        if (controller != null) {
-            try {
-                controller.pause().stop().destroy();
-            } catch (Throwable ignored) {
-            }
-        }
+        HomeTestSupport.destroyQuietly(controller);
+        controller = null;
         ShadowLooper.idleMainLooper();
         Ui.light = wasLight;
     }
@@ -124,6 +121,7 @@ public class SpeedSheetTest {
         controller = Robolectric.buildActivity(HomeActivity.class).setup();
         HomeActivity a = controller.get();
         run(1500);
+        HomeTestSupport.awaitAppsRead(a);
         List<AppRepo.App> apps = field(a, "apps");
         apps.clear();
         apps.addAll(fake);

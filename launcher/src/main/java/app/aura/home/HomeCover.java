@@ -4,7 +4,6 @@ import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
@@ -123,6 +122,7 @@ final class HomeCover {
         private final Matrix m = new Matrix();
         private final Bitmap blur = Backdrop.lastBlur;
         private final String clock;
+        private float textY;
 
         Cover(Context c) {
             super(c);
@@ -130,7 +130,9 @@ final class HomeCover {
             setFocusableInTouchMode(true);
             time.setColor(0xE6FFFFFF);
             time.setTextAlign(Paint.Align.CENTER);
-            time.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+            time.setTypeface(Ui.thin != null ? Ui.thin : Typeface.create("sans-serif-light", Typeface.NORMAL));
+            time.setLetterSpacing(-0.035f);
+            time.setFontFeatureSettings("tnum");
             time.setShadowLayer(12f, 0f, 2f, 0x66000000);
             Calendar now = Calendar.getInstance();
             clock = DateFormat.format(DateFormat.is24HourFormat(c) ? "H:mm" : "h:mm", now).toString();
@@ -138,8 +140,10 @@ final class HomeCover {
 
         @Override
         protected void onSizeChanged(int w, int h, int ow, int oh) {
-            shade.setShader(new LinearGradient(0, 0, 0, h, 0x8C05070C, 0xD905070C, Shader.TileMode.CLAMP));
+            shade.setShader(new LinearGradient(0, 0, 0, h, 0x99060709, 0xE0060709, Shader.TileMode.CLAMP));
             time.setTextSize(h * 0.16f);
+            Paint.FontMetrics fm = time.getFontMetrics();
+            textY = (h - fm.ascent - fm.descent) / 2f;
             if (blur != null && blur.getWidth() > 0 && blur.getHeight() > 0) {
                 float k = Math.max(w / (float) blur.getWidth(), h / (float) blur.getHeight());
                 m.setScale(k, k);
@@ -149,10 +153,10 @@ final class HomeCover {
 
         @Override
         protected void onDraw(Canvas c) {
-            c.drawColor(Color.rgb(5, 7, 12));
+            c.drawColor(0xFF060709);
             if (blur != null && !blur.isRecycled()) c.drawBitmap(blur, m, pic);
             c.drawRect(0, 0, getWidth(), getHeight(), shade);
-            c.drawText(clock, getWidth() / 2f, getHeight() * 0.5f, time);
+            c.drawText(clock, getWidth() / 2f, textY, time);
         }
 
         @Override

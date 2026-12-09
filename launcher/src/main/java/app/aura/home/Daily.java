@@ -4,14 +4,8 @@ import android.app.job.JobInfo;
 import android.app.job.JobScheduler;
 import android.content.ComponentName;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Matrix;
-import android.graphics.Paint;
-import android.graphics.drawable.BitmapDrawable;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -20,21 +14,14 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InterruptedIOException;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Calendar;
 import java.util.Date;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 
 /**
  * The background job's schedule and two helpers the photograph sources share (a headline from a
@@ -51,25 +38,48 @@ final class Daily {
 
     // ---- scheduling --------------------------------------------------------------------------
 
-    /** A check every few hours whenever there's a network, plus one shortly if today's photo isn't in yet. */
+    /** A check every few hours on unmetered networks with free storage, plus a catch-up when hungry/stale. */
     static void schedule(Context c) {
         JobScheduler js = Compat.svc(c, JobScheduler.class);
         if (js == null) return;
         ComponentName job = new ComponentName(c, DailyJob.class);
-        if (!Compat.pending(js, JOB_DAILY)) {
-            js.schedule(new JobInfo.Builder(JOB_DAILY, job)
-                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+        // a TV that updated keeps the job its last version made: one waiting with older rules
+        // (any network, a nearly full disk) is made again with today's
+        if (!upToDate(waiting(js, JOB_DAILY))) {
+            JobInfo.Builder b = new JobInfo.Builder(JOB_DAILY, job)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
                     .setPeriodic(6 * 3_600_000L)
-                    .setPersisted(true)
-                    .build());
+                    .setPersisted(true);
+            if (android.os.Build.VERSION.SDK_INT >= 26) b.setRequiresStorageNotLow(true);
+            js.schedule(b.build());
         }
-        if ((Gallery.hungry(c) || Picks.stale(c) || Fresh.stale(c)) && !Compat.pending(js, JOB_NOW)) {
-            js.schedule(new JobInfo.Builder(JOB_NOW, job)
-                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                    // just after the TV started, Android is busy enough: the catch-up waits a few minutes
-                    .setMinimumLatency(Compat.justBooted() ? 180_000 : 20_000)
-                    .build());
+        if ((Gallery.hungry(c) || Picks.stale(c) || Fresh.stale(c)) && !upToDate(waiting(js, JOB_NOW))) {
+            JobInfo.Builder b = new JobInfo.Builder(JOB_NOW, job)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
+                    // just after the TV started, Android is busy enough: the catch-up waits a few minutes;
+                    // otherwise two, past the first minute of home after an update, which is the slowest
+                    .setMinimumLatency(Compat.justBooted() ? 180_000 : 120_000);
+            if (android.os.Build.VERSION.SDK_INT >= 26) b.setRequiresStorageNotLow(true);
+            js.schedule(b.build());
         }
+    }
+
+    /** The job with this id that is waiting, or null. */
+    static JobInfo waiting(JobScheduler js, int id) {
+        if (js == null) return null;
+        try {
+            for (JobInfo j : js.getAllPendingJobs()) if (j.getId() == id) return j;
+        } catch (RuntimeException ignored) {
+        }
+        return null;
+    }
+
+    /** Whether a waiting job already asks for an unmetered network and (Android 8+) free storage. */
+    @SuppressWarnings("deprecation")
+    static boolean upToDate(JobInfo j) {
+        if (j == null) return false;
+        if (j.getNetworkType() != JobInfo.NETWORK_TYPE_UNMETERED) return false;
+        return android.os.Build.VERSION.SDK_INT < 26 || j.isRequireStorageNotLow();
     }
 
     // ---- reading (for the backdrop) ----------------------------------------------------------
@@ -78,10 +88,11 @@ final class Daily {
     static void soon(Context c) {
         JobScheduler js = Compat.svc(c, JobScheduler.class);
         if (js == null) return;
-        js.schedule(new JobInfo.Builder(JOB_NOW, new ComponentName(c, DailyJob.class))
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setMinimumLatency(3_000)
-                .build());
+        JobInfo.Builder b = new JobInfo.Builder(JOB_NOW, new ComponentName(c, DailyJob.class))
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
+                .setMinimumLatency(3_000);
+        if (android.os.Build.VERSION.SDK_INT >= 26) b.setRequiresStorageNotLow(true);
+        js.schedule(b.build());
     }
 
     static String today() {
@@ -135,7 +146,7 @@ final class Daily {
                 warmth += (Color.red(p) - Color.blue(p)) / 255f;
             }
         }
-        s.recycle();
+        if (s != b) s.recycle();
         luma /= n;
         warmth /= n;
         if (luma < 0.2f) return "night";
@@ -163,12 +174,6 @@ final class Daily {
             t = t.replaceAll("(?i)\\s+(in|at|of|on|the|and|with|from|a|an|to|by|its|their)$", "").trim();
         }
         return t;
-    }
-
-    private static String cut(String s, int max) {
-        if (s.length() <= max) return s;
-        int sp = s.lastIndexOf(' ', max - 1);
-        return s.substring(0, sp > max / 2 ? sp : max - 1).trim() + "…";
     }
 
     // ---- index ---------------------------------------------------------------------------------

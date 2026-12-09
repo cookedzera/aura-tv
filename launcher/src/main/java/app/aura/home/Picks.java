@@ -132,7 +132,7 @@ final class Picks {
     private static final String DIR = "picks", INDEX = "picks2.json";
     private static final String MAZE = "https://api.tvmaze.com/shows?page=", TMDB = "https://api.themoviedb.org/3",
             POSTER = "https://image.tmdb.org/t/p/w342", BACKDROP = "https://image.tmdb.org/t/p/w1280";
-    private static final String UA = "AuraTV/7 (open-source Android TV home screen)";
+    private static final String UA = "AuraTV/8.0 (open-source Android TV home screen)";
     private static final long WEEK = 7L * 24 * 3_600_000;
     private static final int POOL = 30;
     private static final Object LOCK = new Object();
@@ -277,6 +277,11 @@ final class Picks {
         return Continue.picture(p.poster, 600);
     }
 
+    /** The poster just large enough to fill a {@code w} x {@code h} view, cropped (Control Center's small one). */
+    static Bitmap poster(Pick p, int w, int h) {
+        return Continue.picture(p.poster, w, h);
+    }
+
     /** Its trailer: straight to the video on YouTube when TMDB named one, else a search there, else the TV's own search. */
     static Intent watch(Context c, Pick p) {
         PackageManager pm = c.getPackageManager();
@@ -301,7 +306,7 @@ final class Picks {
             if (HomeKeys.allowed(c, pkg) && yt.resolveActivity(pm) != null) return yt;
         }
         Intent global = new Intent("android.search.action.GLOBAL_SEARCH").putExtra(android.app.SearchManager.QUERY, p.query);
-        if (global.resolveActivity(pm) != null) return global;
+        if (Compat.resolvesAllowed(c, global)) return global;
         // nothing that searches: YouTube's page for the trailer, in whatever opens links
         return new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(p.query + " trailer")));
     }
@@ -887,12 +892,25 @@ final class Picks {
         try {
             return call.at(wasAlt ? alt : url);
         } catch (IOException e) {
-            // an answer that says no (a wrong key, a title that's gone) is an answer: only silence is tried elsewhere
-            if (e.getMessage() != null && e.getMessage().startsWith("HTTP ")) throw e;
+            // An actual TMDB API error (bad key 401, not found 404, bad request 400/422) is an answer;
+            // silence, timeouts, and ISP block pages (403/451/5xx) try TMDB's other address.
+            if (!shouldFailOver(e)) throw e;
             byte[] got = call.at(wasAlt ? url : alt);
             useAlt = !wasAlt;
             if (c != null) Prefs.device(c).edit().putBoolean(USE_ALT, useAlt).apply();
             return got;
+        }
+    }
+
+    /** True when a TMDB failure is transport-level or an ISP/gateway block page (403/451/5xx) worth trying TMDB_ALT for. */
+    static boolean shouldFailOver(IOException e) {
+        String msg = e == null ? null : e.getMessage();
+        if (msg == null || !msg.startsWith("HTTP ")) return true;
+        try {
+            int code = Integer.parseInt(msg.substring(5).trim());
+            return code == 403 || code == 451 || code >= 500;
+        } catch (NumberFormatException ignored) {
+            return true;
         }
     }
 
@@ -906,6 +924,11 @@ final class Picks {
         } finally {
             con.disconnect();
         }
+    }
+
+    /** A TMDB call for {@link Gallery}'s film and anime wallpapers: {@code path} after /3, signed like every other. */
+    static JSONObject tmdbJson(Context c, String path) throws IOException, JSONException {
+        return json(get(TMDB + path, c));
     }
 
     /** A picture's bytes, for {@link Watch}'s posters. */

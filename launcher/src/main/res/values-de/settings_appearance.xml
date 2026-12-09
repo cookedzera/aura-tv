@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_appearance">Erscheinungsbild</string>
+    <string name="home_appearance_light">Hell</string>
+    <string name="home_appearance_dark">Dunkel</string>
+    <string name="help_home_appearance">Legt die Tönung der Glasflächen auf dem Startbildschirm fest.</string>
+</resources>

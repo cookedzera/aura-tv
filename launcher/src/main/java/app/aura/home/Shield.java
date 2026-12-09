@@ -3,7 +3,6 @@ package app.aura.home;
 import android.Manifest;
 import android.content.ContentResolver;
 import android.content.Context;
-import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
 import android.net.Network;
@@ -14,6 +13,8 @@ import android.provider.Settings;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.util.Arrays;
 import java.util.Random;
 
@@ -142,6 +143,7 @@ final class Shield {
     static boolean verify(Context c) {
         if (android.os.Build.VERSION.SDK_INT < 28) return false;
         ConnectivityManager cm = Compat.svc(c, ConnectivityManager.class);
+        if (cm == null) return false;
         String want = host(c);
         long start = SystemClock.uptimeMillis(), until = start + 15_000;
         SystemClock.sleep(300);
@@ -192,7 +194,11 @@ final class Shield {
      * empty. Null if it can't be reached. Off the main thread.
      */
     static Probe probe(String host) {
-        try (SSLSocket s = (SSLSocket) SSLSocketFactory.getDefault().createSocket(host, 853)) {
+        Socket raw = new Socket();
+        SSLSocket s = null;
+        try {
+            raw.connect(new InetSocketAddress(host, 853), 4_000);
+            s = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault()).createSocket(raw, host, 853, true);
             s.setSoTimeout(5_000);
             s.startHandshake();
             if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(host, s.getSession())) return null;
@@ -210,6 +216,12 @@ final class Shield {
             return new Probe(t[1], empty(ad));
         } catch (IOException | RuntimeException e) {
             return null;
+        } finally {
+            try {
+                if (s != null) s.close();
+                else raw.close();
+            } catch (IOException ignored) {
+            }
         }
     }
 

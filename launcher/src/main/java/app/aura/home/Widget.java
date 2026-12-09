@@ -12,10 +12,12 @@ import android.view.accessibility.AccessibilityNodeInfo;
 final class Widget extends GlassFrame {
     Runnable onClick, onLongClick;
     private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint focusSheen = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shadowPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final android.graphics.Matrix shadowMatrix = new android.graphics.Matrix();
     private final ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
     private android.graphics.Bitmap shadow;
+    private int lastRingKey;
     private float focus, focusFrom, focusTo;
     private boolean longFired;
 
@@ -23,6 +25,7 @@ final class Widget extends GlassFrame {
         super(c, b, 26, 0.42f);
         frost = 0.11f;
         setFocusable(true);
+        setClickable(true);
         setClipContent(false);
         ring.setStyle(Paint.Style.STROKE);
         ring.setStrokeWidth(Ui.dpf(2f));
@@ -33,11 +36,31 @@ final class Widget extends GlassFrame {
         });
     }
 
+    private void syncRing(int h) {
+        if (h <= 0) return;
+        int top = Ui.ringTop(), bot = Ui.ringBottom();
+        boolean hc = Ui.highContrast;
+        int key = 17;
+        key = 31 * key + h;
+        key = 31 * key + top;
+        key = 31 * key + bot;
+        key = 31 * key + (hc ? 1 : 0);
+        if (key == 0) key = 1;
+        if (key == lastRingKey) return;
+        lastRingKey = key;
+        ring.setStrokeWidth(Ui.dpf(hc ? 3.0f : 2.0f));
+        ring.setShader(new android.graphics.LinearGradient(0, 0, 0, h, top, bot,
+                android.graphics.Shader.TileMode.CLAMP));
+    }
+
     @Override
     protected void onSizeChanged(int w, int h, int ow, int oh) {
         super.onSizeChanged(w, h, ow, oh);
-        ring.setShader(new android.graphics.LinearGradient(0, 0, 0, h, Ui.RING_TOP, Ui.RING_BOTTOM,
-                android.graphics.Shader.TileMode.CLAMP));
+        syncRing(h);
+        if (w > 0 && h > 0) {
+            focusSheen.setShader(new android.graphics.LinearGradient(0, 0, w * 0.55f, h,
+                    0x24FFFFFF, 0x00FFFFFF, android.graphics.Shader.TileMode.CLAMP));
+        }
         shadow = w > 0 && h > 0 ? Ui.shadow(w, h, radius) : null;
     }
 
@@ -58,10 +81,20 @@ final class Widget extends GlassFrame {
     protected void dispatchDraw(Canvas c) {
         super.dispatchDraw(c);
         if (focus > 0f) {
+            int w = getWidth(), h = getHeight();
+            if (!Ui.light && w > 0 && h > 0) {
+                if (focusSheen.getShader() == null) {
+                    focusSheen.setShader(new android.graphics.LinearGradient(0, 0, w * 0.55f, h,
+                            0x24FFFFFF, 0x00FFFFFF, android.graphics.Shader.TileMode.CLAMP));
+                }
+                focusSheen.setAlpha(Math.round(255 * focus));
+                c.drawRoundRect(0, 0, w, h, radius, radius, focusSheen);
+            }
+            syncRing(h);
             // settles outward into place as it lights
-            float o = Ui.dpf(2.5f + focus);
+            float o = ring.getStrokeWidth() / 2f + Ui.dpf(1.0f) * (0.4f + 0.6f * focus);
             ring.setAlpha(Math.round(255 * focus));
-            c.drawRoundRect(-o, -o, getWidth() + o, getHeight() + o, radius + o, radius + o, ring);
+            c.drawRoundRect(-o, -o, w + o, h + o, radius + o, radius + o, ring);
         }
     }
 
@@ -77,7 +110,7 @@ final class Widget extends GlassFrame {
         anim.start();
         // LOW: no elevation (the baked shadow above is the only one) and no overshoot
         animate().scaleX(gained ? 1.035f : 1f).scaleY(gained ? 1.035f : 1f).translationZ(gained && !low ? Ui.dpf(14) : 0f)
-                .setInterpolator(!gained ? Ui.DECEL : low ? Ui.EASE_DECEL : Ui.SPRING)
+                .setInterpolator(!gained ? Ui.DECEL : low || Ui.reduceMotion ? Ui.EASE_DECEL : Ui.SPRING)
                 .setDuration(!gained ? (low ? Ui.APP_FOCUS_OUT : 240) : low ? Ui.LOW_FOCUS_IN : 460).setStartDelay(0)
                 .setUpdateListener(null).start();
     }
@@ -133,12 +166,44 @@ final class Widget extends GlassFrame {
         return super.onKeyUp(code, e);
     }
 
+    @Override
+    public boolean performClick() {
+        super.performClick();
+        if (onClick != null) {
+            onClick.run();
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean performLongClick() {
+        if (onLongClick != null) {
+            onLongClick.run();
+            return true;
+        }
+        return super.performLongClick();
+    }
+
+    @Override
+    public boolean onTouchEvent(android.view.MotionEvent e) {
+        if (!isEnabled()) return super.onTouchEvent(e);
+        int act = e.getActionMasked();
+        if (act == android.view.MotionEvent.ACTION_DOWN) {
+            setLongClickable(onLongClick != null);
+            press(true);
+        } else if (act == android.view.MotionEvent.ACTION_UP || act == android.view.MotionEvent.ACTION_CANCEL) {
+            press(false);
+        }
+        return super.onTouchEvent(e);
+    }
+
     private void press(boolean down) {
         boolean low = Ui.light;
         float s = down ? 0.99f : (isFocused() ? 1.035f : 1f);
         float z = low ? 0f : down ? Ui.dpf(6) : (isFocused() ? Ui.dpf(14) : 0f);
         animate().scaleX(s).scaleY(s).translationZ(z)
                 .setDuration(down ? 90 : 300).setStartDelay(0)
-                .setInterpolator(down || low ? Ui.DECEL : Ui.SPRING).setUpdateListener(null).start();
+                .setInterpolator(down || low ? Ui.DECEL : Ui.reduceMotion ? Ui.EASE_DECEL : Ui.SPRING).setUpdateListener(null).start();
     }
 }

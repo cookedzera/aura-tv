@@ -23,7 +23,8 @@ final class Habits {
             "com.amazon.venezia", "com.amazon.vizzini", "com.amazon.tv.launcher", "com.amazon.firehomestarter",
             "com.amazon.tv.leanbacklauncher", "com.amazon.tv.settings", "com.amazon.tv.settings.v2",
             "com.amazon.tv.quicksettings.ui", "com.amazon.ssm", "com.amazon.device.settings",
-            "com.amazon.ags.app", "com.amazon.avls.experience", "com.google.android.apps.tv.launcherx",
+            "com.amazon.ags.app", "com.amazon.avls.experience", "com.amazon.ftv.profilepicker",
+            "com.google.android.apps.tv.launcherx",
             "com.google.android.tvlauncher", "com.google.android.tungsten.setupwraith",
             "com.google.android.katniss", "com.android.tv.settings", "com.android.settings",
             "com.android.systemui", "com.android.vending", "com.realtek.keyintercept"
@@ -58,6 +59,13 @@ final class Habits {
         return forNow(c, null);
     }
 
+    /**
+     * Lightweight lock for in-memory caches and quick local prefs ({@link #opened}, {@link #lastOpened},
+     * {@link #close}); {@link #QUERY_LOCK} serializes background {@link UsageStatsManager} IPC so
+     * main-thread callers never stall on usage-stats queries. Lock order: QUERY_LOCK -> CACHE_LOCK.
+     */
+    private static final Object CACHE_LOCK = new Object(), QUERY_LOCK = new Object();
+
     /** The last scores worked out, for which hour and when: four weeks of history isn't read on every press of Home. */
     private static Map<String, Float> keptScore;
     private static java.util.Set<String> keptUsed;
@@ -70,21 +78,35 @@ final class Habits {
      * TV used every day, and every return to home asked again: the answer is kept for ten minutes
      * within the same hour, when it can hardly have changed.
      */
-    static synchronized Map<String, Float> forNow(Context c, java.util.Set<String> used) {
+    static Map<String, Float> forNow(Context c, java.util.Set<String> used) {
         int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
         long at = android.os.SystemClock.elapsedRealtime();
-        if (keptScore != null && hour == keptHour && at - keptAt < 10 * 60_000L) {
-            if (used != null) used.addAll(keptUsed);
-            return new HashMap<>(keptScore);
+        synchronized (CACHE_LOCK) {
+            if (keptScore != null && hour == keptHour && at - keptAt < 10 * 60_000L) {
+                if (used != null) used.addAll(keptUsed);
+                return new HashMap<>(keptScore);
+            }
         }
-        java.util.Set<String> seen = new java.util.HashSet<>();
-        Map<String, Float> score = scores(c, seen);
-        keptScore = score;
-        keptUsed = seen;
-        keptHour = hour;
-        keptAt = at;
-        if (used != null) used.addAll(seen);
-        return new HashMap<>(score);
+        synchronized (QUERY_LOCK) {
+            hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+            at = android.os.SystemClock.elapsedRealtime();
+            synchronized (CACHE_LOCK) {
+                if (keptScore != null && hour == keptHour && at - keptAt < 10 * 60_000L) {
+                    if (used != null) used.addAll(keptUsed);
+                    return new HashMap<>(keptScore);
+                }
+            }
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            Map<String, Float> score = scores(c, seen);
+            synchronized (CACHE_LOCK) {
+                keptScore = score;
+                keptUsed = seen;
+                keptHour = hour;
+                keptAt = at;
+            }
+            if (used != null) used.addAll(seen);
+            return new HashMap<>(score);
+        }
     }
 
     private static Map<String, Float> scores(Context c, java.util.Set<String> used) {
@@ -149,44 +171,68 @@ final class Habits {
     private static final Map<String, Long> seen = new HashMap<>();
     private static long seenTo;
 
-    static synchronized java.util.LinkedHashMap<String, Long> recentList(Context c, java.util.Set<String> allowed, int max) {
+    static java.util.LinkedHashMap<String, Long> recentList(Context c, java.util.Set<String> allowed, int max) {
         java.util.LinkedHashMap<String, Long> out = new java.util.LinkedHashMap<>();
         long now = System.currentTimeMillis();
         Map<String, Long> last = new HashMap<>();
-        // without usage access, Aura's own list is still there
-        if (granted(c)) {
-            // a week of history is read once; after that only what's new (with a minute's overlap,
-            // as events can land late), so the list is quick to read the moment Home is pressed twice
-            long from = now - 7 * DAY;
-            if (seenTo > 0 && seenTo <= now) from = Math.max(from, seenTo - 60_000);
-            else seen.clear();
-            UsageStatsManager usm = Compat.svc(c, UsageStatsManager.class);
-            UsageEvents events = usm != null ? usm.queryEvents(from, now) : null;
-            UsageEvents.Event e = new UsageEvents.Event();
-            while (events != null && events.hasNextEvent()) {
-                events.getNextEvent(e);
-                if (e.getEventType() == UsageEvents.Event.MOVE_TO_FOREGROUND && e.getPackageName() != null) {
-                    seen.put(e.getPackageName(), e.getTimeStamp());
+        synchronized (QUERY_LOCK) {
+            // without usage access, Aura's own list is still there
+            if (granted(c)) {
+                // a week of history is read once; after that only what's new (with a minute's overlap,
+                // as events can land late), so the list is quick to read the moment Home is pressed twice
+                long from = now - 7 * DAY;
+                if (seenTo > 0 && seenTo <= now) from = Math.max(from, seenTo - 60_000);
+                else seen.clear();
+                UsageStatsManager usm = Compat.svc(c, UsageStatsManager.class);
+                UsageEvents events = usm != null ? usm.queryEvents(from, now) : null;
+                UsageEvents.Event e = new UsageEvents.Event();
+                while (events != null && events.hasNextEvent()) {
+                    events.getNextEvent(e);
+                    if (e.getEventType() == UsageEvents.Event.MOVE_TO_FOREGROUND && e.getPackageName() != null) {
+                        seen.put(e.getPackageName(), e.getTimeStamp());
+                    }
+                }
+                seenTo = now;
+                for (Map.Entry<String, Long> s : seen.entrySet()) {
+                    if (allowed.contains(s.getKey()) && !isSystemNoise(s.getKey()) && s.getValue() >= now - 7 * DAY) last.put(s.getKey(), s.getValue());
                 }
             }
-            seenTo = now;
-            for (Map.Entry<String, Long> s : seen.entrySet()) {
-                if (allowed.contains(s.getKey()) && !isSystemNoise(s.getKey()) && s.getValue() >= now - 7 * DAY) last.put(s.getKey(), s.getValue());
+            // Android's history on some TVs only reaches back to the last power-on: Aura's own list
+            // of what it opened fills in the rest, and learns from what Android still remembers.
+            // Never strip apps outside {@code allowed} from the shared TV store: a Kids profile or
+            // watchable-only widget pass must not erase other profiles' or utility apps' history.
+            Map<String, Long> closed;
+            synchronized (CACHE_LOCK) {
+                android.content.SharedPreferences p = c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE);
+                Map<String, Long> kept = read(p.getString("recent", "{}"));
+                boolean updated = false;
+                for (Map.Entry<String, Long> e2 : last.entrySet()) {
+                    Long prev = kept.get(e2.getKey());
+                    if (prev == null || e2.getValue() > prev) {
+                        kept.put(e2.getKey(), e2.getValue());
+                        updated = true;
+                    }
+                }
+                while (kept.size() > 30) {
+                    String oldest = null;
+                    for (Map.Entry<String, Long> e2 : kept.entrySet()) {
+                        if (oldest == null || e2.getValue() < kept.get(oldest)) oldest = e2.getKey();
+                    }
+                    if (oldest == null) break;
+                    kept.remove(oldest);
+                    updated = true;
+                }
+                if (updated) p.edit().putString("recent", write(kept)).apply();
+                for (Map.Entry<String, Long> k : kept.entrySet()) {
+                    if (allowed.contains(k.getKey()) && !isSystemNoise(k.getKey()) && (!last.containsKey(k.getKey()) || last.get(k.getKey()) < k.getValue())) last.put(k.getKey(), k.getValue());
+                }
+                // closed in the switcher: gone until it's used again
+                closed = read(p.getString("closed", "{}"));
             }
-        }
-        // Android's history on some TVs only reaches back to the last power-on: Aura's own list
-        // of what it opened fills in the rest, and learns from what Android still remembers
-        android.content.SharedPreferences p = c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE);
-        Map<String, Long> kept = read(p.getString("recent", "{}"));
-        for (Map.Entry<String, Long> k : kept.entrySet()) {
-            if (allowed.contains(k.getKey()) && !isSystemNoise(k.getKey()) && (!last.containsKey(k.getKey()) || last.get(k.getKey()) < k.getValue())) last.put(k.getKey(), k.getValue());
-        }
-        p.edit().putString("recent", write(last)).apply();
-        // closed in the switcher: gone until it's used again
-        Map<String, Long> closed = read(p.getString("closed", "{}"));
-        for (Map.Entry<String, Long> k : closed.entrySet()) {
-            Long t = last.get(k.getKey());
-            if (t != null && t <= k.getValue()) last.remove(k.getKey());
+            for (Map.Entry<String, Long> k : closed.entrySet()) {
+                Long t = last.get(k.getKey());
+                if (t != null && t <= k.getValue()) last.remove(k.getKey());
+            }
         }
         java.util.List<Map.Entry<String, Long>> sorted = new java.util.ArrayList<>(last.entrySet());
         java.util.Collections.sort(sorted, (a, b) -> Long.compare(b.getValue(), a.getValue()));
@@ -198,33 +244,39 @@ final class Habits {
     }
 
     /** When each app was last opened from Aura, for a category row sorted by Recently used. */
-    static synchronized Map<String, Long> lastOpened(Context c) {
-        return read(c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE).getString("recent", "{}"));
+    static Map<String, Long> lastOpened(Context c) {
+        synchronized (CACHE_LOCK) {
+            return read(c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE).getString("recent", "{}"));
+        }
     }
 
     /** An app was just opened from Aura: remembered for the switcher even across restarts. */
-    static synchronized void opened(Context c, String pkg) {
+    static void opened(Context c, String pkg) {
         if (pkg == null || isSystemNoise(pkg)) return;
-        android.content.SharedPreferences p = c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE);
-        Map<String, Long> kept = read(p.getString("recent", "{}"));
-        kept.put(pkg, System.currentTimeMillis());
-        // the newest few dozen are plenty
-        if (kept.size() > 30) {
-            String oldest = null;
-            for (Map.Entry<String, Long> e : kept.entrySet()) if (oldest == null || e.getValue() < kept.get(oldest)) oldest = e.getKey();
-            kept.remove(oldest);
+        synchronized (CACHE_LOCK) {
+            android.content.SharedPreferences p = c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE);
+            Map<String, Long> kept = read(p.getString("recent", "{}"));
+            kept.put(pkg, System.currentTimeMillis());
+            // the newest few dozen are plenty
+            if (kept.size() > 30) {
+                String oldest = null;
+                for (Map.Entry<String, Long> e : kept.entrySet()) if (oldest == null || e.getValue() < kept.get(oldest)) oldest = e.getKey();
+                kept.remove(oldest);
+            }
+            p.edit().putString("recent", write(kept)).apply();
         }
-        p.edit().putString("recent", write(kept)).apply();
     }
 
     /** Closed from the switcher: out of the list until it's next opened. */
-    static synchronized void close(Context c, String pkg) {
-        android.content.SharedPreferences p = c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE);
-        Map<String, Long> closed = read(p.getString("closed", "{}"));
-        closed.put(pkg, System.currentTimeMillis());
-        Map<String, Long> kept = read(p.getString("recent", "{}"));
-        kept.remove(pkg);
-        p.edit().putString("closed", write(closed)).putString("recent", write(kept)).apply();
+    static void close(Context c, String pkg) {
+        synchronized (CACHE_LOCK) {
+            android.content.SharedPreferences p = c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE);
+            Map<String, Long> closed = read(p.getString("closed", "{}"));
+            closed.put(pkg, System.currentTimeMillis());
+            Map<String, Long> kept = read(p.getString("recent", "{}"));
+            kept.remove(pkg);
+            p.edit().putString("closed", write(closed)).putString("recent", write(kept)).apply();
+        }
     }
 
     static String ago(long ms) {
@@ -269,52 +321,66 @@ final class Habits {
     private static Map<String, Long> memo;
     private static long memoAt;
 
-    private static synchronized Map<String, Long> today(Context c) {
-        long now = System.currentTimeMillis(), boot = now - android.os.SystemClock.elapsedRealtime();
-        if (memo != null && now - memoAt >= 0 && now - memoAt < 20_000) return new HashMap<>(memo);
-        Calendar cal = Calendar.getInstance();
-        cal.set(Calendar.HOUR_OF_DAY, 0);
-        cal.set(Calendar.MINUTE, 0);
-        cal.set(Calendar.SECOND, 0);
-        cal.set(Calendar.MILLISECOND, 0);
-        long midnight = cal.getTimeInMillis();
-        String day = String.valueOf(midnight);
-        android.content.SharedPreferences p = c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE);
-        Map<String, Long> thisBoot = foreground(c, Math.max(midnight, boot), now);
-        Map<String, Long> carried;
-        if (!day.equals(p.getString("day", ""))) {
-            // first look today: whatever Android still holds from earlier boots is the starting point
-            carried = new HashMap<>();
-            UsageStatsManager usm = Compat.svc(c, UsageStatsManager.class);
-            Map<String, UsageStats> agg = usm != null ? usm.queryAndAggregateUsageStats(midnight, now) : null;
-            if (agg != null) {
-                for (UsageStats s : agg.values()) {
-                    long before = s.getTotalTimeInForeground() - (thisBoot.containsKey(s.getPackageName()) ? thisBoot.get(s.getPackageName()) : 0);
-                    if (before > 0) carried.put(s.getPackageName(), before);
+    private static Map<String, Long> today(Context c) {
+        long now = System.currentTimeMillis();
+        synchronized (CACHE_LOCK) {
+            if (memo != null && now - memoAt >= 0 && now - memoAt < 20_000) return new HashMap<>(memo);
+        }
+        synchronized (QUERY_LOCK) {
+            now = System.currentTimeMillis();
+            synchronized (CACHE_LOCK) {
+                if (memo != null && now - memoAt >= 0 && now - memoAt < 20_000) return new HashMap<>(memo);
+            }
+            long uptime = android.os.SystemClock.elapsedRealtime();
+            long boot = now - uptime;
+            Calendar cal = Calendar.getInstance();
+            cal.set(Calendar.HOUR_OF_DAY, 0);
+            cal.set(Calendar.MINUTE, 0);
+            cal.set(Calendar.SECOND, 0);
+            cal.set(Calendar.MILLISECOND, 0);
+            long midnight = cal.getTimeInMillis();
+            String day = String.valueOf(midnight);
+            android.content.SharedPreferences p = c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE);
+            Map<String, Long> thisBoot = foreground(c, Math.max(midnight, boot), now);
+            Map<String, Long> carried;
+            if (!day.equals(p.getString("day", ""))) {
+                // first look today: whatever Android still holds from earlier boots is the starting point
+                carried = new HashMap<>();
+                UsageStatsManager usm = Compat.svc(c, UsageStatsManager.class);
+                Map<String, UsageStats> agg = usm != null ? usm.queryAndAggregateUsageStats(midnight, now) : null;
+                if (agg != null) {
+                    for (UsageStats s : agg.values()) {
+                        long before = s.getTotalTimeInForeground() - (thisBoot.containsKey(s.getPackageName()) ? thisBoot.get(s.getPackageName()) : 0);
+                        if (before > 0) carried.put(s.getPackageName(), before);
+                    }
+                }
+            } else {
+                carried = read(p.getString("carried", "{}"));
+                long savedUptime = p.getLong("uptime", -1L);
+                boolean rebooted = savedUptime >= 0 ? uptime + 5_000L < savedUptime : Math.abs(p.getLong("boot", 0) - boot) > 60_000;
+                if (rebooted) {
+                    // the TV restarted: the last boot's time joins what's carried, taking whichever is
+                    // larger of what Aura last saw and what Android managed to save of it
+                    Map<String, Long> last = read(p.getString("last", "{}"));
+                    Map<String, Long> saved = foreground(c, Math.max(midnight, p.getLong("boot", midnight)), boot);
+                    for (String k : saved.keySet()) if (!last.containsKey(k) || saved.get(k) > last.get(k)) last.put(k, saved.get(k));
+                    for (Map.Entry<String, Long> e : last.entrySet()) {
+                        carried.put(e.getKey(), (carried.containsKey(e.getKey()) ? carried.get(e.getKey()) : 0) + e.getValue());
+                    }
                 }
             }
-        } else {
-            carried = read(p.getString("carried", "{}"));
-            if (Math.abs(p.getLong("boot", 0) - boot) > 60_000) {
-                // the TV restarted: the last boot's time joins what's carried, taking whichever is
-                // larger of what Aura last saw and what Android managed to save of it
-                Map<String, Long> last = read(p.getString("last", "{}"));
-                Map<String, Long> saved = foreground(c, Math.max(midnight, p.getLong("boot", midnight)), boot);
-                for (String k : saved.keySet()) if (!last.containsKey(k) || saved.get(k) > last.get(k)) last.put(k, saved.get(k));
-                for (Map.Entry<String, Long> e : last.entrySet()) {
-                    carried.put(e.getKey(), (carried.containsKey(e.getKey()) ? carried.get(e.getKey()) : 0) + e.getValue());
-                }
+            p.edit().putString("day", day).putLong("boot", boot).putLong("uptime", uptime).putString("carried", write(carried))
+                    .putString("last", write(thisBoot)).apply();
+            Map<String, Long> total = new HashMap<>(carried);
+            for (Map.Entry<String, Long> e : thisBoot.entrySet()) {
+                total.put(e.getKey(), (total.containsKey(e.getKey()) ? total.get(e.getKey()) : 0) + e.getValue());
             }
+            synchronized (CACHE_LOCK) {
+                memo = total;
+                memoAt = now;
+            }
+            return new HashMap<>(total);
         }
-        p.edit().putString("day", day).putLong("boot", boot).putString("carried", write(carried))
-                .putString("last", write(thisBoot)).apply();
-        Map<String, Long> total = new HashMap<>(carried);
-        for (Map.Entry<String, Long> e : thisBoot.entrySet()) {
-            total.put(e.getKey(), (total.containsKey(e.getKey()) ? total.get(e.getKey()) : 0) + e.getValue());
-        }
-        memo = total;
-        memoAt = now;
-        return new HashMap<>(total);
     }
 
     /** Time on screen per app between two moments, from the moments each came and went. */

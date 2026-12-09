@@ -1,5 +1,7 @@
 package app.aura.home;
 
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -133,7 +135,7 @@ public class HomeServiceReviewTest {
         run(100);
         // Aura's own switch-off, looked at only once the flag saying so is down again
         Prefs.device(c).edit().putBoolean("keys_healing", true).commit();
-        Assert.assertTrue(HomeKeys.set(c, false));
+        Assert.assertTrue(HomeKeys.set(c, false, true));
         Prefs.device(c).edit().putBoolean("keys_healing", false).commit();
         run(100);
         Assert.assertTrue(HomeKeys.wanted(c));
@@ -174,7 +176,7 @@ public class HomeServiceReviewTest {
         run(100);
         // the TV went off between Aura's switching the service off and back on
         Prefs.device(c).edit().putBoolean("keys_healing", true).commit();
-        Assert.assertTrue(HomeKeys.set(c, false));
+        Assert.assertTrue(HomeKeys.set(c, false, true));
         run(100);
         processEnds();
         processStarts();
@@ -183,6 +185,77 @@ public class HomeServiceReviewTest {
         run(4_000);
         HomeKeys.heal(c);
         Assert.assertTrue("and left to start", HomeKeys.on(c));
+    }
+
+    /** How Android recorded the end of Aura's last process (Android 11's exit reasons). */
+    private void exited(int reason) {
+        ActivityManager am = (ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
+        shadowOf(am).addApplicationExitInfo(c.getPackageName(), 4321, reason, 0);
+    }
+
+    @Test
+    public void aSwitchOffByHandWhileAuraWasDeadStaysOff() {
+        grant();
+        list(READER);
+        Assert.assertTrue(HomeKeys.set(c, true));
+        run(100);
+        processEnds();
+        exited(ApplicationExitInfo.REASON_LOW_MEMORY);
+        list(READER);
+        processStarts();
+        HomeKeys.revive(c);
+        Assert.assertFalse("the switch-off by hand stands", HomeKeys.on(c));
+        Assert.assertFalse(HomeKeys.wanted(c));
+        run(20_100);
+        HomeKeys.heal(c);
+        Assert.assertFalse("and no heal undoes it", HomeKeys.on(c));
+    }
+
+    @Test
+    public void aForceStopStillBringsItBack() {
+        grant();
+        list(READER);
+        Assert.assertTrue(HomeKeys.set(c, true));
+        run(100);
+        processEnds();
+        exited(ApplicationExitInfo.REASON_USER_REQUESTED);
+        list(READER);
+        processStarts();
+        HomeKeys.revive(c);
+        Assert.assertTrue("a force-stop took it, so it comes back", HomeKeys.on(c));
+        Assert.assertTrue(HomeKeys.wanted(c));
+    }
+
+    @Test
+    public void aSwitchOffDuringAHealStands() {
+        grant();
+        Assert.assertTrue(HomeKeys.set(c, true));
+        run(20_100);
+        HomeKeys.heal(c);
+        Assert.assertFalse("heal's own switch-off", HomeKeys.on(c));
+        Assert.assertTrue(HomeKeys.set(c, false));
+        run(500);
+        Assert.assertFalse("the switch-off stands", HomeKeys.on(c));
+        Assert.assertFalse(HomeKeys.wanted(c));
+        Assert.assertFalse(Prefs.device(c).getBoolean("keys_healing", false));
+    }
+
+    @Test
+    public void aHealLeftHalfDoneNeverOutranksASwitchOff() {
+        grant();
+        Assert.assertTrue(HomeKeys.set(c, true));
+        run(100);
+        Prefs.device(c).edit().putBoolean("keys_healing", true).commit();
+        Assert.assertTrue(HomeKeys.set(c, false, true));
+        processEnds();
+        processStarts();
+        Assert.assertTrue(HomeKeys.set(c, false));
+        Assert.assertFalse(Prefs.device(c).getBoolean("keys_healing", false));
+        HomeKeys.heal(c);
+        new Boot().onReceive(c, new Intent(Intent.ACTION_BOOT_COMPLETED));
+        HomeKeys.revive(c);
+        Assert.assertFalse("off stays off", HomeKeys.on(c));
+        Assert.assertFalse(HomeKeys.wanted(c));
     }
 
     @Test

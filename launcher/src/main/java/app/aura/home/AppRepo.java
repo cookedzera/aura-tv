@@ -57,8 +57,15 @@ final class AppRepo {
         boolean light;
         /** The densities its saved copies were kept at (see {@link AppRepo#save}); -1 while it has none. */
         volatile int bannerAt = -1, iconAt = -1;
-        /** Let go behind a video: read back from the saved copy when next wanted. */
+        /** Let go behind a video, or deferred on a large saved start until first wanted: read back from the saved copy on demand. */
         private volatile boolean bannerGone, iconGone;
+        /** Bumped on {@link #letGo} so an off-lock {@link #readBack} never overwrites a concurrent letGo. */
+        private int letGoEpoch;
+
+        void deferSaved(boolean hasBanner, boolean hasIcon) {
+            bannerGone = hasBanner;
+            iconGone = hasIcon;
+        }
 
         /** Its banner, null when it has none; read back from Aura's saved copy (or the app) if it was let go. */
         Drawable banner() {
@@ -73,6 +80,12 @@ final class AppRepo {
             Drawable d = icon;
             if (d != null) return d;
             return iconGone ? readBack(false) : icon;
+        }
+
+        /** Saved PNG icons lose adaptive layers. Read the original on the logo worker when needed. */
+        Drawable originalIcon() {
+            Context c = appContext;
+            return c != null ? fromPackage(c, false) : null;
         }
 
         /** It has a banner, held now or let go for a while; read again after the word, as {@link #banner()} does. */
@@ -106,6 +119,7 @@ final class AppRepo {
                 icon = null;
                 went = true;
             }
+            if (went || bannerGone || (!keepIcon && iconGone)) letGoEpoch++;
             return went;
         }
 
@@ -113,28 +127,38 @@ final class AppRepo {
          * The banner or icon let go, read back from the saved copy, else from the app's own package.
          * Once a picture is read it stays; with no room to read it now, it's tried again when next wanted.
          */
-        private synchronized Drawable readBack(boolean wantBanner) {
-            if (wantBanner ? !bannerGone : !iconGone) return wantBanner ? banner : icon;
+        private Drawable readBack(boolean wantBanner) {
+            int epoch;
+            int at;
+            synchronized (this) {
+                if (wantBanner ? !bannerGone : !iconGone) return wantBanner ? banner : icon;
+                epoch = letGoEpoch;
+                at = wantBanner ? bannerAt : iconAt;
+            }
             Context c = appContext;
             Drawable d = null;
             if (c != null) {
                 try {
                     Resources res = c.getResources();
                     File f = new File(new File(c.getFilesDir(), SAVED), pkg + (wantBanner ? ".b.png" : ".i.png"));
-                    d = picture(res, f, wantBanner ? bannerAt : iconAt, wantBanner && light);
+                    d = picture(res, f, at, wantBanner && light);
                     if (d == null) d = fromPackage(c, wantBanner);
                     if (wantBanner && Perf.light(c)) d = slim(res, d);
                 } catch (OutOfMemoryError e) {
                     return null;
                 }
             }
-            // the picture before the word: whoever finds it back reads it as it is
-            if (wantBanner) {
-                banner = d;
-                bannerGone = false;
-            } else {
-                icon = d;
-                iconGone = false;
+            synchronized (this) {
+                if (letGoEpoch != epoch) return d;
+                if (wantBanner ? !bannerGone : !iconGone) return wantBanner ? banner : icon;
+                // the picture before the word: whoever finds it back reads it as it is
+                if (wantBanner) {
+                    banner = d;
+                    bannerGone = false;
+                } else {
+                    icon = d;
+                    iconGone = false;
+                }
             }
             return d;
         }
@@ -198,8 +222,14 @@ final class AppRepo {
             if (resolved == null) continue;
             for (ResolveInfo ri : resolved) {
                 if (ri == null || ri.activityInfo == null || ri.activityInfo.applicationInfo == null) continue;
+                // hide OEM activities guarded by a permission Aura does not hold (e.g. Fire OS 8 profile picker)
+                String perm = ri.activityInfo.permission;
+                if (perm != null && !perm.isEmpty() && !Compat.granted(c, perm)) continue;
+                String appPerm = ri.activityInfo.applicationInfo.permission;
+                if (appPerm != null && !appPerm.isEmpty() && !Compat.granted(c, appPerm)) continue;
                 String pkg = ri.activityInfo.packageName;
                 if (pkg == null || pkg.equals(c.getPackageName()) || found.containsKey(pkg)) continue;
+                if (!openable(c, pm, ri.activityInfo)) continue;
                 found.put(pkg, ri);
                 category.put(pkg, cat);
             }
@@ -265,7 +295,7 @@ final class AppRepo {
         a.label = String.valueOf(ri.loadLabel(pm)).trim();
         a.banner = fitBanner(res, loadBannerHighRes(pm, ai, bannerDensity), bannerDensity);
         a.icon = fitIcon(res, loadIconHighRes(pm, ri, ai, iconDensity), iconDensity);
-        a.color = colorOf(a.banner != null ? a.banner : a.icon);
+        a.color = colorOf(res, a.banner != null ? a.banner : a.icon);
         if (light) a.banner = slim(res, a.banner);
         a.light = light;
         a.category = category;
@@ -274,6 +304,18 @@ final class AppRepo {
         a.src = ai.applicationInfo.sourceDir != null ? ai.applicationInfo.sourceDir : "";
         a.launch = launchFor(a.pkg, a.cls, category);
         return a;
+    }
+
+    /**
+     * Whether a third-party launcher may open {@code ai}. Fire TV's internal profile picker and any
+     * OEM launcher entry guarded by a permission Aura doesn't hold throw {@link SecurityException}
+     * when tapped, so they stay out of the grid from the start.
+     */
+    static boolean openable(Context c, PackageManager pm, ActivityInfo ai) {
+        if (ai == null || ai.packageName == null) return false;
+        if ("com.amazon.ftv.profilepicker".equals(ai.packageName)) return false;
+        return TextUtils.isEmpty(ai.permission)
+                || pm.checkPermission(ai.permission, c.getPackageName()) == PackageManager.PERMISSION_GRANTED;
     }
 
     private static Intent launchFor(String pkg, String cls, String category) {
@@ -285,6 +327,13 @@ final class AppRepo {
 
     private static final String SAVED = "apps";
     private static final Object SAVE_LOCK = new Object();
+    /**
+     * How many apps decode their pictures upfront in {@link #saved}: enough for the first screen of
+     * home or the tvOS dock. Any past this verify their saved files in microseconds and read their
+     * pictures on demand ({@link App#banner()}, {@link App#icon()}) when scrolled into view, cutting
+     * cold-boot disk decoding and idle RAM by two thirds on TVs with dozens of apps.
+     */
+    static final int EAGER_SAVED = 12;
 
     /** True once a saved app index and its signature file exist on disk. */
     static boolean hasSaved(Context c) {
@@ -308,15 +357,32 @@ final class AppRepo {
                 JSONArray a = new JSONArray(read(new File(dir, "index.json")));
                 android.content.res.Resources res = c.getResources();
                 boolean light = Perf.light(c);
+                java.util.Set<String> present = new java.util.HashSet<>();
+                for (int i = 0; i < a.length(); i++) present.add(a.getJSONObject(i).optString("pkg"));
+                java.util.Set<String> eager = new java.util.HashSet<>();
+                if (a.length() > EAGER_SAVED) {
+                    for (String tag : order(Prefs.of(c))) {
+                        if (!tag.startsWith("folder:") && present.contains(tag)
+                                && !"com.amazon.ftv.profilepicker".equals(tag) && eager.size() < EAGER_SAVED) {
+                            eager.add(tag);
+                        }
+                    }
+                    for (int i = 0; i < a.length() && eager.size() < EAGER_SAVED; i++) {
+                        String p = a.getJSONObject(i).optString("pkg");
+                        if (!"com.amazon.ftv.profilepicker".equals(p)) eager.add(p);
+                    }
+                }
                 List<App> out = new ArrayList<>();
                 for (int i = 0; i < a.length(); i++) {
                     JSONObject o = a.getJSONObject(i);
+                    String pkg = o.getString("pkg");
+                    if ("com.amazon.ftv.profilepicker".equals(pkg)) continue;
                     // Light mode's banners are too soft for the full mode, and a copy from before Light mode
                     // read its own holds bigger ones than it needs: the real list is read, and kept, instead
                     boolean made = o.optBoolean("light");
                     if (made && !light || light && !o.has("light")) return null;
                     App x = new App();
-                    x.pkg = o.getString("pkg");
+                    x.pkg = pkg;
                     x.label = o.getString("label");
                     x.cls = o.getString("cls");
                     x.category = o.getString("cat");
@@ -324,12 +390,23 @@ final class AppRepo {
                     x.color = o.getInt("color");
                     x.launch = launchFor(x.pkg, x.cls, x.category);
                     x.light = made;
-                    x.banner = picture(res, new File(dir, x.pkg + ".b.png"), o.optInt("bd", 0), made);
-                    if (x.banner != null) x.bannerAt = o.optInt("bd", 0);
-                    if (light) x.banner = slim(res, x.banner);
-                    x.icon = picture(res, new File(dir, x.pkg + ".i.png"), o.optInt("id", 0), false);
-                    if (x.icon != null) x.iconAt = o.optInt("id", 0);
-                    if (x.banner == null && x.icon == null) return null;
+                    int bd = o.optInt("bd", -1), id = o.optInt("id", -1);
+                    File bf = new File(dir, x.pkg + ".b.png"), icf = new File(dir, x.pkg + ".i.png");
+                    boolean decodeNow = a.length() <= EAGER_SAVED || eager.contains(x.pkg);
+                    if (decodeNow) {
+                        x.banner = picture(res, bf, Math.max(0, bd), made);
+                        if (x.banner != null) x.bannerAt = Math.max(0, bd);
+                        if (light) x.banner = slim(res, x.banner);
+                        x.icon = picture(res, icf, Math.max(0, id), false);
+                        if (x.icon != null) x.iconAt = Math.max(0, id);
+                        if (x.banner == null && x.icon == null) return null;
+                    } else {
+                        boolean hasB = bd >= 0 && bf.isFile(), hasI = id >= 0 && icf.isFile();
+                        if (!hasB && !hasI) return null;
+                        if (hasB) x.bannerAt = bd;
+                        if (hasI) x.iconAt = id;
+                        x.deferSaved(hasB, hasI);
+                    }
                     x.art = Art.load(c, x.pkg);
                     out.add(x);
                 }
@@ -395,8 +472,9 @@ final class AppRepo {
                         iconGone = icon == null && x.iconGone;
                     }
                     // a picture let go behind a video is the very copy kept here: it stays as it is
-                    int bd = bannerGone ? x.bannerAt : write(banner, new File(dir, x.pkg + ".b.png"), 640, 360);
-                    int id = iconGone ? x.iconAt : write(icon, new File(dir, x.pkg + ".i.png"), 256, 256);
+                    Resources res = c.getResources();
+                    int bd = bannerGone ? x.bannerAt : write(res, banner, new File(dir, x.pkg + ".b.png"), 640, 360);
+                    int id = iconGone ? x.iconAt : write(res, icon, new File(dir, x.pkg + ".i.png"), 256, 256);
                     x.bannerAt = bd;
                     x.iconAt = id;
                     if (bd < 0 && id < 0) continue;
@@ -444,7 +522,7 @@ final class AppRepo {
      * anything else drawn at up to {@code maxW}×{@code maxH}. Returns the density to read it back
      * at (0 for the screen's), or -1 when there's nothing to keep.
      */
-    private static int write(Drawable d, File f, int maxW, int maxH) throws IOException {
+    private static int write(Resources res, Drawable d, File f, int maxW, int maxH) throws IOException {
         if (d == null) return -1;
         Bitmap b;
         int density = 0;
@@ -463,11 +541,19 @@ final class AppRepo {
             w = Math.max(1, Math.round(w * k));
             h = Math.max(1, Math.round(h * k));
             b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-            Drawable copy = d.getConstantState() != null ? d.getConstantState().newDrawable().mutate() : d;
-            copy.setBounds(0, 0, w, h);
-            copy.draw(new Canvas(b));
-            density = Math.round(DisplayMetrics.DENSITY_DEFAULT * k * Resources.getSystem().getDisplayMetrics().density);
             own = true;
+            Drawable copy = copyDrawable(res, d);
+            android.graphics.Rect prevBounds = copy == d ? new android.graphics.Rect(d.getBounds()) : null;
+            try {
+                copy.setBounds(0, 0, w, h);
+                copy.draw(new Canvas(b));
+            } catch (RuntimeException e) {
+                b.recycle();
+                return -1;
+            } finally {
+                if (prevBounds != null) d.setBounds(prevBounds);
+            }
+            density = Math.round(DisplayMetrics.DENSITY_DEFAULT * k * Resources.getSystem().getDisplayMetrics().density);
         }
         if (b.isRecycled()) return -1;
         File part = new File(f.getPath() + ".part");
@@ -644,29 +730,60 @@ final class AppRepo {
         return true;
     }
 
+    /** Clones {@code d} via its ConstantState using {@code res} when possible, falling back cleanly. */
+    private static Drawable copyDrawable(Resources res, Drawable d) {
+        Drawable.ConstantState cs = d.getConstantState();
+        if (cs == null) return d;
+        try {
+            Drawable fresh = res != null ? cs.newDrawable(res) : cs.newDrawable();
+            if (fresh != null) return fresh.mutate();
+        } catch (RuntimeException e) {
+            if (res != null) {
+                try {
+                    Drawable fresh = cs.newDrawable();
+                    if (fresh != null) return fresh.mutate();
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        return d;
+    }
+
     /** A vivid representative colour for the focus glow (saturation-weighted mean hue). */
     static int colorOf(Drawable d) {
+        return colorOf(null, d);
+    }
+
+    /** As {@link #colorOf(Drawable)}, cloning {@code d} against {@code res} when available. */
+    static int colorOf(Resources res, Drawable d) {
         if (d == null) return 0xFF8AA0C0;
         Bitmap b = Bitmap.createBitmap(32, 18, Bitmap.Config.ARGB_8888);
-        Drawable copy = d.getConstantState() != null ? d.getConstantState().newDrawable().mutate() : d;
-        copy.setBounds(0, 0, 32, 18);
-        copy.draw(new Canvas(b));
-        int[] px = new int[32 * 18];
-        b.getPixels(px, 0, 32, 0, 0, 32, 18);
-        b.recycle();
-        float[] hsv = new float[3];
-        double sx = 0, sy = 0, wsum = 0;
-        for (int c : px) {
-            if (Color.alpha(c) < 128) continue;
-            Color.colorToHSV(c, hsv);
-            double w = hsv[1] * hsv[2] * hsv[2];
-            sx += Math.cos(Math.toRadians(hsv[0])) * w;
-            sy += Math.sin(Math.toRadians(hsv[0])) * w;
-            wsum += w;
+        Drawable copy = copyDrawable(res, d);
+        android.graphics.Rect prevBounds = copy == d ? new android.graphics.Rect(d.getBounds()) : null;
+        try {
+            copy.setBounds(0, 0, 32, 18);
+            copy.draw(new Canvas(b));
+            int[] px = new int[32 * 18];
+            b.getPixels(px, 0, 32, 0, 0, 32, 18);
+            float[] hsv = new float[3];
+            double sx = 0, sy = 0, wsum = 0;
+            for (int c : px) {
+                if (Color.alpha(c) < 128) continue;
+                Color.colorToHSV(c, hsv);
+                double w = hsv[1] * hsv[2] * hsv[2];
+                sx += Math.cos(Math.toRadians(hsv[0])) * w;
+                sy += Math.sin(Math.toRadians(hsv[0])) * w;
+                wsum += w;
+            }
+            if (wsum < 8) return 0xFFB8C4D6;
+            float hue = (float) ((Math.toDegrees(Math.atan2(sy, sx)) + 360) % 360);
+            return Color.HSVToColor(new float[]{hue, 0.7f, 1f});
+        } catch (RuntimeException e) {
+            return 0xFF8AA0C0;
+        } finally {
+            if (prevBounds != null) d.setBounds(prevBounds);
+            b.recycle();
         }
-        if (wsum < 8) return 0xFFB8C4D6;
-        float hue = (float) ((Math.toDegrees(Math.atan2(sy, sx)) + 360) % 360);
-        return Color.HSVToColor(new float[]{hue, 0.7f, 1f});
     }
 
     /** The saved grid order as tags (apps, and folders as "folder:id"), or the default one. */

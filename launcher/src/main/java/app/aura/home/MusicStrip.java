@@ -49,15 +49,21 @@ final class MusicStrip extends LinearLayout {
 
         @Override
         public void onSessionDestroyed() {
-            stop();
+            // the player closed but another plays on: the strip shows that one rather than fading away
+            MediaController to = controller == null ? null : MediaWatch.moveTo(getContext(), controller, watch, handler);
+            if (to == null) {
+                stop();
+                return;
+            }
+            controller = to;
+            show();
         }
     };
 
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            progress();
-            if (controller != null) handler.postDelayed(this, 1000);
+            if (progress() && controller != null) handler.postDelayed(this, 1000);
         }
     };
     private final Runnable follow = this::follow;
@@ -84,17 +90,20 @@ final class MusicStrip extends LinearLayout {
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setMaxWidth(Ui.dp(460));
+        Ui.lift(title, 6);
         col.addView(title, lp(0, 4));
         by = Ui.text(c, 12, Ui.regular, 0xB3FFFFFF);
         by.setSingleLine(true);
         by.setEllipsize(TextUtils.TruncateAt.END);
         by.setMaxWidth(Ui.dp(460));
+        Ui.lift(by, 5);
         col.addView(by, lp(0, 1));
         LinearLayout line = new LinearLayout(c);
         line.setGravity(Gravity.CENTER_VERTICAL);
         bar = new HomeActivity.Meter(c);
         line.addView(bar, new LayoutParams(Ui.dp(220), Ui.dp(2)));
         time = Ui.text(c, 9, Ui.medium, 0x80FFFFFF);
+        Ui.tabular(time);
         line.addView(time, lp(10, 0));
         col.addView(line, lp(0, 8));
         LayoutParams cl = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -112,11 +121,12 @@ final class MusicStrip extends LinearLayout {
         }
         controller = c;
         onGone = gone;
-        c.registerCallback(watch, handler);
+        try {
+            c.registerCallback(watch, handler);
+        } catch (RuntimeException ignored) {
+        }
         show();
         animate().alpha(1f).setDuration(1200).setStartDelay(600).setInterpolator(Ui.SOFT).start();
-        handler.removeCallbacks(tick);
-        handler.post(tick);
         MediaWatch.follow(follow, true);
     }
 
@@ -129,9 +139,25 @@ final class MusicStrip extends LinearLayout {
         show();
     }
 
+    private String cachedPkg, cachedAppLabel;
+    private android.graphics.drawable.Drawable cachedAppIcon;
+
     @Override
     protected void onDetachedFromWindow() {
         MediaWatch.follow(follow, false);
+        handler.removeCallbacksAndMessages(null);
+        animate().cancel();
+        title.animate().cancel();
+        by.animate().cancel();
+        cover.animate().cancel();
+        if (controller != null) {
+            try {
+                controller.unregisterCallback(watch);
+            } catch (RuntimeException ignored) {
+            }
+            controller = null;
+        }
+        onGone = null;
         super.onDetachedFromWindow();
     }
 
@@ -156,7 +182,10 @@ final class MusicStrip extends LinearLayout {
     private void show() {
         if (controller == null) return;
         MediaMetadata md = MediaWatch.meta(controller);
-        if (md == null) return;
+        if (md == null) {
+            syncTick(progress());
+            return;
+        }
         String t = md.getString(MediaMetadata.METADATA_KEY_TITLE);
         if (t == null) t = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE);
         String s = md.getString(MediaMetadata.METADATA_KEY_ARTIST);
@@ -172,15 +201,25 @@ final class MusicStrip extends LinearLayout {
             shownArt = null;
         }
         shownTitle = t;
-        title.setText(t != null ? t : "");
+        title.setText(t != null ? Ui.songTitle(t) : "");
         by.setText(s != null ? s : "");
         by.setVisibility(s == null || s.isEmpty() ? GONE : VISIBLE);
-        String app = "";
-        try {
-            app = String.valueOf(getContext().getPackageManager().getApplicationLabel(
-                    getContext().getPackageManager().getApplicationInfo(controller.getPackageName(), 0)));
-        } catch (Exception ignored) {
+        String pkg = controller.getPackageName();
+        if (!java.util.Objects.equals(pkg, cachedPkg)) {
+            cachedPkg = pkg;
+            cachedAppLabel = "";
+            cachedAppIcon = null;
+            try {
+                cachedAppLabel = String.valueOf(getContext().getPackageManager().getApplicationLabel(
+                        getContext().getPackageManager().getApplicationInfo(pkg, 0)));
+            } catch (Exception ignored) {
+            }
+            try {
+                cachedAppIcon = getContext().getPackageManager().getApplicationIcon(pkg);
+            } catch (Exception ignored) {
+            }
         }
+        String app = cachedAppLabel != null ? cachedAppLabel : "";
         kicker.setText((getContext().getString(R.string.now_playing) + (app.isEmpty() ? "" : "  ·  " + app)).toUpperCase(Locale.getDefault()));
         Bitmap b = MediaWatch.extractBitmap(md);
         String uri = MediaWatch.extractArtUri(md);
@@ -191,11 +230,8 @@ final class MusicStrip extends LinearLayout {
                 shownArt = b;
                 cover.setImageBitmap(b);
             }
-        } else if (shownArt == null) {
-            try {
-                cover.setImageDrawable(getContext().getPackageManager().getApplicationIcon(controller.getPackageName()));
-            } catch (Exception ignored) {
-            }
+        } else if (shownArt == null && cachedAppIcon != null) {
+            cover.setImageDrawable(cachedAppIcon);
         }
         if (b == null && uri != null && !uri.equals(fetching)) {
             fetching = uri;
@@ -213,11 +249,16 @@ final class MusicStrip extends LinearLayout {
                 });
             }, "strip-art").start();
         }
-        progress();
+        syncTick(progress());
     }
 
-    private void progress() {
-        if (controller == null) return;
+    private void syncTick(boolean playing) {
+        handler.removeCallbacks(tick);
+        if (playing && controller != null) handler.postDelayed(tick, 1000);
+    }
+
+    private boolean progress() {
+        if (controller == null) return false;
         MediaMetadata md = MediaWatch.meta(controller);
         PlaybackState st = MediaWatch.state(controller);
         long dur = md != null ? md.getLong(MediaMetadata.METADATA_KEY_DURATION) : 0;
@@ -225,7 +266,7 @@ final class MusicStrip extends LinearLayout {
         if (st == null || dur <= 0) {
             bar.setVisibility(GONE);
             time.setText(on ? "" : getContext().getString(R.string.paused_2));
-            return;
+            return on;
         }
         long pos = st.getPosition();
         long updated = st.getLastPositionUpdateTime();
@@ -236,6 +277,7 @@ final class MusicStrip extends LinearLayout {
         bar.set(pos / (float) dur);
         String clock = NowPlaying.clock(pos) + " / " + NowPlaying.clock(dur);
         time.setText(on ? clock : getContext().getString(R.string.paused_value, clock));
+        return on;
     }
 
     private static LayoutParams lp(int left, int top) {

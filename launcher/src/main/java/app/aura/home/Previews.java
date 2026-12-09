@@ -19,7 +19,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 /**
  * Pictures of apps as you left them, for the switcher's cards, as on Apple TV. {@link HomeKeys}
@@ -38,9 +37,19 @@ final class Previews {
     private static final long MAX_AGE = 2 * 86_400_000L;
     /** One file at a time, in order: a capture, then a deletion, never interleaved. */
     private static final ExecutorService IO = Compat.background("previews", android.os.Process.THREAD_PRIORITY_BACKGROUND);
+    /** Immutable pairing of a preview bitmap and the package it belongs to. */
+    private static final class Shot {
+        final String pkg;
+        final Bitmap bmp;
+
+        Shot(String pkg, Bitmap bmp) {
+            this.pkg = pkg;
+            this.bmp = bmp;
+        }
+    }
+
     /** The newest capture, still in memory for a switcher opening over its app this very moment. */
-    private static volatile Bitmap fresh;
-    private static volatile String freshPkg;
+    private static volatile Shot fresh;
 
     /** Told of each new capture, on the capturing thread: a switcher already open shows it at once. */
     interface Listener {
@@ -84,12 +93,17 @@ final class Previews {
             try (HardwareBuffer b = buffer) {
                 full = Bitmap.wrapHardwareBuffer(b, space);
                 if (full == null) return;
-                // drawn into a picture and rendered at 640×360 by the GPU: 0.9 MB read back, not 3.7
+                // drawn into a picture and rendered at 640×360 by the GPU (16-bit RGB_565 halves native heap)
                 Picture p = new Picture();
                 Canvas cv = p.beginRecording(W, H);
                 cv.drawBitmap(full, null, new Rect(0, 0, W, H), new Paint(Paint.FILTER_BITMAP_FLAG));
                 p.endRecording();
-                small = Bitmap.createBitmap(p, W, H, Bitmap.Config.ARGB_8888);
+                try {
+                    small = Bitmap.createBitmap(p, W, H, Bitmap.Config.RGB_565);
+                } catch (IllegalArgumentException e) {
+                    small = null;
+                }
+                if (small == null) small = Bitmap.createBitmap(p, W, H, Bitmap.Config.ARGB_8888);
                 full.recycle();
             } catch (RuntimeException | OutOfMemoryError e) {
                 if (full != null) full.recycle();
@@ -103,15 +117,14 @@ final class Previews {
             }
             // the app hadn't drawn yet (some, like YouTube, leave the last app on screen while they
             // start): a picture that's the previous app's screen again isn't this app's
-            Bitmap prev = last;
-            if (prev != null && !pkg.equals(lastPkg) && same(small, prev)) {
+            Shot prev = last;
+            if (prev != null && !pkg.equals(prev.pkg) && same(small, prev.bmp)) {
                 small.recycle();
                 return;
             }
-            last = small;
-            lastPkg = pkg;
-            fresh = small;
-            freshPkg = pkg;
+            Shot cur = new Shot(pkg, small);
+            last = cur;
+            fresh = cur;
             Listener l = listener;
             if (l != null) l.taken(pkg, small);
             File f = file(c, pkg), part = new File(f.getPath() + ".part");
@@ -146,8 +159,7 @@ final class Previews {
     }
 
     /** The last picture kept, and whose: a new app's first capture is checked against it. */
-    private static volatile Bitmap last;
-    private static volatile String lastPkg;
+    private static volatile Shot last;
 
     /** Two captures of the same screen: on a 32x18 grid, colours differ by under 4% on average. */
     static boolean same(Bitmap a, Bitmap b) {
@@ -167,20 +179,19 @@ final class Previews {
 
     /** The capture just taken over {@code pkg}, if it's still the newest; for the switcher's fold. */
     static Bitmap fresh(String pkg) {
-        return pkg != null && pkg.equals(freshPkg) ? fresh : null;
+        Shot s = fresh;
+        return pkg != null && s != null && pkg.equals(s.pkg) ? s.bmp : null;
     }
 
     /** The in-memory copy has done its job (the switcher closed): let it go. */
     static void dropFresh() {
         fresh = null;
-        freshPkg = null;
     }
 
     /** Short on memory: drop the in-memory captures. */
     static void trim() {
         dropFresh();
         last = null;
-        lastPkg = null;
     }
 
     /** When {@code pkg}'s picture was taken, or 0: cards painted from an older one are made again. */
@@ -225,7 +236,9 @@ final class Previews {
 
     /** Closed in the switcher: its picture goes too. */
     static void forget(Context c, String pkg) {
-        if (pkg.equals(freshPkg)) dropFresh();
+        if (pkg == null) return;
+        Shot s = fresh;
+        if (s != null && pkg.equals(s.pkg)) dropFresh();
         IO.execute(() -> file(c, pkg).delete());
     }
 
@@ -245,8 +258,11 @@ final class Previews {
             if (fs == null) return;
             long now = System.currentTimeMillis();
             for (File f : fs) {
-                String pkg = f.getName().replace(".part", "").replace(".jpg", "");
-                if (!keep.contains(pkg) || now - f.lastModified() > MAX_AGE || f.getName().endsWith(".part")) f.delete();
+                String name = f.getName();
+                boolean part = name.endsWith(".part");
+                String base = part ? name.substring(0, name.length() - 5) : name;
+                String pkg = base.endsWith(".jpg") ? base.substring(0, base.length() - 4) : base;
+                if (part || !keep.contains(pkg) || now - f.lastModified() > MAX_AGE) f.delete();
             }
         });
     }

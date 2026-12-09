@@ -130,11 +130,15 @@ public class SystemFixesTest {
         Profiles.use(c, kid.id);
 
         ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
-        HomeActivity a = ac.get();
-        a.onNewIntent(new Intent(c, HomeActivity.class).putExtra("aura_welcome", true));
-        ShadowLooper.idleMainLooper(600, TimeUnit.MILLISECONDS);
-        Object welcome = field(a, "welcome");
-        Assert.assertNull("Kids profile must not open Welcome wizard from unauthenticated aura_welcome intent", welcome);
+        try {
+            HomeActivity a = ac.get();
+            a.onNewIntent(new Intent(c, HomeActivity.class).putExtra("aura_welcome", true));
+            ShadowLooper.idleMainLooper(600, TimeUnit.MILLISECONDS);
+            Object welcome = field(a, "welcome");
+            Assert.assertNull("Kids profile must not open Welcome wizard from unauthenticated aura_welcome intent", welcome);
+        } finally {
+            ac.pause().stop().destroy();
+        }
     }
 
     /** Finding M11: On Fire TV, if a Settings intent resolves to an activity guarded by an internal Amazon permission, fireSettings() should fall back to MainSettingsActivity. */

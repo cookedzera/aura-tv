@@ -114,18 +114,13 @@ public class AuraConceptTwoTest {
         Field w = HomeActivity.class.getDeclaredField("warm");
         w.setAccessible(true);
         w.setBoolean(null, true);
-        Field cache = HomeActivity.class.getDeclaredField("cache");
-        cache.setAccessible(true);
-        cache.set(null, null);
+        HomeTestSupport.resetHomeCache();
     }
 
     @After
     public void tearDown() {
         for (org.robolectric.android.controller.ActivityController<HomeActivity> ac : controllers) {
-            try {
-                ac.pause().stop().destroy();
-            } catch (Throwable ignored) {
-            }
+            HomeTestSupport.destroyQuietly(ac);
         }
         controllers.clear();
         ShadowLooper.idleMainLooper();
@@ -149,6 +144,7 @@ public class AuraConceptTwoTest {
         controllers.add(ac);
         HomeActivity a = ac.get();
         run(1500);
+        HomeTestSupport.awaitAppsRead(a);
         List<AppRepo.App> apps = field(a, "apps");
         apps.clear();
         apps.addAll(fake);

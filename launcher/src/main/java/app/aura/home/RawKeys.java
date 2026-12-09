@@ -5,7 +5,6 @@ import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.view.KeyEvent;
 
 import java.io.IOException;
@@ -13,6 +12,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -43,6 +43,15 @@ final class RawKeys {
      */
     static final String COMMAND = "getevent -lq";
     private static final Pattern SPACE = Pattern.compile("\\s+");
+    /** Last {@code EV_MSC MSC_SCAN} seen on each device before the matching {@code EV_KEY}; cleared on {@code EV_SYN} or any key. */
+    private static final Map<String, String> pendingScan = new ConcurrentHashMap<>();
+    /** Scan code of the currently held {@code KEY_UNKNOWN} per device, used on {@code UP} if the driver omits {@code MSC_SCAN}. */
+    private static final Map<String, String> heldUnknownScan = new ConcurrentHashMap<>();
+
+    static void resetParseState() {
+        pendingScan.clear();
+        heldUnknownScan.clear();
+    }
 
     private static Thread reader;
     private static Adb.Link link;
@@ -75,7 +84,13 @@ final class RawKeys {
             } finally {
                 // only matters if read() threw: its own ways out go through claim()
                 synchronized (RawKeys.class) {
-                    if (reader == Thread.currentThread()) reader = null;
+                    if (reader == Thread.currentThread()) {
+                        reader = null;
+                        // watch() is the main thread's: the restart is handed there, and dropped if stopped meanwhile
+                        if (wanted) MAIN.post(() -> {
+                            if (wanted) watch(app, true);
+                        });
+                    }
                 }
             }
         }, "raw-keys");
@@ -86,10 +101,16 @@ final class RawKeys {
     private static synchronized void stop() {
         stopping = false;
         wanted = false;
-        Adb.Link l = link;
+        final Adb.Link l = link;
         link = null;
-        // closing the link ends the reader's wait for the next line
-        if (l != null) l.close();
+        // Closing an SSLSocket (Android 11+ wireless debugging) writes a TLS close_notify alert,
+        // which triggers NetworkOnMainThreadException if invoked on the main looper.
+        if (l != null) {
+            Thread closer = new SafeThread(l::close, "raw-keys-close");
+            closer.setDaemon(true);
+            closer.start();
+        }
+        if (reader != null) reader.interrupt();
     }
 
     /**
@@ -112,6 +133,15 @@ final class RawKeys {
     private static void read(Context c) {
         long wait = 1000;
         while (claim(null)) {
+            if (!Adb.on(c)) {
+                synchronized (RawKeys.class) {
+                    if (reader == Thread.currentThread()) {
+                        reader = null;
+                        wanted = false;
+                    }
+                }
+                return;
+            }
             Adb.Link l = Adb.quietLink(c);
             boolean heard = false;
             if (l != null) {
@@ -130,6 +160,7 @@ final class RawKeys {
                 } catch (IOException | RuntimeException ignored) {
                     // closed by stop(), or adbd went away
                 } finally {
+                    resetParseState();
                     l.close();
                     synchronized (RawKeys.class) {
                         if (link == l) link = null;
@@ -142,7 +173,12 @@ final class RawKeys {
             if (!wanted) continue;
             // a link that carried presses was a good one: the next try comes soon
             if (heard) wait = 1000;
-            SystemClock.sleep(wait);
+            try {
+                Thread.sleep(wait);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
             wait = Math.min(wait * 2, 30_000);
         }
     }
@@ -161,14 +197,45 @@ final class RawKeys {
     /**
      * One line of {@code getevent -lq}: {@code /dev/input/event0: EV_KEY  KEY_A  DOWN}. A button is
      * its device and its code (a keyboard's A isn't a remote's volume); repeats are left out.
+     * Remotes that emit {@code KEY_UNKNOWN} carry their HID usage in a preceding {@code EV_MSC
+     * MSC_SCAN} line; that scan code is attached as {@code KEY_UNKNOWN#<scan>} and remembered until
+     * {@code UP} in case the driver omits {@code MSC_SCAN} on release.
      */
     static Key parse(String line) {
-        if (line == null || line.indexOf("EV_KEY") < 0) return null;
+        if (line == null) return null;
+        if (line.indexOf("EV_MSC") >= 0) {
+            String[] m = SPACE.split(line.trim());
+            if (m.length >= 4 && "EV_MSC".equals(m[1]) && "MSC_SCAN".equals(m[2])) {
+                pendingScan.put(m[0], m[3]);
+            }
+            return null;
+        }
+        if (line.indexOf("EV_SYN") >= 0) {
+            String[] s = SPACE.split(line.trim());
+            if (s.length >= 2 && "EV_SYN".equals(s[1])) pendingScan.remove(s[0]);
+            return null;
+        }
+        if (line.indexOf("EV_KEY") < 0) return null;
         String[] t = SPACE.split(line.trim());
         if (t.length < 4 || !"EV_KEY".equals(t[1])) return null;
         boolean down = "DOWN".equals(t[3]);
-        if (!down && !"UP".equals(t[3])) return null;
-        return new Key(t[0] + t[2], down);
+        if (!down && !"UP".equals(t[3])) {
+            pendingScan.remove(t[0]);
+            return null;
+        }
+        String dev = t[0], code = t[2];
+        String scan = pendingScan.remove(dev);
+        if ("KEY_UNKNOWN".equals(code)) {
+            if (down) {
+                if (scan != null) heldUnknownScan.put(dev, scan);
+                else heldUnknownScan.remove(dev);
+            } else {
+                String held = heldUnknownScan.remove(dev);
+                if (scan == null) scan = held;
+            }
+            if (scan != null) code = code + "#" + scan;
+        }
+        return new Key(dev + code, down);
     }
 
     interface Out {
@@ -192,7 +259,10 @@ final class RawKeys {
                 // Mute drops the volume to nothing as it's pressed: never learned as volume down
                 "KEY_MUTE", "KEY_PLAYPAUSE", "KEY_PLAY", "KEY_PAUSE", "KEY_STOP", "KEY_NEXTSONG",
                 "KEY_PREVIOUSSONG", "KEY_FASTFORWARD", "KEY_REWIND", "KEY_CHANNELUP", "KEY_CHANNELDOWN",
-                "KEY_POWER", "KEY_SLEEP", "KEY_WAKEUP", "KEY_SEARCH", "KEY_HOMEPAGE", "KEY_BACKSPACE"));
+                "KEY_POWER", "KEY_SLEEP", "KEY_WAKEUP", "KEY_SEARCH", "KEY_HOMEPAGE", "KEY_BACKSPACE",
+                "KEY_0", "KEY_1", "KEY_2", "KEY_3", "KEY_4", "KEY_5", "KEY_6", "KEY_7", "KEY_8", "KEY_9",
+                "KEY_RED", "KEY_GREEN", "KEY_YELLOW", "KEY_BLUE", "KEY_INFO", "KEY_GUIDE", "KEY_EPG",
+                "KEY_SUBTITLE", "KEY_AUDIO"));
         /** A press steps the volume once (twice for a quick double tap); a bigger jump is something else. */
         private static final int MOST_STEPS = 2;
         private final AudioManager audio;
@@ -271,6 +341,17 @@ final class RawKeys {
         private static Integer named(String name) {
             if (name.endsWith("KEY_VOLUMEUP")) return 1;
             if (name.endsWith("KEY_VOLUMEDOWN")) return -1;
+            int hash = name.lastIndexOf('#');
+            if (hash >= 0) {
+                String scan = name.substring(hash + 1).trim();
+                if (scan.startsWith("0x") || scan.startsWith("0X")) scan = scan.substring(2);
+                int i = 0;
+                while (i < scan.length() - 1 && scan.charAt(i) == '0') i++;
+                String hex = scan.substring(i).toLowerCase(Locale.ROOT);
+                // Haier / vendor HID Consumer Usage volume scan codes (exact match, no suffix false positives)
+                if ("c0080".equals(hex)) return 1;
+                if ("c0081".equals(hex)) return -1;
+            }
             return null;
         }
 

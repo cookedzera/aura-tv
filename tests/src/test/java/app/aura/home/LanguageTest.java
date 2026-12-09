@@ -34,7 +34,7 @@ import java.util.regex.Pattern;
 @LooperMode(LooperMode.Mode.PAUSED)
 @Config(sdk = 30, application = AuraApp.class)
 public class LanguageTest {
-    private static final String[] LANGS = {"de", "es", "pt"};
+    private static final String[] LANGS = {"de", "es", "pt", "tr"};
     private static final Pattern BLANK = Pattern.compile("%(\\d+)\\$[-#+ 0,(]*\\d*(?:\\.\\d+)?([a-zA-Z])");
 
     private static void run(long ms) {
@@ -96,7 +96,7 @@ public class LanguageTest {
         Field w = HomeActivity.class.getDeclaredField("warm");
         w.setAccessible(true);
         w.setBoolean(null, true);
-        String[] settingsWord = {"Einstellungen", "Ajustes", "Configurações"};
+        String[] settingsWord = {"Einstellungen", "Ajustes", "Configurações", "Ayarlar"};
         for (int i = 0; i < LANGS.length; i++) {
             RuntimeEnvironment.setQualifiers(LANGS[i]);
             ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();

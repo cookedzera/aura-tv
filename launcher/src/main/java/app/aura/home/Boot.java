@@ -16,12 +16,20 @@ import android.os.Looper;
 public class Boot extends BroadcastReceiver {
     @Override
     public void onReceive(Context c, Intent i) {
-        if (!Intent.ACTION_BOOT_COMPLETED.equals(i.getAction())) return;
+        if (i == null) return;
+        String act = i.getAction();
         final Context app = c.getApplicationContext();
+        if (Intent.ACTION_TIME_CHANGED.equals(act) || Intent.ACTION_TIMEZONE_CHANGED.equals(act)) {
+            Bedtime.reschedule(app);
+            return;
+        }
+        if (!Intent.ACTION_BOOT_COMPLETED.equals(act)) return;
         Power.restoreVolume(app);
-        // the TV went off in the moment the service was being switched off and on again: back on
+        Bedtime.reschedule(app);
+        // the TV went off in the moment the service was being switched off and on again: back on,
+        // unless it was switched off for good meanwhile
         if (Prefs.device(app).getBoolean("keys_healing", false)) {
-            HomeKeys.set(app, true);
+            if (HomeKeys.wanted(app)) HomeKeys.set(app, true);
             Prefs.device(app).edit().putBoolean("keys_healing", false).apply();
             return;
         }

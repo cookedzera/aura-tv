@@ -5,7 +5,6 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
-import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
@@ -18,7 +17,9 @@ import android.graphics.Shader;
 import android.text.Layout;
 import android.text.StaticLayout;
 import android.text.TextPaint;
+import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
@@ -28,17 +29,16 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
 /**
  * What's new, for someone who has just updated: one screen, once. The version at the left with two
- * buttons; at the right Watch as a wide card (a picture and three posters from its own shelf, when
- * it has been opened before) and four small cards, each a miniature of the thing it names. OK on
- * "Open Watch" goes straight there (with Watch still off, in beta, "Try Watch" switches it on first);
- * "Continue" or Back puts it away, and it never comes again.
+ * buttons; at the right the screensaver as a wide card (the photograph on the wall, under a clock
+ * set as the screensaver sets it) and four small cards, each a miniature of the thing it names. OK
+ * on "Start screensaver" puts this away and starts it; "Continue" or Back puts it away, and it never
+ * comes again.
  *
  * A fresh install never sees it: the welcome is its introduction. Everything on it is drawn once
  * and then only moved; on LOW it's there whole on its first frame, HIGH brings it in piece by piece.
@@ -47,22 +47,20 @@ final class WhatsNew extends FrameLayout {
     interface Host {
         Backdrop backdrop();
 
-        /** "Open Watch" or "Try Watch" was chosen: put this away, switch Watch on if it's off, and open it. */
-        void openWatch();
+        /** "Start screensaver" was chosen: put this away and start it. */
+        void startSaver();
 
         /** "Continue" was chosen. */
         void done();
     }
 
     /** The news on show: raised when a release has a screen like this of its own to show. */
-    static final int EDITION = 78;
+    static final int EDITION = 80;
     /** The last edition this TV was shown (or was installed with), kept with the TV's own settings. */
     static final String SEEN = "news_seen";
 
     private static final int EMBER = Tiles.WATCH, SOFT = 0xBDFFFFFF;
-    private static final int[] APP_HUES = {0xFFE5484D, 0xFF3B82F6, 0xFFF59E0B, 0xFF10B981, 0xFF8B5CF6, 0xFFEC4899},
-            TOGGLE_HUES = {0xFFFFFFFF, 0xFF3B82F6, 0x29FFFFFF, 0x29FFFFFF}, ROW_HUES = {0xFF3B82F6, 0xFF8B5CF6, 0xFF10B981};
-    private static final float[] ROW_BARS = {34.5f, 45f, 28.5f};
+    private static final int[] CHIP_HUES = {0xFF34D399, 0xFF3B82F6, 0xFFF59E0B};
 
     /**
      * Whether this TV has news it hasn't been shown: Aura was updated (not just installed) since the
@@ -85,11 +83,11 @@ final class WhatsNew extends FrameLayout {
 
     private final Activity act;
     private final Pad open, go;
-    private final WatchCard watch;
+    private final SaverCard saver;
     /** Everything that arrives, in order, with how long after the screen each waits (ms). */
     private final List<View> parts = new ArrayList<>();
     private final List<Integer> waits = new ArrayList<>();
-    private ValueAnimator fan;
+    private ValueAnimator settle;
     private boolean shown;
 
     WhatsNew(Activity a, Host h) {
@@ -99,10 +97,10 @@ final class WhatsNew extends FrameLayout {
         // one sheet of frosted glass over the whole screen: the photograph behind, deep enough for white type
         GlassFrame veil = new GlassFrame(a, h.backdrop(), 0, 0.66f);
         veil.edgeLight = false;
+        veil.setClickable(true);
+        veil.setFocusable(false);
         addView(veil, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Watch is off until asked for (beta): offered to try, unless the profile is a kids' one, which never has it
-        boolean canWatch = !Profiles.kids(a);
         LinearLayout words = new LinearLayout(a);
         words.setOrientation(LinearLayout.VERTICAL);
         words.setClipChildren(false);
@@ -117,9 +115,9 @@ final class WhatsNew extends FrameLayout {
         LinearLayout buttons = new LinearLayout(a);
         buttons.setClipChildren(false);
         buttons.setGravity(Gravity.CENTER_VERTICAL);
-        open = button(h.backdrop(), a.getString(Prefs.watch(a) ? R.string.news_open_watch : R.string.news_try_watch), true);
+        open = button(h.backdrop(), a.getString(R.string.news_start_saver), true);
         go = button(h.backdrop(), a.getString(R.string.continue_word), false);
-        open.onClick = h::openWatch;
+        open.onClick = h::startSaver;
         go.onClick = h::done;
         open.setId(View.generateViewId());
         go.setId(View.generateViewId());
@@ -130,14 +128,9 @@ final class WhatsNew extends FrameLayout {
             p.setNextFocusLeftId(open.getId());
             p.setNextFocusRightId(go.getId());
         }
-        if (canWatch) {
-            buttons.addView(open, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(36)));
-        } else {
-            // a profile without Watch: there's only going on
-            go.setNextFocusLeftId(go.getId());
-        }
+        buttons.addView(open, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(36)));
         LinearLayout.LayoutParams gl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(36));
-        gl.leftMargin = Ui.dp(canWatch ? 12 : 0);
+        gl.leftMargin = Ui.dp(12);
         buttons.addView(go, gl);
         words.addView(part(buttons, 320), below(30));
         addView(words, at(310, ViewGroup.LayoutParams.WRAP_CONTENT, 66, 150));
@@ -149,14 +142,15 @@ final class WhatsNew extends FrameLayout {
         ol.bottomMargin = Ui.dp(40);
         addView(part(once, 700), ol);
 
-        watch = new WatchCard(a, a.getString(R.string.new_badge) + "  ·  " + a.getString(R.string.beta_caps), a.getString(R.string.watch), a.getString(R.string.news_watch_line));
-        addView(part(watch, 160), at(510, 230, 390, 58));
+        saver = new SaverCard(a, a.getString(R.string.new_badge), a.getString(R.string.screensaver), a.getString(R.string.news_saver_line),
+                h.backdrop().picture(Ui.dp(510)));
+        addView(part(saver, 160), at(510, 230, 390, 58));
         LinearLayout four = new LinearLayout(a);
         four.setClipChildren(false);
         String[][] said = {
-                {a.getString(R.string.cat_all_apps), a.getString(R.string.news_all_apps_line)},
-                {a.getString(R.string.control_center_2), a.getString(R.string.news_cc_line)},
-                {a.getString(R.string.settings), a.getString(R.string.news_settings_line)},
+                {a.getString(R.string.news_photos_title), a.getString(R.string.news_photos_line)},
+                {a.getString(R.string.news_hub_title), a.getString(R.string.news_hub_line)},
+                {a.getString(R.string.news_black_title), a.getString(R.string.news_black_line)},
                 {a.getString(R.string.news_smoother), a.getString(R.string.news_smoother_line)}};
         for (int i = 0; i < said.length; i++) {
             LinearLayout.LayoutParams ml = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
@@ -186,7 +180,7 @@ final class WhatsNew extends FrameLayout {
         return l;
     }
 
-    /** "Aura 7.8": the name in white, the version in a light that warms to Watch's ember; shrunk until both fit their column. */
+    /** "Aura 8.0": the name in white, the version in a light that warms to Watch's ember; shrunk until both fit their column. */
     private static View title(Context c) {
         String name = c.getString(R.string.app_name), version = Updater.installed(c);
         LinearLayout row = new LinearLayout(c);
@@ -215,7 +209,28 @@ final class WhatsNew extends FrameLayout {
     }
 
     private Pad button(Backdrop b, String label, boolean play) {
-        Pad p = new Pad(act, b, 18, 0.26f);
+        Pad p = new Pad(act, b, 18, 0.26f) {
+            private boolean clicked;
+
+            @Override
+            public boolean performClick() {
+                clicked = true;
+                return super.performClick();
+            }
+
+            @Override
+            public boolean onTouchEvent(MotionEvent e) {
+                int action = e.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) clicked = false;
+                boolean wasFocused = isFocused();
+                boolean handled = super.onTouchEvent(e);
+                if (action == MotionEvent.ACTION_UP && !clicked && !wasFocused && isFocused()
+                        && e.getX() >= 0 && e.getX() < getWidth() && e.getY() >= 0 && e.getY() < getHeight()) {
+                    performClick();
+                }
+                return handled;
+            }
+        };
         p.frost = 0.06f;
         // a pointer (an air mouse, a touch) leaves the window in touch mode: the screen's only two controls still take the focus
         p.setFocusableInTouchMode(true);
@@ -245,16 +260,23 @@ final class WhatsNew extends FrameLayout {
         return false;
     }
 
-    /** Comes up with the focus on its first button; Watch's pictures are read behind the screen and take their place when they're in. */
+    /** Comes up with the focus on its first button. */
     void open() {
         if (shown) return;
         shown = true;
         setVisibility(VISIBLE);
         animate().cancel();
-        if (Ui.light) {
-            // LOW: whole on its first frame, the posters already fanned
+        if (Ui.calm()) {
+            // LOW or Reduce Motion: whole on its first frame, the photograph already settled
             setAlpha(1f);
-            watch.fan(1f);
+            for (View v : parts) {
+                v.animate().cancel();
+                v.setAlpha(1f);
+                v.setTranslationY(0f);
+                v.setScaleX(1f);
+                v.setScaleY(1f);
+            }
+            saver.settle(1f);
         } else {
             setAlpha(0f);
             animate().alpha(1f).setStartDelay(0).setDuration(220).setInterpolator(Ui.EASE_DECEL).start();
@@ -262,59 +284,36 @@ final class WhatsNew extends FrameLayout {
                 View v = parts.get(i);
                 v.setAlpha(0f);
                 v.setTranslationY(Ui.dpf(20));
-                if (v == watch) {
+                if (v == saver) {
                     v.setScaleX(0.965f);
                     v.setScaleY(0.965f);
                 }
                 v.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f).setStartDelay(waits.get(i)).setDuration(760)
                         .setInterpolator(Ui.EASE_DECEL).start();
             }
-            watch.fan(0f);
-            fan = ValueAnimator.ofFloat(0f, 1f);
-            fan.setStartDelay(520);
-            fan.setDuration(1000);
-            fan.setInterpolator(new DecelerateInterpolator(2f));
-            fan.addUpdateListener(an -> watch.fan((Float) an.getAnimatedValue()));
-            fan.start();
+            saver.settle(0f);
+            settle = ValueAnimator.ofFloat(0f, 1f);
+            settle.setStartDelay(420);
+            settle.setDuration(1000);
+            settle.setInterpolator(new DecelerateInterpolator(2f));
+            settle.addUpdateListener(an -> saver.settle((Float) an.getAnimatedValue()));
+            settle.start();
         }
         (open.getParent() != null ? open : go).requestFocus();
         String title = act.getString(R.string.whats_new);
         setContentDescription(title);
         announceForAccessibility(title);
-        if (!Prefs.watch(act)) return;
-        final Context app = act.getApplicationContext();
-        final int posterW = Ui.dp(WatchCard.POSTER_W), wide = Ui.dp(510);
-        new SafeThread(() -> {
-            // what Watch last kept on this TV, and nothing asked of the network: a TV that never opened it shows the card bare
-            final List<Bitmap> posters = new ArrayList<>();
-            Bitmap back = null;
-            for (Picks.Pick p : Watch.shelf(app, Watch.ANY)) {
-                if (posters.size() < 3) {
-                    Bitmap b = Continue.picture(p.poster, posterW);
-                    if (b != null) posters.add(b);
-                }
-                if (back == null) {
-                    File f = Watch.heroKept(app, p);
-                    if (f != null) back = Continue.picture(f.getPath(), wide);
-                }
-                if (posters.size() == 3 && back != null) break;
-            }
-            final Bitmap wideOne = back;
-            post(() -> {
-                if (shown) watch.set(wideOne, posters);
-            });
-        }, "whats-new").start();
     }
 
     /** Goes, and {@code then} runs once it has (at once on LOW): home takes it out of the window there. */
     void close(Runnable then) {
         if (!shown) return;
         shown = false;
-        if (fan != null) fan.cancel();
+        if (settle != null) settle.cancel();
         for (View v : parts) v.animate().cancel();
         setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
         animate().cancel();
-        if (Ui.light) {
+        if (Ui.calm()) {
             setVisibility(GONE);
             then.run();
         } else {
@@ -349,56 +348,73 @@ final class WhatsNew extends FrameLayout {
     }
 
     /**
-     * Watch's card: its ember light out of the dark, a wide picture from its shelf behind (shaded
-     * where the words stand), three of its posters fanned at the right, and "NEW", its name and a line.
+     * The screensaver's card: the photograph on the wall settling as it would on the screen, a
+     * light clock and the date at its top right as the screensaver sets them, and "NEW", its name
+     * and a line at the foot, over a shade that keeps them legible.
      */
-    private static final class WatchCard extends View {
-        static final int POSTER_W = 99, POSTER_H = 142;
+    private static final class SaverCard extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
         private final TextPaint type = new TextPaint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF box = new RectF(), poster = new RectF();
+        private final RectF box = new RectF();
         private final Matrix m = new Matrix();
-        private final String tag, name, line;
-        private Shader ground, glow, shadeAcross, shadeUp;
-        private Bitmap back;
-        private final List<Bitmap> posters = new ArrayList<>();
-        private final List<BitmapShader> shaders = new ArrayList<>();
-        private float fan = 1f;
+        private final String tag, name, line, time, date;
+        private final Bitmap photo;
+        private StaticLayout lineLayout;
+        private Shader ground, glow, shadeAcross, shadeUp, shadeCorner;
+        private float nameSize;
+        private float settle = 1f;
 
-        WatchCard(Context c, String tag, String name, String line) {
+        SaverCard(Context c, String tag, String name, String line, Bitmap photo) {
             super(c);
             this.tag = tag;
             this.name = name;
             this.line = line;
+            this.photo = photo;
+            java.util.Date now = new java.util.Date();
+            time = new java.text.SimpleDateFormat(android.text.format.DateFormat.is24HourFormat(c) ? "H:mm" : "h:mm", Locale.getDefault()).format(now);
+            date = new java.text.SimpleDateFormat("EEEE d MMMM", Locale.getDefault()).format(now);
             round(this, 21);
             setElevation(Ui.light ? 0f : Ui.dpf(14));
         }
 
-        void set(Bitmap wide, List<Bitmap> ps) {
-            back = wide;
-            posters.clear();
-            shaders.clear();
-            for (Bitmap b : ps) {
-                posters.add(b);
-                shaders.add(new BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
-            }
-            invalidate();
-        }
-
-        /** How far the posters have fanned out: 0 stacked low, 1 spread. */
-        void fan(float f) {
-            fan = f;
+        /** How far the photograph has settled and the clock come in: 0 at the start, 1 at rest. */
+        void settle(float f) {
+            settle = f;
             invalidate();
         }
 
         @Override
         protected void onSizeChanged(int w, int h, int ow, int oh) {
             box.set(0, 0, w, h);
-            ground = new LinearGradient(0, 0, w, h, 0xFF2B1410, 0xFF0B0A0E, Shader.TileMode.CLAMP);
-            glow = new RadialGradient(w * 0.08f, 0, w * 0.55f, new int[]{Ui.withAlpha(EMBER, 0x8C), 0x00000000}, null, Shader.TileMode.CLAMP);
-            shadeAcross = new LinearGradient(0, 0, w * 0.74f, 0, new int[]{0xF51A0B08, 0xC71A0B08, 0x141A0B08, 0x001A0B08},
+            ground = new LinearGradient(0, 0, w, h, 0xFF1C2238, 0xFF0B0A0E, Shader.TileMode.CLAMP);
+            glow = new RadialGradient(w * 0.85f, h * 0.15f, w * 0.6f, new int[]{0x598FA8FF, 0x00000000}, null, Shader.TileMode.CLAMP);
+            shadeAcross = new LinearGradient(0, 0, w * 0.74f, 0, new int[]{0xD90A0C12, 0x8C0A0C12, 0x0A0A0C12, 0x000A0C12},
                     new float[]{0f, 0.46f, 0.94f, 1f}, Shader.TileMode.CLAMP);
-            shadeUp = new LinearGradient(0, h, 0, h * 0.45f, 0xB30C0605, 0x000C0605, Shader.TileMode.CLAMP);
+            shadeUp = new LinearGradient(0, h, 0, h * 0.4f, 0xB3060709, 0x00060709, Shader.TileMode.CLAMP);
+            shadeCorner = new RadialGradient(w, 0, w * 0.5f, new int[]{0x59000000, 0x00000000}, null, Shader.TileMode.CLAMP);
+            float left = Ui.dpf(25.5f);
+            type.setTypeface(Ui.heavy);
+            type.setLetterSpacing(-0.04f);
+            // the longest names (Bildschirmschoner) come down a size or two rather than run off the card
+            for (nameSize = 40f; nameSize > 24f; nameSize -= 2f) {
+                type.setTextSize(Ui.dpf(nameSize));
+                if (type.measureText(name) <= w - 2 * left) break;
+            }
+            type.setTypeface(Ui.medium);
+            type.setTextSize(Ui.dpf(14.5f));
+            type.setLetterSpacing(0f);
+            type.setColor(0xCCFFFFFF);
+            lineLayout = lineLayout(line, type, Math.max(1, Math.round(w * 0.72f)), 2);
+        }
+
+        @SuppressWarnings("deprecation")
+        private static StaticLayout lineLayout(String text, TextPaint paint, int maxW, int maxLines) {
+            String s = text == null ? "" : text;
+            StaticLayout full = new StaticLayout(s, paint, maxW, Layout.Alignment.ALIGN_NORMAL, 1.15f, 0f, false);
+            if (full.getLineCount() <= maxLines) return full;
+            int cut = full.getLineStart(maxLines - 1);
+            CharSequence tail = TextUtils.ellipsize(s.substring(cut), paint, maxW, TextUtils.TruncateAt.END);
+            return new StaticLayout(s.substring(0, cut) + tail, paint, maxW, Layout.Alignment.ALIGN_NORMAL, 1.15f, 0f, false);
         }
 
         @Override
@@ -408,82 +424,65 @@ final class WhatsNew extends FrameLayout {
             p.setAlpha(255);
             p.setShader(ground);
             c.drawRect(box, p);
-            if (back != null) {
-                // the wide picture over the whole card, kept to its right: the words have the left
-                float s = Math.max(w / (float) back.getWidth(), h / (float) back.getHeight());
+            if (photo != null && !photo.isRecycled()) {
+                // the photograph fills the card and eases in, as the screensaver's own does
+                float s = Math.max(w / (float) photo.getWidth(), h / (float) photo.getHeight()) * (1f + 0.07f * (1f - settle));
                 m.setScale(s, s);
-                m.postTranslate(w - back.getWidth() * s, (h - back.getHeight() * s) * 0.3f);
+                m.postTranslate((w - photo.getWidth() * s) / 2f, (h - photo.getHeight() * s) / 2f);
                 p.setShader(null);
-                c.drawBitmap(back, m, p);
+                c.drawBitmap(photo, m, p);
                 p.setShader(shadeAcross);
                 c.drawRect(box, p);
-                p.setShader(shadeUp);
+                p.setShader(shadeCorner);
+                c.drawRect(box, p);
+            } else {
+                p.setShader(glow);
                 c.drawRect(box, p);
             }
-            p.setShader(glow);
+            p.setShader(shadeUp);
             c.drawRect(box, p);
             p.setShader(null);
 
-            float pw = Ui.dpf(POSTER_W), ph = Ui.dpf(POSTER_H), cx = w - Ui.dpf(141), top = Ui.dpf(45);
-            if (posters.isEmpty()) {
-                // nothing kept yet: Watch's own mark, large
-                Tiles.playMark(c, p, cx, h / 2f, Ui.dpf(40), Ui.dpf(2.5f));
-            } else {
-                // the two behind lean away to either side, the third stands before them a touch larger
-                int n = posters.size();
-                for (int i = 0; i < n; i++) {
-                    boolean front = i == n - 1;
-                    float side = front ? 0f : i == 0 ? -1f : 1f;
-                    float scale = (0.9f + 0.1f * fan) * (front ? 1f + 0.06f * fan : 1f);
-                    c.save();
-                    c.translate(side * Ui.dpf(13.5f) * fan, (1f - fan) * Ui.dpf(22) - (front ? Ui.dpf(6) * fan : 0f));
-                    c.rotate(side * 13f * fan, cx, top + ph * 1.2f);
-                    c.scale(scale, scale, cx, top + ph / 2f);
-                    poster.set(cx - pw / 2f, top, cx + pw / 2f, top + ph);
-                    float rad = Ui.dpf(9);
-                    // its shadow, as three soft steps: a blurred one would be drawn again every frame of the fan
-                    p.setShader(null);
-                    p.setColor(0x24000000);
-                    for (int k = 3; k >= 1; k--) {
-                        float g = Ui.dpf(3f * k);
-                        c.drawRoundRect(poster.left - g, poster.top - g + Ui.dpf(8), poster.right + g, poster.bottom + g + Ui.dpf(8), rad + g, rad + g, p);
-                    }
-                    Bitmap b = posters.get(i);
-                    float s = Math.max(pw / b.getWidth(), ph / b.getHeight());
-                    m.setScale(s, s);
-                    m.postTranslate(poster.left + (pw - b.getWidth() * s) / 2f, poster.top + (ph - b.getHeight() * s) / 2f);
-                    shaders.get(i).setLocalMatrix(m);
-                    p.setColor(0xFFFFFFFF);
-                    p.setShader(shaders.get(i));
-                    c.drawRoundRect(poster, rad, rad, p);
-                    p.setShader(null);
-                    p.setStyle(Paint.Style.STROKE);
-                    p.setStrokeWidth(Math.max(1f, Ui.dpf(0.75f)));
-                    p.setColor(0x33FFFFFF);
-                    c.drawRoundRect(poster, rad, rad, p);
-                    p.setStyle(Paint.Style.FILL);
-                    c.restore();
-                }
-            }
-
-            // the words, from the foot up: the line, the name, and NEW on its ember pill
-            float left = Ui.dpf(25.5f), lineBase = h - Ui.dpf(28);
+            // top right: the clock, light, and the date beneath, as the screensaver now shows them
+            int a = Math.round(255 * Math.min(1f, settle * 1.4f));
+            float right = w - Ui.dpf(24), rise = Ui.dpf(6) * (1f - settle);
             type.setShader(null);
+            type.setTextAlign(Paint.Align.RIGHT);
+            type.setTypeface(Ui.lightFace);
+            type.setTextSize(Ui.dpf(30));
+            type.setLetterSpacing(-0.02f);
+            type.setColor(Ui.withAlpha(0xFFFFFFFF, Math.round(a * 0.97f)));
+            c.drawText(time, right, Ui.dpf(48) + rise, type);
+            type.setTypeface(Ui.regular);
+            type.setTextSize(Ui.dpf(10));
+            type.setLetterSpacing(0f);
+            type.setColor(Ui.withAlpha(0xFFFFFFFF, Math.round(a * 0.8f)));
+            c.drawText(date, right, Ui.dpf(64) + rise, type);
+            type.setTextAlign(Paint.Align.LEFT);
+
+            // the words, from the foot up: the line, the name, and NEW on its pill
+            float left = Ui.dpf(25.5f), lineBase = h - Ui.dpf(28);
             type.setTypeface(Ui.medium);
             type.setTextSize(Ui.dpf(14.5f));
-            type.setLetterSpacing(0f);
             type.setColor(0xCCFFFFFF);
-            c.drawText(line, left, lineBase, type);
+            if (lineLayout != null && lineLayout.getLineCount() > 0) {
+                int last = lineLayout.getLineCount() - 1;
+                float lineTop = h - Ui.dpf(last > 0 ? 24 : 28) - lineLayout.getLineBaseline(last);
+                lineBase = lineTop + lineLayout.getLineBaseline(0);
+                c.save();
+                c.translate(left, lineTop);
+                lineLayout.draw(c);
+                c.restore();
+            }
             type.setTypeface(Ui.heavy);
-            type.setTextSize(Ui.dpf(40));
+            type.setTextSize(Ui.dpf(nameSize));
             type.setLetterSpacing(-0.04f);
             type.setColor(0xFFFFFFFF);
             float nameBase = lineBase - Ui.dpf(24);
             c.drawText(name, left, nameBase, type);
-            type.setTypeface(Ui.heavy);
             type.setTextSize(Ui.dpf(8.5f));
             type.setLetterSpacing(0.2f);
-            float tw = type.measureText(tag), th = Ui.dpf(16), tagTop = nameBase - Ui.dpf(40) - th;
+            float tw = type.measureText(tag), th = Ui.dpf(16), tagTop = nameBase - Ui.dpf(nameSize) - th;
             p.setColor(EMBER);
             c.drawRoundRect(left, tagTop, left + tw + Ui.dpf(15), tagTop + th, th / 2f, th / 2f, p);
             type.setColor(0xFF2A0F08);
@@ -501,7 +500,8 @@ final class WhatsNew extends FrameLayout {
         private final int kind;
         private final String name, line;
         private StaticLayout said;
-        private Shader ease;
+        private Shader ease, sky;
+        private float nameSize;
 
         MiniCard(Context c, int kind, String name, String line) {
             super(c);
@@ -514,6 +514,13 @@ final class WhatsNew extends FrameLayout {
         @Override
         protected void onSizeChanged(int w, int h, int ow, int oh) {
             box.set(0, 0, w, h);
+            // a long name (Reines Schwarz) comes down a little rather than meet the card's edge
+            type.setTypeface(Ui.bold);
+            type.setLetterSpacing(-0.02f);
+            for (nameSize = 13.5f; nameSize > 10.5f; nameSize -= 0.5f) {
+                type.setTextSize(Ui.dpf(nameSize));
+                if (type.measureText(name) <= w - Ui.dp(13.5f) - Ui.dp(8)) break;
+            }
             type.setTypeface(Ui.medium);
             type.setTextSize(Ui.dpf(10.5f));
             type.setLetterSpacing(0f);
@@ -521,6 +528,8 @@ final class WhatsNew extends FrameLayout {
             int room = Math.max(1, w - Ui.dp(13.5f) - Ui.dp(9));
             said = new StaticLayout(line, type, room, Layout.Alignment.ALIGN_NORMAL, 1.12f, 0f, false);
             ease = new LinearGradient(0, 0, w, 0, 0x5934D399, 0xFF34D399, Shader.TileMode.CLAMP);
+            sky = new LinearGradient(0, Ui.dpf(16), 0, Ui.dpf(78), new int[]{0xFF2C3E6B, 0xFF8C6A9E, 0xFFF2A97A},
+                    new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
         }
 
         private void box(Canvas c, float l, float t, float w, float h, float rad, int color) {
@@ -537,42 +546,74 @@ final class WhatsNew extends FrameLayout {
             // clear glass over the frosted screen: a wash of white is all it needs
             p.setColor(0x17FFFFFF);
             c.drawRect(box, p);
+            float pad = 13.5f * d, inner = w - 2 * pad;
             if (kind == 0) {
-                // All Apps: its tabs in their capsule, the one on show white, and six apps in two rows
-                box(c, 13.5f * d, 15 * d, 63.5f * d, 11.5f * d, 6 * d, 0x1AFFFFFF);
-                box(c, 15.75f * d, 17.25f * d, 21 * d, 7 * d, 3.5f * d, 0xFFFFFFFF);
-                box(c, 39.75f * d, 17.25f * d, 16.5f * d, 7 * d, 3.5f * d, 0x47FFFFFF);
-                box(c, 59.25f * d, 17.25f * d, 16.5f * d, 7 * d, 3.5f * d, 0x47FFFFFF);
-                float gap = 5.25f * d, tw = (w - 27 * d - 2 * gap) / 3f;
-                for (int i = 0; i < 6; i++) {
-                    box(c, 13.5f * d + (i % 3) * (tw + gap), 37.5f * d + (i / 3) * (22.5f * d + gap), tw, 22.5f * d, 6 * d, APP_HUES[i]);
-                }
-            } else if (kind == 1) {
-                // Control Center: four round toggles, two of them on, and the volume beside them
-                for (int i = 0; i < 4; i++) {
-                    p.setColor(TOGGLE_HUES[i]);
-                    c.drawCircle(13.5f * d + 11.25f * d + (i % 2) * 29.25f * d, 19.5f * d + 11.25f * d + (i / 2) * 29.25f * d, 11.25f * d, p);
-                }
-                float sl = w - 13.5f * d - 27 * d, st = 16.5f * d, sh = 60 * d;
-                box(c, sl, st, 27 * d, sh, 12 * d, 0x24FFFFFF);
+                // 4K photos: a sharp little landscape, dusk over two ridges, and its 4K mark
+                box(c, pad, 16 * d, inner, 62 * d, 9 * d, 0xFF000000);
                 c.save();
                 path.reset();
-                path.addRoundRect(r, 12 * d, 12 * d, Path.Direction.CW);
+                path.addRoundRect(r, 9 * d, 9 * d, Path.Direction.CW);
                 c.clipPath(path);
-                p.setColor(0xFFFFFFFF);
-                c.drawRect(sl, st + sh * 0.54f, sl + 27 * d, st + sh, p);
+                p.setShader(sky);
+                c.drawRect(r, p);
+                p.setShader(null);
+                p.setColor(0xFFFFE7C2);
+                c.drawCircle(pad + inner * 0.68f, 50 * d, 7.5f * d, p);
+                p.setColor(0xFF33476B);
+                path.reset();
+                path.moveTo(pad, 62 * d);
+                path.lineTo(pad + inner * 0.30f, 40 * d);
+                path.lineTo(pad + inner * 0.55f, 60 * d);
+                path.lineTo(pad + inner * 0.80f, 46 * d);
+                path.lineTo(pad + inner, 58 * d);
+                path.lineTo(pad + inner, 78 * d);
+                path.lineTo(pad, 78 * d);
+                path.close();
+                c.drawPath(path, p);
+                p.setColor(0xFF1A2438);
+                path.reset();
+                path.moveTo(pad, 70 * d);
+                path.lineTo(pad + inner * 0.42f, 56 * d);
+                path.lineTo(pad + inner, 72 * d);
+                path.lineTo(pad + inner, 78 * d);
+                path.lineTo(pad, 78 * d);
+                path.close();
+                c.drawPath(path, p);
                 c.restore();
-            } else if (kind == 2) {
-                // Settings: three rows on their card, the middle one in focus, white and a little wider
-                float l = 12 * d, cw = w - 24 * d, rh = 21 * d, t = 16.5f * d;
-                box(c, l, t, cw, rh * 3, 9 * d, 0x1AFFFFFF);
+                type.setTypeface(Ui.heavy);
+                type.setTextSize(Ui.dpf(7.5f));
+                type.setLetterSpacing(0.06f);
+                float kw = type.measureText("4K") + 9 * d;
+                box(c, pad + 6 * d, 22 * d, kw, 12 * d, 6 * d, 0xEBFFFFFF);
+                type.setColor(0xFF1A2438);
+                c.drawText("4K", pad + 10.5f * d, 30.6f * d, type);
+            } else if (kind == 1) {
+                // Quick Hub: one glass card, what's on now in large type over three small chips
+                box(c, pad, 16 * d, inner, 62 * d, 10 * d, 0x24FFFFFF);
+                box(c, pad + 8 * d, 24 * d, inner * 0.32f, 3.5f * d, 1.75f * d, 0xCCFFC98A);
+                box(c, pad + 8 * d, 32 * d, inner * 0.66f, 7 * d, 3.5f * d, 0xF2FFFFFF);
+                box(c, pad + 8 * d, 44 * d, inner * 0.46f, 3.5f * d, 1.75f * d, 0x66FFFFFF);
+                float cw = (inner - 16 * d - 8 * d) / 3f;
                 for (int i = 0; i < 3; i++) {
-                    float y = t + i * rh;
-                    boolean lit = i == 1;
-                    if (lit) box(c, l - 3.75f * d, y, cw + 7.5f * d, rh, 7.5f * d, 0xFFFFFFFF);
-                    box(c, l + 6 * d, y + (rh - 10.5f * d) / 2f, 10.5f * d, 10.5f * d, 3 * d, ROW_HUES[i]);
-                    box(c, l + 22.5f * d, y + (rh - 3.75f * d) / 2f, ROW_BARS[i] * d, 3.75f * d, 2 * d, lit ? Pad.DARK : 0x73FFFFFF);
+                    float cl = pad + 8 * d + i * (cw + 4 * d);
+                    box(c, cl, 58 * d, cw, 12 * d, 6 * d, 0x1FFFFFFF);
+                    p.setColor(CHIP_HUES[i]);
+                    c.drawCircle(cl + 6.5f * d, 64 * d, 2.5f * d, p);
+                    box(c, cl + 11 * d, 62.75f * d, cw - 16 * d, 2.5f * d, 1.25f * d, 0x80FFFFFF);
                 }
+            } else if (kind == 2) {
+                // Pure Black: a screen gone truly black on its stand, only a small clock awake on it
+                float sh = 52 * d;
+                box(c, pad, 16 * d, inner, sh, 7 * d, 0xFF000000);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(Math.max(1f, 0.9f * d));
+                p.setColor(0x47FFFFFF);
+                c.drawRoundRect(r, 7 * d, 7 * d, p);
+                p.setStyle(Paint.Style.FILL);
+                box(c, pad + inner - 26 * d, 24 * d, 18 * d, 5 * d, 2.5f * d, 0xE6FFFFFF);
+                box(c, pad + inner - 22 * d, 32 * d, 14 * d, 2.5f * d, 1.25f * d, 0x66FFFFFF);
+                box(c, pad + inner / 2f - 3 * d, 16 * d + sh, 6 * d, 6 * d, 0, 0x33FFFFFF);
+                box(c, pad + inner / 2f - 16 * d, 22 * d + sh, 32 * d, 3 * d, 1.5f * d, 0x4DFFFFFF);
             } else {
                 // Smoother: one easy line, and where it is now
                 path.reset();
@@ -595,7 +636,7 @@ final class WhatsNew extends FrameLayout {
                 c.drawCircle(99 * d * sx, 48 * d, 4.5f * d, p);
             }
             type.setTypeface(Ui.bold);
-            type.setTextSize(Ui.dpf(13.5f));
+            type.setTextSize(Ui.dpf(nameSize));
             type.setLetterSpacing(-0.02f);
             type.setColor(0xFFFFFFFF);
             c.drawText(name, 13.5f * d, 122.5f * d, type);

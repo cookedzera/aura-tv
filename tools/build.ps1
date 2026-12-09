@@ -4,7 +4,7 @@
 # Compat.java and version checks keep newer calls off older TVs; features with no 5.1 counterpart switch off.
 # -TestPackage builds a copy under another package name (app.aura.home.test), installed beside the
 # real Aura: a first install to test from scratch without wiping anyone's settings
-param([int]$VersionCode = 200, [string]$VersionName = "7.8", [switch]$TestPackage)
+param([int]$VersionCode = 201, [string]$VersionName = "8.0", [switch]$TestPackage)
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -42,9 +42,17 @@ Step "aapt2 link" {
 $tmdb = if ($env:AURA_TMDB_KEY) { $env:AURA_TMDB_KEY } elseif (Test-Path (Join-Path $root "tmdb.key")) { Get-Content (Join-Path $root "tmdb.key") -TotalCount 1 } else { "" }
 $tmdb = "$tmdb".Trim()
 if ($tmdb -notmatch '^[A-Za-z0-9._-]*$') { throw "The TMDB key has characters a key never has: check AURA_TMDB_KEY or tmdb.key" }
+# The fanart.tv project key the Movies & Anime wallpapers add art with, the same way: AURA_FANART_KEY,
+# else the first line of fanart.key beside the README (ignored by git, never committed), else of
+# ~/.aura-tools/fanart.key, outside the repo. With none, fanart.tv is asked only on a TV where
+# someone sent their own personal key in Settings.
+$fanartHome = Join-Path $env:USERPROFILE ".aura-tools\fanart.key"
+$fanart = if ($env:AURA_FANART_KEY) { $env:AURA_FANART_KEY } elseif (Test-Path (Join-Path $root "fanart.key")) { Get-Content (Join-Path $root "fanart.key") -TotalCount 1 } elseif (Test-Path $fanartHome) { Get-Content $fanartHome -TotalCount 1 } else { "" }
+$fanart = "$fanart".Trim()
+if ($fanart -notmatch '^[A-Za-z0-9._-]*$') { throw "The fanart.tv key has characters a key never has: check AURA_FANART_KEY or fanart.key" }
 New-Item -ItemType Directory -Force "$out\gen\app\aura\home" | Out-Null
 [System.IO.File]::WriteAllText("$out\gen\app\aura\home\Keys.java",
-    "package app.aura.home;`n`n/** Made by tools/build.ps1 at build time; never committed. */`nfinal class Keys {`n    static final String TMDB = `"$tmdb`";`n`n    private Keys() { }`n}`n")
+    "package app.aura.home;`n`n/** Made by tools/build.ps1 at build time; never committed. */`nfinal class Keys {`n    static final String TMDB = `"$tmdb`";`n    static final String FANART = `"$fanart`";`n`n    private Keys() { }`n}`n")
 $java = @(Get-ChildItem "$src\java", "$out\gen" -Recurse -Filter *.java | ForEach-Object { $_.FullName })
 $boot = "$jar;$bt\core-lambda-stubs.jar"
 Step "javac" { & javac -nowarn -Xlint:-options -encoding UTF-8 -source 8 -target 8 -bootclasspath $boot -classpath $jar -d "$out\classes" @java }

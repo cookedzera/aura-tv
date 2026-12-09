@@ -64,6 +64,16 @@ final class Compat {
         }
     }
 
+    /** Whether this device declares Device Admin support (stripped TV or Go builds may omit it). */
+    static boolean hasDeviceAdmin(Context c) {
+        if (c == null) return false;
+        try {
+            return c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_DEVICE_ADMIN);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     /** True for the first minutes after the TV started, while Android is still busy starting everything else. */
     static boolean justBooted() {
         return android.os.SystemClock.elapsedRealtime() < 4 * 60_000L;
@@ -81,9 +91,11 @@ final class Compat {
         NAMES.put(InputMethodManager.class, Context.INPUT_METHOD_SERVICE);
         NAMES.put(JobScheduler.class, Context.JOB_SCHEDULER_SERVICE);
         NAMES.put(MediaSessionManager.class, Context.MEDIA_SESSION_SERVICE);
+        NAMES.put(android.app.NotificationManager.class, Context.NOTIFICATION_SERVICE);
         NAMES.put(TvInputManager.class, Context.TV_INPUT_SERVICE);
         NAMES.put(UsageStatsManager.class, "usagestats");
         NAMES.put(WifiManager.class, Context.WIFI_SERVICE);
+        NAMES.put(android.view.WindowManager.class, Context.WINDOW_SERVICE);
     }
 
     private Compat() { }
@@ -110,6 +122,25 @@ final class Compat {
      */
     static boolean resolves(Context c, android.content.Intent i) {
         return c.getPackageManager().resolveActivity(i, 0) != null;
+    }
+
+    /**
+     * Whether an activity answers this intent and Aura holds any permission declared on the
+     * activity or its application. Does not require {@code exported == true}.
+     */
+    static boolean resolvesAllowed(Context c, android.content.Intent i) {
+        if (c == null || i == null) return false;
+        android.content.pm.ResolveInfo ri;
+        try {
+            ri = c.getPackageManager().resolveActivity(i, 0);
+        } catch (RuntimeException e) {
+            return false;
+        }
+        if (ri == null || ri.activityInfo == null) return false;
+        String perm = ri.activityInfo.permission;
+        if (perm != null && !perm.isEmpty() && !granted(c, perm)) return false;
+        String appPerm = ri.activityInfo.applicationInfo != null ? ri.activityInfo.applicationInfo.permission : null;
+        return appPerm == null || appPerm.isEmpty() || granted(c, appPerm);
     }
 
     /** Whether this app holds a permission; on 5.1 everything in the manifest is granted at install. */
@@ -139,6 +170,27 @@ final class Compat {
         } catch (RuntimeException e) {
             return false;
         }
+    }
+
+    /** True when the device's active connection is cellular / mobile data. */
+    @SuppressWarnings("deprecation")
+    static boolean onCellular(ConnectivityManager cm) {
+        if (cm == null) return false;
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(cm.getActiveNetwork());
+                return nc != null && nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR);
+            }
+            android.net.NetworkInfo ni = cm.getActiveNetworkInfo();
+            return ni != null && ni.isConnected() && ni.getType() == ConnectivityManager.TYPE_MOBILE;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** True when connected over Wi-Fi, Ethernet, or cellular. */
+    static boolean hasNetwork(ConnectivityManager cm) {
+        return onWifi(cm, true) || onCellular(cm);
     }
 
     /** True when any network is up. */

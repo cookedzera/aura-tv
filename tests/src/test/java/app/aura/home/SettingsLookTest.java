@@ -68,38 +68,43 @@ public class SettingsLookTest {
         Field w = HomeActivity.class.getDeclaredField("warm");
         w.setAccessible(true);
         w.setBoolean(null, true);
-        HomeActivity a = Robolectric.buildActivity(HomeActivity.class).setup().get();
-        run(1500);
-        call(a, "openSettingsNow", new Class<?>[]{String.class}, (Object) null);
-        run(900);
-        SettingsPanel s = field(a, "settings");
-        Assert.assertTrue(s.isOpen());
-        android.widget.LinearLayout rows = field(s, "rows");
-        // the second row in focus, as a remote would leave it
-        for (int i = 0, seen = 0; i < rows.getChildCount(); i++) {
-            View r = rows.getChildAt(i);
-            if (!r.isFocusable()) continue;
-            if (++seen == 2) {
+        org.robolectric.android.controller.ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        HomeActivity a = ac.get();
+        try {
+            run(1500);
+            call(a, "openSettingsNow", new Class<?>[]{String.class}, (Object) null);
+            run(900);
+            SettingsPanel s = field(a, "settings");
+            Assert.assertTrue(s.isOpen());
+            android.widget.LinearLayout rows = field(s, "rows");
+            // the second row in focus, as a remote would leave it
+            for (int i = 0, seen = 0; i < rows.getChildCount(); i++) {
+                View r = rows.getChildAt(i);
+                if (!r.isFocusable()) continue;
+                if (++seen == 2) {
+                    r.setFocusableInTouchMode(true);
+                    r.requestFocus();
+                    break;
+                }
+            }
+            run(700);
+            shot(a, "main-" + tier);
+            // the first row (Set up on this TV) in focus
+            for (int i = 0; i < rows.getChildCount(); i++) {
+                View r = rows.getChildAt(i);
+                if (!r.isFocusable()) continue;
                 r.setFocusableInTouchMode(true);
                 r.requestFocus();
                 break;
             }
+            run(700);
+            shot(a, "main-first-" + tier);
+            call(s, "go", new Class<?>[]{String.class}, "home");
+            run(900);
+            shot(a, "home-" + tier);
+        } finally {
+            ac.pause().stop().destroy();
         }
-        run(700);
-        shot(a, "main-" + tier);
-        // the first row (Set up on this TV) in focus
-        for (int i = 0; i < rows.getChildCount(); i++) {
-            View r = rows.getChildAt(i);
-            if (!r.isFocusable()) continue;
-            r.setFocusableInTouchMode(true);
-            r.requestFocus();
-            break;
-        }
-        run(700);
-        shot(a, "main-first-" + tier);
-        call(s, "go", new Class<?>[]{String.class}, "home");
-        run(900);
-        shot(a, "home-" + tier);
     }
 
     @Test
@@ -122,29 +127,34 @@ public class SettingsLookTest {
         Field w = HomeActivity.class.getDeclaredField("warm");
         w.setAccessible(true);
         w.setBoolean(null, true);
-        HomeActivity a = Robolectric.buildActivity(HomeActivity.class).setup().get();
-        run(1500);
-        call(a, "openCc", new Class<?>[]{boolean.class}, false);
-        run(900);
-        ControlCenter cc = field(a, "cc");
-        ControlCenter.Round wifi = field(cc, "wifi");
-        wifi.setOn(true);
-        Pad sound = field(cc, "sound");
-        call(cc, "caption", new Class<?>[]{Pad.class, String.class}, sound, "TV speakers\nAtmos");
-        Pad picture = field(cc, "picture");
-        call(cc, "caption", new Class<?>[]{Pad.class, String.class}, picture, "720p · 60 Hz\nHDR10");
-        run(300);
-        shot(a, "cc-" + tier);
-        wifi.setFocusableInTouchMode(true);
-        wifi.requestFocus();
-        run(700);
-        shot(a, "cc-wifi-" + tier);
-        Pad settings = field(cc, "settings");
-        settings.setFocusableInTouchMode(true);
-        settings.requestFocus();
-        run(700);
-        shot(a, "cc-settings-" + tier);
-        Assert.assertTrue(settings.getHeight() < picture.getHeight());
+        org.robolectric.android.controller.ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        HomeActivity a = ac.get();
+        try {
+            run(1500);
+            call(a, "openCc", new Class<?>[]{boolean.class}, false);
+            run(900);
+            ControlCenter cc = field(a, "cc");
+            ControlCenter.Round wifi = field(cc, "wifi");
+            wifi.setOn(true);
+            Pad sound = field(cc, "sound");
+            call(cc, "caption", new Class<?>[]{Pad.class, String.class}, sound, "TV speakers\nAtmos");
+            Pad picture = field(cc, "picture");
+            call(cc, "caption", new Class<?>[]{Pad.class, String.class}, picture, "720p · 60 Hz\nHDR10");
+            run(300);
+            shot(a, "cc-" + tier);
+            wifi.setFocusableInTouchMode(true);
+            wifi.requestFocus();
+            run(700);
+            shot(a, "cc-wifi-" + tier);
+            Pad settings = field(cc, "settings");
+            settings.setFocusableInTouchMode(true);
+            settings.requestFocus();
+            run(700);
+            shot(a, "cc-settings-" + tier);
+            Assert.assertTrue(settings.getHeight() < picture.getHeight());
+        } finally {
+            ac.pause().stop().destroy();
+        }
     }
 
     @Test

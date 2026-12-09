@@ -3,97 +3,51 @@ package app.aura.home;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
-import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Shader;
-import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.Layout;
-import android.text.SpannableString;
-import android.text.Spanned;
 import android.text.StaticLayout;
 import android.text.TextPaint;
-import android.text.style.MetricAffectingSpan;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
-
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Calendar;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 /**
- * Famous quotes over the photographs, one at a time, and never the same one twice until every one
- * has been shown: ZenQuotes' collection (thousands, free and without a key; credited, as it asks),
- * and DummyJSON's, fetched in batches and kept, with a few dozen bundled for a TV that's offline.
- * Set as Apple Music sets lyrics: big bold lines lighting one after another over the photograph,
- * a soft shade behind them. A new photograph brings a new quote.
+ * Quotes over the photographs, one at a time, from {@link Quotes}: lines from literature, philosophy,
+ * poetry and science chosen by hand and kept in the app, each signed with its author and work, so
+ * they read the same offline. None comes twice until every one has been shown, here or on any day
+ * before. Set as a gallery sets a caption, low on the left. A new photograph brings a new quote.
  */
 final class Sayings extends Scene {
     // each new photograph brings a new quote (see turnNow); this is only for a wall that stays still
     private static final long EVERY_MS = 2 * 60_000L, FADE_MS = 1_400;
-    private static final String API = "https://zenquotes.io/api/quotes";
-    private static final int GOLD = 0xFFF0D6AA, IVORY = 0xFFFFFBF4;
-    /** For a TV that's offline: public-domain words only. */
-    private static final String[][] BUNDLED = {
-            {"The unexamined life is not worth living.", "Socrates"},
-            {"The only true wisdom is in knowing you know nothing.", "Socrates"},
-            {"Waste no more time arguing what a good man should be. Be one.", "Marcus Aurelius"},
-            {"The soul becomes dyed with the colour of its thoughts.", "Marcus Aurelius"},
-            {"Dwell on the beauty of life. Watch the stars, and see yourself running with them.", "Marcus Aurelius"},
-            {"We suffer more often in imagination than in reality.", "Seneca"},
-            {"It is not that we have a short time to live, but that we waste a lot of it.", "Seneca"},
-            {"Luck is what happens when preparation meets opportunity.", "Seneca"},
-            {"No man ever steps in the same river twice.", "Heraclitus"},
-            {"It does not matter how slowly you go, as long as you do not stop.", "Confucius"},
-            {"What you do not want done to yourself, do not do to others.", "Confucius"},
-            {"A journey of a thousand miles begins with a single step.", "Lao Tzu"},
-            {"Nature does not hurry, yet everything is accomplished.", "Lao Tzu"},
-            {"Knowing yourself is the beginning of all wisdom.", "Aristotle"},
-            {"Well begun is half done.", "Aristotle"},
-            {"Heaven is under our feet as well as over our heads.", "Henry David Thoreau"},
-            {"Do nothing that is of no use.", "Miyamoto Musashi"},
-            {"Think lightly of yourself and deeply of the world.", "Miyamoto Musashi"},
-            {"Today is victory over yourself of yesterday.", "Miyamoto Musashi"},
-            {"The best way out is always through.", "Robert Frost"},
-            {"Hope is the thing with feathers that perches in the soul.", "Emily Dickinson"},
-            {"Adopt the pace of nature: her secret is patience.", "Ralph Waldo Emerson"},
-            {"He who has a why to live can bear almost any how.", "Friedrich Nietzsche"},
-            {"Nothing in life is to be feared, it is only to be understood.", "Marie Curie"},
-            {"Patience is bitter, but its fruit is sweet.", "Jean-Jacques Rousseau"},
-            {"All the world's a stage, and all the men and women merely players.", "William Shakespeare"},
-    };
+    private static final int IVORY = 0xFFFFFBF4;
+    private static final Object PICK_LOCK = new Object();
+    private static final Random RANDOM = new Random();
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Compat.background("sayings", android.os.Process.THREAD_PRIORITY_BACKGROUND);
     private final TextPaint line = new TextPaint(Paint.ANTI_ALIAS_FLAG), small = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shade = new Paint();
     private Page page, before;
-    private boolean running;
+    private boolean running, picking, clockAllowed = true;
     private long fadeAt = -1;
 
     /** One quote, broken into lines, and when it arrived: its lines light from then. */
     private static final class Page {
         StaticLayout layout;
         TextPaint paint;
-        String author;
-        boolean online;
+        String author, work;
         long at;
     }
 
@@ -103,9 +57,25 @@ final class Sayings extends Scene {
 
     @Override
     protected void onSizeChanged(int w, int h, int ow, int oh) {
-        // the photograph stays sharp; a soft darkness rises from the left, where the words are
-        shade.setShader(new LinearGradient(0, 0, w * 0.72f, 0, new int[]{0xB3060608, 0x6B060608, 0x00060608},
-                new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
+        // the photograph stays sharp; a soft darkness rises only from the bottom left, where the words are
+        android.graphics.RadialGradient g = new android.graphics.RadialGradient(0f, 0f, 1f,
+                new int[]{0xA6060608, 0x59060608, 0x1A060608, 0x00060608}, new float[]{0f, 0.45f, 0.75f, 1f},
+                Shader.TileMode.CLAMP);
+        android.graphics.Matrix m = new android.graphics.Matrix();
+        m.setScale(Math.max(1, w) * 0.78f, Math.max(1, h) * 0.95f);
+        m.postTranslate(0f, h);
+        g.setLocalMatrix(m);
+        shade.setShader(g);
+        if (running && page == null && !picking && w > 0 && h > 0) {
+            main.removeCallbacks(turn);
+            main.post(turn);
+        }
+    }
+
+    void setClockAllowed(boolean on) {
+        if (clockAllowed == on) return;
+        clockAllowed = on;
+        invalidate();
     }
 
     @Override
@@ -128,6 +98,7 @@ final class Sayings extends Scene {
     @Override
     void stop() {
         running = false;
+        picking = false;
         main.removeCallbacksAndMessages(null);
     }
 
@@ -159,161 +130,57 @@ final class Sayings extends Scene {
 
     private void next() {
         if (!running || worker.isShutdown()) return;
+        if (getWidth() <= 0 || getHeight() <= 0) {
+            main.removeCallbacks(turn);
+            main.postDelayed(turn, 250);
+            return;
+        }
+        picking = true;
         final Context app = getContext().getApplicationContext();
         try {
             worker.execute(() -> {
                 final String[] q = pick(app);
                 main.post(() -> {
-                    if (!running || getWidth() == 0 || getHeight() == 0) {
-                        if (running) main.postDelayed(turn, 1000);
+                    picking = false;
+                    if (!running || getWidth() <= 0 || getHeight() <= 0) {
+                        if (running) {
+                            main.removeCallbacks(turn);
+                            main.postDelayed(turn, 250);
+                        }
                         return;
                     }
                     show(q);
+                    main.removeCallbacks(turn);
                     main.postDelayed(turn, EVERY_MS);
                 });
-                // the network's slow answer (up to half a minute) comes after the quote, not before it
-                if (low && running) refill(app);
             });
         } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            picking = false;
         }
     }
 
     // ---- choosing: never twice until all have been shown ---------------------------------------
 
-    /** The next quote no one has seen here yet: {text, author, "1" if from ZenQuotes}. Off the main thread. */
-    private static synchronized String[] pick(Context c) {
-        SharedPreferences p = c.getSharedPreferences("sayings", Context.MODE_PRIVATE);
-        Set<String> seen = new HashSet<>(p.getStringSet("seen", new HashSet<>()));
-        File f = new File(new File(c.getFilesDir(), "sayings"), "pool.json");
-        List<String[]> pool = readPool(f);
-        // running low: more are fetched afterwards (see refill), never before the first quote is up
-        low = pool.size() < 8;
-        String[] chosen = null;
-        while (!pool.isEmpty() && chosen == null) {
-            String[] q = pool.remove(0);
-            // the third field names the source: ZenQuotes asks to be credited on screen
-            if (!seen.contains(key(q[0]))) chosen = new String[]{q[0], q[1], q.length > 2 && q[2].equals("z") ? "1" : ""};
-        }
-        if (chosen == null) {
-            List<String[]> offline = new ArrayList<>();
-            for (String[] q : BUNDLED) if (!seen.contains(key(q[0]))) offline.add(q);
-            // every quote this TV knows has been shown: only now may they come round again
-            if (offline.isEmpty()) {
-                for (String[] q : BUNDLED) seen.remove(key(q[0]));
-                Collections.addAll(offline, BUNDLED);
+    /** The next quote no one has seen here yet: {words, author, work}. Off the main thread. */
+    static String[] pick(Context c) {
+        synchronized (PICK_LOCK) {
+            SharedPreferences p = c.getSharedPreferences("sayings", Context.MODE_PRIVATE);
+            Set<String> shown = new HashSet<>(p.getStringSet("shown", new HashSet<>()));
+            List<String> recent = new ArrayList<>();
+            for (String k : p.getString("recent", "").split(",")) if (!k.isEmpty()) recent.add(k);
+            String[] q = Quotes.ALL[Quotes.next(shown, recent, RANDOM)];
+            SharedPreferences.Editor e = p.edit().putStringSet("shown", shown).putString("recent", android.text.TextUtils.join(",", recent));
+            // the quotes once fetched from ZenQuotes and DummyJSON, and what was shown of them, let go
+            if (p.contains("seen")) {
+                e.remove("seen");
+                File old = new File(c.getFilesDir(), "sayings");
+                File[] in = old.listFiles();
+                if (in != null) for (File f : in) f.delete();
+                old.delete();
             }
-            String[] q = offline.get((int) (Math.random() * offline.size()));
-            chosen = new String[]{q[0], q[1], ""};
+            e.apply();
+            return q;
         }
-        seen.add(key(chosen[0]));
-        if (seen.size() > 4000) seen.clear();
-        p.edit().putStringSet("seen", seen).apply();
-        writePool(f, pool);
-        return chosen;
-    }
-
-    /** Whether the last {@link #pick} found the pool nearly empty. */
-    private static volatile boolean low;
-
-    /** Fifty more quotes into the pool, keeping only those never shown here. Off the main thread, after a quote is already on screen. */
-    private static synchronized void refill(Context c) {
-        List<String[]> got = fetch();
-        if (got.isEmpty()) return;
-        SharedPreferences p = c.getSharedPreferences("sayings", Context.MODE_PRIVATE);
-        Set<String> seen = p.getStringSet("seen", new HashSet<>());
-        File f = new File(new File(c.getFilesDir(), "sayings"), "pool.json");
-        List<String[]> pool = readPool(f);
-        for (String[] q : got) if (!seen.contains(key(q[0])) && !contains(pool, q[0])) pool.add(q);
-        writePool(f, pool);
-        low = false;
-    }
-
-    private static String key(String quote) {
-        return Integer.toHexString(quote.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "").hashCode());
-    }
-
-    private static boolean contains(List<String[]> pool, String quote) {
-        for (String[] q : pool) if (q[0].equals(quote)) return true;
-        return false;
-    }
-
-    /** Fifty from ZenQuotes, short enough to set large; none when offline or turned away. */
-    private static List<String[]> fetch() {
-        List<String[]> out = new ArrayList<>();
-        try {
-            HttpURLConnection con = (HttpURLConnection) new URL(API).openConnection();
-            con.setConnectTimeout(10_000);
-            con.setReadTimeout(15_000);
-            con.setRequestProperty("User-Agent", "AuraTV (open-source Android TV home screen)");
-            try (InputStream in = con.getInputStream()) {
-                JSONArray a = new JSONArray(read(in));
-                for (int i = 0; i < a.length(); i++) {
-                    JSONObject o = a.optJSONObject(i);
-                    String q = o == null ? "" : o.optString("q").trim(), who = o == null ? "" : o.optString("a").trim();
-                    // the service's own notices (too many requests and the like) come signed by it
-                    if (q.isEmpty() || who.isEmpty() || who.toLowerCase(Locale.ROOT).contains("zenquotes") || q.length() > 170) continue;
-                    out.add(new String[]{q, who, "z"});
-                }
-            } finally {
-                con.disconnect();
-            }
-        } catch (Exception ignored) {
-            // offline, or the service is down: the bundled quotes carry on
-        }
-        // and fifty from DummyJSON's collection (about 1,500 more), from a random place in it
-        try {
-            HttpURLConnection con = (HttpURLConnection) new URL("https://dummyjson.com/quotes?limit=50&skip="
-                    + (int) (Math.random() * 1400)).openConnection();
-            con.setConnectTimeout(10_000);
-            con.setReadTimeout(15_000);
-            try (InputStream in = con.getInputStream()) {
-                JSONArray a = new JSONObject(read(in)).optJSONArray("quotes");
-                for (int i = 0; a != null && i < a.length(); i++) {
-                    JSONObject o = a.optJSONObject(i);
-                    String q = o == null ? "" : o.optString("quote").trim(), who = o == null ? "" : o.optString("author").trim();
-                    if (!q.isEmpty() && !who.isEmpty() && q.length() <= 170) out.add(new String[]{q, who, "d"});
-                }
-            } finally {
-                con.disconnect();
-            }
-        } catch (Exception ignored) {
-            // the other source and the bundled quotes carry on
-        }
-        Collections.shuffle(out);
-        return out;
-    }
-
-    private static List<String[]> readPool(File f) {
-        List<String[]> out = new ArrayList<>();
-        try (InputStream in = new FileInputStream(f)) {
-            JSONArray a = new JSONArray(read(in));
-            for (int i = 0; i < a.length(); i++) {
-                JSONArray q = a.optJSONArray(i);
-                if (q != null && q.length() >= 2) out.add(new String[]{q.optString(0), q.optString(1), q.optString(2, "z")});
-            }
-        } catch (Exception ignored) {
-            // none kept yet
-        }
-        return out;
-    }
-
-    private static void writePool(File f, List<String[]> pool) {
-        JSONArray a = new JSONArray();
-        for (String[] q : pool) a.put(new JSONArray().put(q[0]).put(q[1]).put(q.length > 2 ? q[2] : "z"));
-        File dir = f.getParentFile();
-        if (dir != null && !dir.isDirectory() && !dir.mkdirs()) return;
-        try (FileOutputStream fo = new FileOutputStream(f)) {
-            fo.write(a.toString().getBytes(StandardCharsets.UTF_8));
-        } catch (Exception ignored) {
-            // the next pick fetches again
-        }
-    }
-
-    private static String read(InputStream in) throws java.io.IOException {
-        ByteArrayOutputStream bo = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        for (int n; (n = in.read(buf)) > 0; ) bo.write(buf, 0, n);
-        return new String(bo.toByteArray(), StandardCharsets.UTF_8);
     }
 
     // ---- showing ---------------------------------------------------------------------------------
@@ -327,26 +194,32 @@ final class Sayings extends Scene {
         invalidate();
     }
 
-    /** How long each line takes to light, as a lyric would as it's sung. */
-    private static final long LINE_MS = 1_700;
+    /** How long a new quote takes to come up: slow, like a breath. */
+    private static final long RISE_MS = 1_600;
+    /** The quote's face: a book serif, set as a gallery sets a caption, not a headline. */
+    private static final android.graphics.Typeface SERIF =
+            android.graphics.Typeface.create(android.graphics.Typeface.SERIF, android.graphics.Typeface.NORMAL);
 
-    /** Breaks the quote into big bold lines, as large as four lines allow, and crossfades to it. */
+    private static final android.graphics.Typeface SERIF_ITALIC =
+            android.graphics.Typeface.create(android.graphics.Typeface.SERIF, android.graphics.Typeface.ITALIC);
+
+    private static boolean hasWork(Page p) {
+        return p.work != null && !p.work.isEmpty();
+    }
+
     private void show(String[] q) {
         int w = getWidth(), h = getHeight();
         float s = h / 1080f;
         Page p = new Page();
         p.author = q[1];
-        p.online = !q[2].isEmpty();
+        p.work = q[2];
         // its own paint: the quote fading out keeps its size while the new one is laid out
         p.paint = new TextPaint(line);
-        p.paint.setTypeface(Ui.bold);
-        p.paint.setLetterSpacing(-0.012f);
-        float size = 84 * s;
-        do {
-            p.paint.setTextSize(size);
-            p.layout = new StaticLayout(q[0], p.paint, Math.round(w * 0.64f), Layout.Alignment.ALIGN_NORMAL, 1.06f, 0f, false);
-            size -= 4 * s;
-        } while (p.layout.getLineCount() > 4 && size > 40 * s);
+        p.paint.setTypeface(SERIF);
+        p.paint.setLetterSpacing(0f);
+        // a soft shadow, so the words hold on a bright sky or a white aerial without a heavy shade
+        p.paint.setShadowLayer(10 * s, 0f, 2 * s, 0x66000000);
+        p.layout = fit(q[0], p.paint, w, h);
         p.at = SystemClock.uptimeMillis();
         before = page;
         page = p;
@@ -354,55 +227,103 @@ final class Sayings extends Scene {
         invalidate();
     }
 
+    /** The words set as large as they'll go in four lines at most, down to a size still read from the sofa. */
+    static StaticLayout fit(String text, TextPaint paint, int w, int h) {
+        float s = h / 1080f, size = 46 * s;
+        StaticLayout l;
+        do {
+            paint.setTextSize(size);
+            l = balanced(text, paint, w * 0.46f);
+            size -= 2 * s;
+        } while (l.getLineCount() > 4 && size > 32 * s);
+        return l;
+    }
+
+    /**
+     * The quote broken as a typesetter would: the measure narrowed a little at a time until the last
+     * line holds more than one word, so nothing ends on a lone "them.", and never more lines for it.
+     */
+    static StaticLayout balanced(String text, TextPaint paint, float widest) {
+        StaticLayout first = new StaticLayout(text, paint, Math.round(widest), Layout.Alignment.ALIGN_NORMAL, 1.22f, 0f, false);
+        int n = first.getLineCount();
+        if (n < 2 || lastWords(first) > 1) return first;
+        for (float k = 0.96f; k >= 0.7f; k -= 0.04f) {
+            StaticLayout l = new StaticLayout(text, paint, Math.round(widest * k), Layout.Alignment.ALIGN_NORMAL, 1.22f, 0f, false);
+            if (l.getLineCount() > n) break;
+            if (lastWords(l) > 1) return l;
+        }
+        return first;
+    }
+
+    static int lastWords(StaticLayout l) {
+        int i = l.getLineCount() - 1;
+        String last = l.getText().subSequence(l.getLineStart(i), l.getLineEnd(i)).toString().trim();
+        return last.isEmpty() ? 0 : last.split("\\s+").length;
+    }
+
     @Override
     protected void onDraw(Canvas c) {
         int w = getWidth(), h = getHeight();
         if (page == null) return;
         c.drawRect(0, 0, w, h, shade);
+        boolean calm = Ui.reduceMotion || Ui.light;
         long now = SystemClock.uptimeMillis();
-        float f = fadeAt < 0 ? 1f : Math.min(1f, (now - fadeAt) / (float) FADE_MS);
+        float f = calm || fadeAt < 0 ? 1f : Math.min(1f, (now - fadeAt) / (float) FADE_MS);
         float e = f * f * (3 - 2 * f);
         boolean moving = f < 1f;
-        if (before != null && f < 1f) words(c, before, h, 1f - e, now);
-        moving |= words(c, page, h, before != null && f < 1f ? e : 1f, now);
-        clock(c, w, h);
+        if (before != null && f < 1f) words(c, before, h, 1f - e, now, true);
+        moving |= words(c, page, h, before != null && f < 1f ? e : 1f, now, calm);
+        if (clockAllowed) clock(c, w, h);
         if (f >= 1f) before = null;
         if (moving && running) postInvalidateOnAnimation();
     }
 
     /**
-     * A quote's lines lighting one after another: the one lighting bright, those before it stepping
-     * back, those to come dim. Once all have lit, they settle bright together. True while still moving.
+     * A quote as a gallery caption, low on the left: a fine rule, the words in a book serif, the
+     * author in small spaced capitals beneath and the work they're from under that, in italic. It comes up whole, slowly, rising a few pixels as it
+     * clears; nothing lights line by line. True while still moving.
      */
-    private boolean words(Canvas c, Page p, int h, float a, long now) {
+    private boolean words(Canvas c, Page p, int h, float a, long now, boolean calm) {
         float s = h / 1080f;
         StaticLayout layout = p.layout;
         int n = layout.getLineCount();
-        float x = 150 * s, top = h * centre - layout.getHeight() / 2f;
-        float t = (now - p.at) / (float) LINE_MS, settle = Ui.clamp(t - n, 0f, 1f);
+        float r = calm ? 1f : Ui.clamp((now - p.at) / (float) RISE_MS, 0f, 1f);
+        float er = 1f - (1f - r) * (1f - r) * (1f - r);
+        float rise = 14 * s * (1f - er);
+        a *= er;
+        float x = 150 * s;
+        // the block's foot sits low (a little higher while a song plays beneath it)
+        float authorH = 22 * s, credit = hasWork(p) ? 30 * s : 0f;
+        float bottom = h * (centre + 0.34f) - credit;
+        float top = bottom - authorH - 34 * s - layout.getHeight() + rise;
+        // the rule above the words
+        Paint rule = small;
+        rule.setColor(Ui.withAlpha(0xFFFFFFFF, Math.round(110 * a)));
+        c.drawRect(x + 2 * s, top - 34 * s, x + 2 * s + 44 * s, top - 34 * s + Math.max(1f, 2 * s), rule);
+        p.paint.setColor(Ui.withAlpha(IVORY, Math.round(242 * a)));
         for (int i = 0; i < n; i++) {
-            float lit = Ui.clamp(t - i, 0f, 1f), past = Ui.clamp(t - i - 1, 0f, 1f);
-            lit = lit * lit * (3 - 2 * lit);
-            float level = Ui.clamp(0.28f + 0.72f * lit - 0.4f * past * (1f - settle), 0f, 1f);
-            p.paint.setColor(Ui.withAlpha(0xFFFFFFFF, Math.round(255 * a * level)));
             c.drawText(layout.getText(), layout.getLineStart(i), layout.getLineEnd(i), x, top + layout.getLineBaseline(i), p.paint);
         }
-        float y = top + layout.getHeight() + 40 * s;
+        float y = top + layout.getHeight() + 30 * s;
         small.setTextAlign(Paint.Align.LEFT);
-        small.setLetterSpacing(0f);
+        small.setShadowLayer(8 * s, 0f, 1.5f * s, 0x59000000);
         small.setTypeface(Ui.semibold);
-        small.setTextSize(28 * s);
-        small.setColor(Ui.withAlpha(0xFFFFFFFF, Math.round(185 * a)));
-        c.drawText(p.author, x + 2 * s, y - small.ascent(), small);
-        if (p.online) {
-            // ZenQuotes asks to be credited where its quotes are shown
-            float below = y - small.ascent() + small.descent() + 14 * s;
-            small.setTypeface(Ui.regular);
-            small.setTextSize(15 * s);
-            small.setColor(Ui.withAlpha(0xFFFFFFFF, Math.round(95 * a)));
-            c.drawText(getContext().getString(R.string.quotes_from_zenquotes_io), x + 2 * s, below - small.ascent(), small);
+        small.setLetterSpacing(0.2f);
+        small.setTextSize(19 * s);
+        small.setColor(Ui.withAlpha(0xFFFFFFFF, Math.round(178 * a)));
+        String who = p.author != null ? p.author.toUpperCase(Locale.ROOT) : "";
+        c.drawText(who, x + 2 * s, y - small.ascent(), small);
+        if (hasWork(p)) {
+            // where the words are from, quieter: the play, the book, the letter
+            float below = y - small.ascent() + small.descent() + 10 * s;
+            small.setTypeface(SERIF_ITALIC);
+            small.setLetterSpacing(0f);
+            small.setTextSize(19 * s);
+            small.setColor(Ui.withAlpha(0xFFFFFFFF, Math.round(128 * a)));
+            c.drawText(p.work, x + 2 * s, below - small.ascent(), small);
         }
-        return t < n + 1;
+        small.clearShadowLayer();
+        return !calm && r < 1f;
     }
 
     /** The time, small and quiet in the corner, as on Apple TV. */

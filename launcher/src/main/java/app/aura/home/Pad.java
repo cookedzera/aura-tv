@@ -5,6 +5,7 @@ import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Rect;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -12,6 +13,7 @@ import android.widget.ImageView;
 import android.widget.TextView;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /** Focusable glass control. On focus it lights up white and its content turns dark, tvOS-style. */
@@ -29,7 +31,8 @@ class Pad extends GlassFrame {
     boolean row;
 
     private final List<View> tinted = new ArrayList<>();
-    private final List<Float> tintAlpha = new ArrayList<>();
+    private float[] tintAlpha = new float[4];
+    private int[] lastColor = new int[4];
     private final Lift lift = new Lift(this, new Lift.Host() {
         @Override
         public float lifted() {
@@ -45,19 +48,26 @@ class Pad extends GlassFrame {
             apply();
         }
     });
-    private boolean pressed, longFired;
+    private boolean pressed, longFired, hovered;
 
     Pad(Context c, Backdrop b, float radiusDp, float darkness) {
         super(c, b, radiusDp, darkness);
         setFocusable(true);
+        setClickable(true);
         // what a pad holds stays inside it, and it draws its own rounded shape: LOW spares the clip
         if (Ui.light) setClipToOutline(false);
     }
 
     <T extends View> T tint(T v, float alpha) {
+        int i = tinted.size();
         tinted.add(v);
-        tintAlpha.add(alpha);
-        apply();
+        if (i >= tintAlpha.length) {
+            tintAlpha = Arrays.copyOf(tintAlpha, tintAlpha.length * 2);
+            lastColor = Arrays.copyOf(lastColor, lastColor.length * 2);
+        }
+        tintAlpha[i] = alpha;
+        lastColor[i] = 0;
+        applyChild(i);
         return v;
     }
 
@@ -65,14 +75,18 @@ class Pad extends GlassFrame {
         return Ui.mix(Ui.alpha(0xFFFFFFFF, alpha), Ui.alpha(DARK, Math.min(1f, alpha + 0.12f)), highlight);
     }
 
+    private void applyChild(int i) {
+        View v = tinted.get(i);
+        int col = content(tintAlpha[i]);
+        if (col == lastColor[i]) return;
+        lastColor[i] = col;
+        if (v instanceof TextView) ((TextView) v).setTextColor(col);
+        else if (v instanceof ImageView) ((ImageView) v).setColorFilter(col);
+        else v.invalidate();
+    }
+
     private void apply() {
-        for (int i = 0; i < tinted.size(); i++) {
-            View v = tinted.get(i);
-            int col = content(tintAlpha.get(i));
-            if (v instanceof TextView) ((TextView) v).setTextColor(col);
-            else if (v instanceof ImageView) ((ImageView) v).setColorFilter(col);
-            else v.invalidate();
-        }
+        for (int i = 0; i < tinted.size(); i++) applyChild(i);
         if (fillListener != null) fillListener.onFill(highlight);
         invalidate();
     }
@@ -81,13 +95,71 @@ class Pad extends GlassFrame {
     protected void onFocusChanged(boolean gained, int direction, Rect previous) {
         super.onFocusChanged(gained, direction, previous);
         if (!gained) pressed = false;
+        hovered = false;
         lift.focus(gained);
     }
 
     @Override
     protected void onDetachedFromWindow() {
+        hovered = false;
         lift.stop();
         super.onDetachedFromWindow();
+    }
+
+    @Override
+    public boolean performClick() {
+        super.performClick();
+        if (onClick != null) {
+            onClick.run();
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean performLongClick() {
+        if (onLongClick != null) {
+            onLongClick.run();
+            return true;
+        }
+        return super.performLongClick();
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        if (!isEnabled()) return super.onTouchEvent(e);
+        int act = e.getActionMasked();
+        if (act == MotionEvent.ACTION_DOWN) {
+            setLongClickable(onLongClick != null);
+            lift.press(true);
+        } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+            lift.press(false);
+        }
+        return super.onTouchEvent(e);
+    }
+
+    @Override
+    public boolean onHoverEvent(MotionEvent e) {
+        if (!isEnabled()) return super.onHoverEvent(e);
+        int act = e.getActionMasked();
+        if (act == MotionEvent.ACTION_HOVER_ENTER) {
+            if (!hovered) {
+                hovered = true;
+                if (!isFocused() && !lift.filling()) {
+                    highlight = 0.22f;
+                    apply();
+                }
+            }
+        } else if (act == MotionEvent.ACTION_HOVER_EXIT) {
+            if (hovered) {
+                hovered = false;
+                if (!isFocused() && !lift.filling()) {
+                    highlight = 0f;
+                    apply();
+                }
+            }
+        }
+        return super.onHoverEvent(e);
     }
 
     /** What TalkBack says for a pad no one described: its words, in order. */
@@ -117,7 +189,12 @@ class Pad extends GlassFrame {
 
     static boolean isConfirm(int code) {
         return code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER
-                || code == KeyEvent.KEYCODE_NUMPAD_ENTER || code == KeyEvent.KEYCODE_BUTTON_A;
+                || code == KeyEvent.KEYCODE_NUMPAD_ENTER || code == KeyEvent.KEYCODE_BUTTON_A
+                || code == KeyEvent.KEYCODE_SPACE;
+    }
+
+    static boolean isBack(int code) {
+        return code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE || code == KeyEvent.KEYCODE_BUTTON_B;
     }
 
     static boolean isArrow(int code) {
@@ -208,8 +285,12 @@ class Pad extends GlassFrame {
                 return;
             }
             fillTo(1f, Ui.CTRL_HILITE_IN, Ui.EASE_DECEL);
-            if (Ui.light) scaleTo(FOCUSED, Ui.CTRL_SCALE_IN, Ui.EASE_DECEL);
+            if (Ui.calm()) scaleTo(FOCUSED, Ui.CTRL_SCALE_IN, Ui.EASE_DECEL);
             else scaleTo(FOCUSED, Ui.CTRL_POP, Ui.CTRL_POP_CURVE);
+        }
+
+        boolean filling() {
+            return filler.isStarted();
         }
 
         void press(boolean down) {

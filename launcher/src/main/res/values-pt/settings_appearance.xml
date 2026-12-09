@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_appearance">Aparência</string>
+    <string name="home_appearance_light">Clara</string>
+    <string name="home_appearance_dark">Escura</string>
+    <string name="help_home_appearance">Define o tom do vidro na tela inicial.</string>
+</resources>

@@ -63,7 +63,10 @@ final class FocusLayer implements ViewTreeObserver.OnPreDrawListener, ViewTreeOb
 
     @Override
     public boolean onPreDraw() {
-        if (!Ui.light) return true;
+        if (!Ui.light) {
+            if (shades[0].card != null || shades[1].card != null) hide();
+            return true;
+        }
         for (Shade s : shades) if (s.card != null) s.sync();
         return true;
     }
@@ -75,6 +78,9 @@ final class FocusLayer implements ViewTreeObserver.OnPreDrawListener, ViewTreeOb
         private final Matrix stretch = new Matrix();
         private Bitmap mask;
         private float peak, drop;
+        private Card lastCard;
+        private int lastW = -1, lastH = -1;
+        private float lastTx = Float.NaN, lastTy = Float.NaN, lastSc = Float.NaN, lastA = Float.NaN;
         Card card;
 
         Shade(Context c, FocusLayer layer) {
@@ -85,8 +91,19 @@ final class FocusLayer implements ViewTreeObserver.OnPreDrawListener, ViewTreeOb
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
 
+        private void clearCache() {
+            lastCard = null;
+            lastW = lastH = -1;
+            lastTx = lastTy = lastSc = lastA = Float.NaN;
+        }
+
         void track(Card c) {
+            if (card != null && card != c) {
+                card.layered = false;
+                card.invalidate();
+            }
             card = c;
+            clearCache();
             // it lies beneath the card from now on: the card draws none of its own
             c.layered = true;
             c.invalidate();
@@ -95,18 +112,28 @@ final class FocusLayer implements ViewTreeObserver.OnPreDrawListener, ViewTreeOb
             setAlpha(0f);
             if (getVisibility() != VISIBLE) setVisibility(VISIBLE);
             fit(c);
+            lastCard = c;
+            lastW = c.getWidth();
+            lastH = c.getHeight();
         }
 
         void release() {
-            card = null;
+            if (card != null) {
+                card.layered = false;
+                card.invalidate();
+                card = null;
+            }
+            clearCache();
             if (getAlpha() != 0f) setAlpha(0f);
             if (getVisibility() != INVISIBLE) setVisibility(INVISIBLE);
         }
 
         /** Sized to its card and the shadow's reach, with the card's baked mask (made when the card was laid out). */
         private void fit(Card c) {
+            int cw = c.getWidth(), ch = c.getHeight();
+            if (cw <= 0 || ch <= 0) return;
             int reach = Math.round(Ui.dpf(Ui.SHADOW_REACH));
-            int w = c.getWidth() + 2 * reach, h = c.getHeight() + 2 * reach;
+            int w = cw + 2 * reach, h = ch + 2 * reach;
             ViewGroup.LayoutParams lp = getLayoutParams();
             if (lp != null && (lp.width != w || lp.height != h)) {
                 lp.width = w;
@@ -132,27 +159,50 @@ final class FocusLayer implements ViewTreeObserver.OnPreDrawListener, ViewTreeOb
                 return;
             }
             if (!c.isShown()) {
+                clearCache();
                 if (getAlpha() != 0f) setAlpha(0f);
                 if (getVisibility() != INVISIBLE) setVisibility(INVISIBLE);
                 return;
             }
             if (getVisibility() != VISIBLE) setVisibility(VISIBLE);
-            fit(c);
+            int cw = c.getWidth(), ch = c.getHeight();
+            if (c != lastCard || cw != lastW || ch != lastH || mask != c.shadow()) {
+                fit(c);
+                lastCard = c;
+                lastW = cw;
+                lastH = ch;
+            }
             View cell = (View) vp;
             // the card's centre on the page: its own place, lean and scale about its pivot, then its cell's
-            float cx = c.getLeft() + c.getTranslationX() + c.getPivotX() + (c.getWidth() / 2f - c.getPivotX()) * c.getScaleX();
-            float cy = c.getTop() + c.getTranslationY() + c.getPivotY() + (c.getHeight() / 2f - c.getPivotY()) * c.getScaleY();
+            float cx = c.getLeft() + c.getTranslationX() + c.getPivotX() + (cw / 2f - c.getPivotX()) * c.getScaleX();
+            float cy = c.getTop() + c.getTranslationY() + c.getPivotY() + (ch / 2f - c.getPivotY()) * c.getScaleY();
             float x = cell.getLeft() + cell.getTranslationX() + cell.getPivotX() + (cx - cell.getPivotX()) * cell.getScaleX();
             float y = cell.getTop() + cell.getTranslationY() + cell.getPivotY() + (cy - cell.getPivotY()) * cell.getScaleY();
             float sc = c.getScaleX() * cell.getScaleX(), lit = Math.min(1f, p);
-            float tx = x - getLeft() - getWidth() / 2f;
-            float ty = y - getTop() - getHeight() / 2f + drop * lit * sc;
+            int reach = Math.round(Ui.dpf(Ui.SHADOW_REACH));
+            int sw = getWidth() > 0 ? getWidth() : cw + 2 * reach;
+            int sh = getHeight() > 0 ? getHeight() : ch + 2 * reach;
+            float tx = x - getLeft() - sw / 2f;
+            float ty = y - getTop() - sh / 2f + drop * lit * sc;
             float a = lit * peak * cell.getAlpha() * c.getAlpha();
-            if (getScaleX() != sc) setScaleX(sc);
-            if (getScaleY() != sc) setScaleY(sc);
-            if (getTranslationX() != tx) setTranslationX(tx);
-            if (getTranslationY() != ty) setTranslationY(ty);
-            if (getAlpha() != a) setAlpha(a);
+            if (sc == lastSc && tx == lastTx && ty == lastTy && a == lastA) return;
+            if (sc != lastSc) {
+                lastSc = sc;
+                if (getScaleX() != sc) setScaleX(sc);
+                if (getScaleY() != sc) setScaleY(sc);
+            }
+            if (tx != lastTx) {
+                lastTx = tx;
+                if (getTranslationX() != tx) setTranslationX(tx);
+            }
+            if (ty != lastTy) {
+                lastTy = ty;
+                if (getTranslationY() != ty) setTranslationY(ty);
+            }
+            if (a != lastA) {
+                lastA = a;
+                if (getAlpha() != a) setAlpha(a);
+            }
         }
 
         @Override

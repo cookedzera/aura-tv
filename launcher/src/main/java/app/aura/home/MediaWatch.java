@@ -85,8 +85,17 @@ public class MediaWatch extends NotificationListenerService {
     private static MediaSessionManager.OnActiveSessionsChangedListener sessionListener;
     private static volatile boolean listening;
     private static Playing lastAny;
-    private static volatile String cachedUri;
-    private static volatile Bitmap cachedBmp;
+    private static final class CachedArt {
+        final String uri;
+        final Bitmap bmp;
+
+        CachedArt(String uri, Bitmap bmp) {
+            this.uri = uri;
+            this.bmp = bmp;
+        }
+    }
+
+    private static volatile CachedArt cachedArt;
 
     @Override
     public void onListenerConnected() {
@@ -106,12 +115,23 @@ public class MediaWatch extends NotificationListenerService {
         if (Build.VERSION.SDK_INT >= 24) super.onListenerDisconnected();
     }
 
+    @Override
+    public void onDestroy() {
+        if (connected == this) connected = null;
+        stopWatching(getApplicationContext());
+        super.onDestroy();
+    }
+
     // ---- notifications, for Control Center -----------------------------------------------------
 
     /** This listener while Android has it connected: what's in the TV's notifications can be read. */
     private static volatile MediaWatch connected;
     /** Told (on the main thread) when a notification arrives or goes: Control Center's list. */
     static volatile Runnable onNotes;
+
+    static void clearNotes(Runnable r) {
+        if (onNotes == r) onNotes = null;
+    }
 
     static final class Note {
         String key, pkg, title, text;
@@ -243,7 +263,7 @@ public class MediaWatch extends NotificationListenerService {
                 msm.addOnActiveSessionsChangedListener(sessionListener, cn, main);
                 listening = true;
                 bindControllers(c, msm.getActiveSessions(cn));
-            } catch (SecurityException ignored) {
+            } catch (RuntimeException ignored) {
                 sessionListener = null;
                 listening = false;
             }
@@ -333,8 +353,14 @@ public class MediaWatch extends NotificationListenerService {
     /** Captures a live controller's metadata and progress into memory (and preferences) while it plays. */
     private static Playing record(final Context c, MediaController m) {
         if (m == null) return null;
-        MediaMetadata md = m.getMetadata();
-        PlaybackState st = m.getPlaybackState();
+        MediaMetadata md;
+        PlaybackState st;
+        try {
+            md = m.getMetadata();
+            st = m.getPlaybackState();
+        } catch (RuntimeException e) {
+            return null;
+        }
         remember(m, md, st);
         return record(c, m, md, st);
     }
@@ -384,13 +410,17 @@ public class MediaWatch extends NotificationListenerService {
         Playing p = new Playing();
         p.title = title;
         p.by = by;
-        p.pkg = m.getPackageName();
+        try {
+            p.pkg = m.getPackageName();
+        } catch (RuntimeException e) {
+            return null;
+        }
         int state = st != null ? st.getState() : PlaybackState.STATE_NONE;
         p.playing = state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING;
         p.controller = m;
         p.art = extractBitmap(md);
         p.artUri = extractArtUri(md);
-        if (p.art == null && p.artUri != null && p.artUri.equals(cachedUri)) p.art = cachedBmp;
+        if (p.art == null && p.artUri != null) p.art = cachedArt(p.artUri);
 
         long length = md.getLong(MediaMetadata.METADATA_KEY_DURATION);
         long at = st != null ? st.getPosition() : 0;
@@ -426,8 +456,8 @@ public class MediaWatch extends NotificationListenerService {
                 if (old != snap && now - old.updatedAt > REMEMBER_MS) it.remove();
             }
         }
-        // a song started, changed, paused or resumed: whoever shows it hears once, not at every report
-        String key = p.pkg + "|" + p.title + "|" + p.playing;
+        // a song started, changed, paused, resumed, or delivered inline artwork: notify listeners once per state change
+        String key = p.pkg + "|" + p.title + "|" + p.playing + "|" + (p.art != null);
         if (!key.equals(shownKey)) {
             shownKey = key;
             changed();
@@ -450,7 +480,21 @@ public class MediaWatch extends NotificationListenerService {
         Bitmap b = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
         if (b == null) b = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
         if (b == null) b = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
-        return b;
+        return capArt(b);
+    }
+
+    /** Caps inline media session cover bitmaps so multi-megabyte covers never pin RAM across home views. */
+    static Bitmap capArt(Bitmap b) {
+        if (b == null || b.isRecycled()) return null;
+        int w = b.getWidth(), h = b.getHeight(), max = Continue.COVER_PX;
+        if (w <= max && h <= max) return b;
+        float k = max / (float) Math.max(w, h);
+        int nw = Math.max(1, Math.round(w * k)), nh = Math.max(1, Math.round(h * k));
+        try {
+            return Bitmap.createScaledBitmap(b, nw, nh, true);
+        } catch (OutOfMemoryError | RuntimeException e) {
+            return b;
+        }
     }
 
     static String extractArtUri(MediaMetadata md) {
@@ -462,20 +506,18 @@ public class MediaWatch extends NotificationListenerService {
     }
 
     static Bitmap cachedArt(String uri) {
-        return uri != null && uri.equals(cachedUri) ? cachedBmp : null;
+        CachedArt a = cachedArt;
+        return uri != null && a != null && uri.equals(a.uri) ? a.bmp : null;
     }
 
     static void cacheArt(String uri, Bitmap b) {
-        if (uri != null && b != null) {
-            cachedUri = uri;
-            cachedBmp = b;
-        }
+        if (uri != null && b != null) cachedArt = new CachedArt(uri, b);
     }
 
     private static String savedTitle, fetching, shownKey;
 
     /** Told (on the main thread) when what's playing changes: the home screen's card, Control Center's tile. */
-    static Runnable onChange;
+    static volatile Runnable onChange;
     /** Players on screen that follow the one the remote's Play key would reach (Now Playing, the music strip). */
     private static final List<Runnable> followers = new java.util.concurrent.CopyOnWriteArrayList<>();
 
@@ -534,7 +576,7 @@ public class MediaWatch extends NotificationListenerService {
     private static long savedAt;
 
     private static void prefetchArt(final Context c, final String uri, final String pkg, final String title) {
-        if (uri.equals(cachedUri) && cachedBmp != null) return;
+        if (cachedArt(uri) != null) return;
         // one download per picture, however many playback reports arrive while it's on its way
         synchronized (byPkg) {
             if (uri.equals(fetching)) return;
@@ -546,8 +588,7 @@ public class MediaWatch extends NotificationListenerService {
                 if (uri.equals(fetching)) fetching = null;
             }
             if (b == null) return;
-            cachedUri = uri;
-            cachedBmp = b;
+            cacheArt(uri, b);
             boolean updated = false;
             synchronized (byPkg) {
                 Playing cur = byPkg.get(pkg);
@@ -564,18 +605,28 @@ public class MediaWatch extends NotificationListenerService {
     }
 
     /** Off the main thread: ensures {@code p.art} is decoded if the session only supplied an artwork URI. */
+    /** In-memory artwork for {@code p} without performing any network I/O, or null if not cached yet. */
+    static Bitmap cachedArtFor(Playing p) {
+        if (p == null) return null;
+        if (p.art != null) return p.art;
+        if (p.artUri == null || p.artUri.isEmpty()) return null;
+        Bitmap hit = cachedArt(p.artUri);
+        if (hit != null) p.art = hit;
+        return hit;
+    }
+
     static Bitmap resolveArt(Context c, Playing p) {
         if (p == null) return null;
         if (p.art != null) return p.art;
         if (p.artUri == null || p.artUri.isEmpty()) return null;
-        if (p.artUri.equals(cachedUri) && cachedBmp != null) {
-            p.art = cachedBmp;
-            return cachedBmp;
+        Bitmap hit = cachedArt(p.artUri);
+        if (hit != null) {
+            p.art = hit;
+            return hit;
         }
         Bitmap b = Continue.load(c, p.artUri, Continue.COVER_PX);
         if (b != null) {
-            cachedUri = p.artUri;
-            cachedBmp = b;
+            cacheArt(p.artUri, b);
             p.art = b;
         }
         return b;
@@ -613,7 +664,7 @@ public class MediaWatch extends NotificationListenerService {
         p.pkg = pkg;
         p.artUri = sp.getString("media_uri", "");
         if (p.artUri.isEmpty()) p.artUri = null;
-        if (p.artUri != null && p.artUri.equals(cachedUri)) p.art = cachedBmp;
+        if (p.artUri != null) p.art = cachedArt(p.artUri);
         p.progress = sp.getFloat("media_prog", 0f);
         p.updatedAt = at;
         return p;
@@ -640,15 +691,23 @@ public class MediaWatch extends NotificationListenerService {
      */
     static MediaMetadata meta(MediaController m) {
         if (m == null) return null;
-        MediaMetadata md = metaOf.get(m.getSessionToken());
-        return md != null || watching(m) ? md : m.getMetadata();
+        try {
+            MediaMetadata md = metaOf.get(m.getSessionToken());
+            return md != null || watching(m) ? md : m.getMetadata();
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     /** The player's last reported state (where it was, and when), the same way. */
     static PlaybackState state(MediaController m) {
         if (m == null) return null;
-        PlaybackState st = stateOf.get(m.getSessionToken());
-        return st != null || watching(m) ? st : m.getPlaybackState();
+        try {
+            PlaybackState st = stateOf.get(m.getSessionToken());
+            return st != null || watching(m) ? st : m.getPlaybackState();
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     /**
@@ -677,7 +736,13 @@ public class MediaWatch extends NotificationListenerService {
         if (listening) {
             // the players are watched: what they last reported is known, with nothing asked of them
             for (MediaController m : watched) {
-                if (c != null && !HomeKeys.allowed(c, m.getPackageName())) continue;
+                String pkg;
+                try {
+                    pkg = m.getPackageName();
+                } catch (RuntimeException e) {
+                    continue;
+                }
+                if (c != null && !HomeKeys.allowed(c, pkg)) continue;
                 PlaybackState st = stateOf.get(m.getSessionToken());
                 if (metaOf.get(m.getSessionToken()) == null || !showable(st)) continue;
                 live.add(m);
@@ -688,9 +753,15 @@ public class MediaWatch extends NotificationListenerService {
             MediaMetadata md = metaOf.get(best.getSessionToken());
             PlaybackState st = stateOf.get(best.getSessionToken());
             if (md == null || st == null) return null;
+            String bestPkg;
+            try {
+                bestPkg = best.getPackageName();
+            } catch (RuntimeException e) {
+                return null;
+            }
             Playing snap;
             synchronized (byPkg) {
-                Playing cur = byPkg.get(best.getPackageName());
+                Playing cur = byPkg.get(bestPkg);
                 snap = cur != null ? cur.copy() : null;
             }
             if (snap == null) return record(c, best, md, st);
@@ -706,20 +777,26 @@ public class MediaWatch extends NotificationListenerService {
             if (length > 0 && at > 0) snap.progress = Math.min(1f, Math.max(0f, at / (float) length));
             return snap;
         }
+        if (c == null) return null;
         MediaSessionManager msm = Compat.svc(c, MediaSessionManager.class);
         if (msm == null) return null;
         List<MediaController> list;
         try {
             list = msm.getActiveSessions(new ComponentName(c, MediaWatch.class));
-        } catch (SecurityException e) {
-            return null; // not approved as a listener
+        } catch (RuntimeException e) {
+            return null; // not approved as a listener or binder failure
         }
+        if (list == null) return null;
         for (MediaController m : list) {
-            if (c != null && !HomeKeys.allowed(c, m.getPackageName())) continue;
-            PlaybackState st = m.getPlaybackState();
-            if (m.getMetadata() == null || !showable(st)) continue;
-            live.add(m);
-            states.add(st);
+            if (m == null) continue;
+            try {
+                if (c != null && !HomeKeys.allowed(c, m.getPackageName())) continue;
+                PlaybackState st = m.getPlaybackState();
+                if (m.getMetadata() == null || !showable(st)) continue;
+                live.add(m);
+                states.add(st);
+            } catch (RuntimeException ignored) {
+            }
         }
         MediaController best = pick(c, live, states);
         return best != null ? record(c, best) : null;
@@ -745,7 +822,8 @@ public class MediaWatch extends NotificationListenerService {
      */
     static MediaController buttonSession(Context c, List<MediaController> live) {
         if (Build.VERSION.SDK_INT >= 33 && c != null) {
-            MediaSessionManager msm = Compat.svc(c, MediaSessionManager.class);
+            if (c == null) return null;
+        MediaSessionManager msm = Compat.svc(c, MediaSessionManager.class);
             try {
                 MediaSession.Token t = msm != null ? msm.getMediaKeyEventSession() : null;
                 if (t != null) for (MediaController m : live) if (t.equals(m.getSessionToken())) return m;

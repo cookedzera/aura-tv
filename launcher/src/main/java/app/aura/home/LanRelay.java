@@ -10,7 +10,9 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Plain http from a phone or computer on the home network, for {@link Cast}. Android refuses Aura
@@ -25,6 +27,8 @@ final class LanRelay {
     private final String host;
     private final ServerSocket server;
     private final String url;
+    private final Set<Socket> sockets = new HashSet<>();
+    private volatile boolean closed;
 
     /** A relay for {@code url} when it's plain http to the home network, else null. Off the main thread: a name may need looking up. */
     static LanRelay of(String url) {
@@ -58,16 +62,46 @@ final class LanRelay {
     }
 
     void close() {
+        closed = true;
+        closeQuietly(server);
+        Socket[] copy;
+        synchronized (sockets) {
+            copy = sockets.toArray(new Socket[0]);
+            sockets.clear();
+        }
+        for (Socket s : copy) closeQuietly(s);
+    }
+
+    private boolean track(Socket s) {
+        synchronized (sockets) {
+            if (closed) return false;
+            sockets.add(s);
+            return true;
+        }
+    }
+
+    private void untrack(Socket s) {
+        synchronized (sockets) {
+            sockets.remove(s);
+        }
+        closeQuietly(s);
+    }
+
+    private static void closeQuietly(java.io.Closeable c) {
         try {
-            server.close();
+            if (c != null) c.close();
         } catch (IOException ignored) {
         }
     }
 
     private void accept() {
-        while (!server.isClosed()) {
+        while (!closed && !server.isClosed()) {
             try {
                 Socket in = server.accept();
+                if (!track(in)) {
+                    closeQuietly(in);
+                    return;
+                }
                 new SafeThread(() -> relay(in), "cast-relay-one").start();
             } catch (IOException e) {
                 return;
@@ -80,21 +114,41 @@ final class LanRelay {
      * so every request is seen here), then the bytes both ways until the answer ends.
      */
     private void relay(Socket in) {
-        try (Socket player = in; Socket sender = new Socket()) {
-            byte[] head = head(player.getInputStream());
+        Socket sender = new Socket();
+        try {
+            if (!track(sender)) return;
+            byte[] head = head(in.getInputStream());
             if (head == null) return;
+            String rewritten = rewrite(new String(head, StandardCharsets.ISO_8859_1));
+            if (rewritten == null) return;
             sender.connect(to, 8000);
+            sender.setSoTimeout(30_000);
             OutputStream o = sender.getOutputStream();
-            o.write(rewrite(new String(head, StandardCharsets.ISO_8859_1)).getBytes(StandardCharsets.ISO_8859_1));
+            o.write(rewritten.getBytes(StandardCharsets.ISO_8859_1));
             o.flush();
-            Thread up = new SafeThread(() -> pump(player, sender), "cast-relay-up");
+            Thread up = new SafeThread(() -> {
+                try {
+                    pump(in, sender);
+                } finally {
+                    closeQuietly(sender);
+                }
+            }, "cast-relay-up");
             up.start();
-            pump(sender, player);
-            // the player reads the answer to its end and hangs up first: closing under it cut the
-            // answer short ("unexpected end of stream"), a photo failing one time in two
-            up.join(10_000);
+            boolean clean = pump(sender, in);
+            closeQuietly(sender);
+            if (!clean) {
+                closeQuietly(in);
+            } else {
+                // the player reads the answer to its end and hangs up first: closing under it cut the
+                // answer short ("unexpected end of stream"), a photo failing one time in two
+                up.join(10_000);
+                closeQuietly(in);
+            }
         } catch (IOException | InterruptedException ignored) {
             // the sender gone, or the player stopped: that request ends
+        } finally {
+            untrack(sender);
+            untrack(in);
         }
     }
 
@@ -112,6 +166,7 @@ final class LanRelay {
 
     private String rewrite(String head) {
         String[] lines = head.split("\r\n");
+        if (lines.length == 0 || lines[0].isEmpty()) return null;
         StringBuilder out = new StringBuilder(lines[0]).append("\r\nHost: ").append(host).append("\r\nConnection: close\r\n");
         for (int i = 1; i < lines.length; i++) {
             String l = lines[i].toLowerCase(Locale.ROOT);
@@ -120,14 +175,16 @@ final class LanRelay {
         return out.append("\r\n").toString();
     }
 
-    private static void pump(Socket from, Socket to) {
+    private static boolean pump(Socket from, Socket to) {
         try {
             InputStream in = from.getInputStream();
             OutputStream out = to.getOutputStream();
             byte[] buf = new byte[32 * 1024];
             for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
             to.shutdownOutput();
+            return true;
         } catch (IOException ignored) {
+            return false;
         }
     }
 }

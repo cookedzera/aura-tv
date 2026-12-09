@@ -39,12 +39,9 @@ final class Safety {
                 long now = System.currentTimeMillis();
                 if (from(e, SAVER)) {
                     // the screensaver shares Aura's process, but its troubles are its own: three of
-                    // them within half an hour and it falls back to plain photographs, and the Home
-                    // button, which the user never saw fail, stays as it is
-                    List<String> times = recent(p.getString("saver_crashes", ""), now - AFTER_MS);
-                    times.add(String.valueOf(now));
-                    p.edit().putString("saver_crashes", TextUtils.join(",", times)).commit();
-                    if (times.size() >= CRASHES) Prefs.of(c).edit().putString(Prefs.SAVER, "photos").commit();
+                    // them within half an hour and it falls back to plain photographs (or turns off
+                    // if already on plain photographs), while the Home button stays untouched
+                    recordSaverCrash(c, e, p, now);
                 } else if (!beside(e)) {
                     List<String> times = recent(p.getString("crashes", ""), now - AFTER_MS);
                     times.add(String.valueOf(now));
@@ -61,9 +58,36 @@ final class Safety {
      * own: the media listener, phones and computers playing on the TV or sending to it, the remote's
      * log reader, the debugging link, the sleep timer, updates, the restart and the background jobs.
      */
-    private static final String[] SAVER = {"Ambient", "AerialView", "Sayings", "Story"},
-            BESIDE = {"MediaWatch", "Renderer", "Cast", "Drop", "ProfileButton", "Adb", "AdbTls", "Power", "SleepReceiver",
+    private static final String[] SAVER = {"Ambient", "AerialView", "Sayings", "Story", "MusicScene", "BeatGlow", "MusicStrip"},
+            MUSIC_SAVER = {"MusicScene", "BeatGlow", "MusicStrip"},
+            BESIDE = {"MediaWatch", "Renderer", "Cast", "Drop", "ProfileButton", "RawKeys", "Adb", "AdbTls", "Power", "SleepReceiver",
                     "SleepAdmin", "Updater", "Release", "Boot", "DailyJob", "Gallery", "Picks", "Fresh", "Weather"};
+
+    private static void recordSaverCrash(Context c, Throwable e, SharedPreferences p, long now) {
+        List<String> times = recent(p.getString("saver_crashes", ""), now - AFTER_MS);
+        times.add(String.valueOf(now));
+        if (times.size() < CRASHES) {
+            p.edit().putString("saver_crashes", TextUtils.join(",", times)).commit();
+            return;
+        }
+        boolean fromMusic = from(e, MUSIC_SAVER);
+        boolean alreadyPhotos = "photos".equals(Prefs.saver(c));
+        boolean disabledMusic = false;
+        for (Profiles.Profile pr : Profiles.all(c)) {
+            SharedPreferences sp = Prefs.of(c, pr.id);
+            SharedPreferences.Editor ed = sp.edit().putString(Prefs.SAVER, "photos");
+            if (fromMusic) {
+                if (Prefs.on(sp, Prefs.SCENES) || Prefs.on(sp, Prefs.BEAT)) disabledMusic = true;
+                ed.putBoolean(Prefs.SCENES, false).putBoolean(Prefs.BEAT, false);
+            }
+            ed.commit();
+        }
+        String msg = "photos";
+        if (alreadyPhotos && !disabledMusic) {
+            if (Ambient.choose(c, false)) msg = "off";
+        }
+        p.edit().putString("saver_crashes", "").putString("saver_safe_msg", msg).commit();
+    }
 
     /** Whether {@code e} (or what caused it) went through one of these classes, or the screensaver is on screen. */
     private static boolean from(Throwable e, String[] classes) {
@@ -241,14 +265,6 @@ final class Safety {
         try {
             c.getPackageManager().getApplicationInfo(GOOGLE_TV_HOME, 0);
             return true;
-        } catch (PackageManager.NameNotFoundException e) {
-            return false;
-        }
-    }
-
-    static boolean googleTvHomeOn(Context c) {
-        try {
-            return c.getPackageManager().getApplicationInfo(GOOGLE_TV_HOME, 0).enabled;
         } catch (PackageManager.NameNotFoundException e) {
             return false;
         }

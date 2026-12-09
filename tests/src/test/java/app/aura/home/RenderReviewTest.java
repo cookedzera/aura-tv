@@ -172,7 +172,7 @@ public class RenderReviewTest {
         Assert.assertNull("no second decoder beside the one dipping away", field(AerialView.class, av, "coming"));
         Assert.assertEquals("the veil and the video dipping away", 2, av.getChildCount());
         run(600);
-        Assert.assertEquals("gone, and said so", 1, said.lost);
+        Assert.assertEquals("gone, the next following on black: no photograph flashes between", 0, said.lost);
         Assert.assertTrue(letGo(first));
         Object next = field(AerialView.class, av, "coming");
         Assert.assertNotNull("then the next one loads", next);
@@ -184,7 +184,7 @@ public class RenderReviewTest {
         av.next("mix");
         run(100);
         av.release();
-        Assert.assertEquals(2, said.lost);
+        Assert.assertEquals(1, said.lost);
         Assert.assertTrue(letGo(second));
         Assert.assertFalse(av.showing());
         run(1000);
@@ -208,7 +208,7 @@ public class RenderReviewTest {
         av.next("mix");
         Assert.assertNull("nothing loads beside it", field(AerialView.class, av, "coming"));
         run(500);
-        Assert.assertEquals(1, said.lost);
+        Assert.assertEquals("the next follows on black", 0, said.lost);
         Assert.assertTrue(letGo(first));
         Assert.assertNotNull("the one chosen meanwhile loads now", field(AerialView.class, av, "coming"));
 
@@ -217,7 +217,7 @@ public class RenderReviewTest {
         av.next("mix");
         av.dimOut(300);
         run(400);
-        Assert.assertEquals(2, said.lost);
+        Assert.assertEquals(1, said.lost);
         Assert.assertTrue(letGo(second));
         Assert.assertNull(field(AerialView.class, av, "coming"));
     }

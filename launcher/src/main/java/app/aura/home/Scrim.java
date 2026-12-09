@@ -26,8 +26,8 @@ final class Scrim extends View {
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Bitmap baked = Bitmap.createBitmap(BW, BH, Bitmap.Config.ARGB_8888);
     private final Canvas bakedCanvas = new Canvas(baked);
-    /** The grain's tile, never changed once made: a photograph being baked on another thread reads it too. */
-    private final Bitmap noise;
+    /** The grain's tile, shared across scrims and lazily built once: thread-safe for background bakes. */
+    private static volatile Bitmap sharedNoise;
     private final Rect dst = new Rect();
     private final boolean cover;
     private float lumaTop = 0.5f, lumaBottom = 0.5f;
@@ -35,6 +35,28 @@ final class Scrim extends View {
     private ValueAnimator anim;
     /** The photograph beneath draws this shade itself: nothing to draw here. */
     private boolean below;
+    /** tvOS Ultra 4K / Live Aerials cinema scrim (clear upper 62%, refined bottom dock fade, no grain). */
+    private volatile boolean cinemaMode;
+    /** OLED Pure Black mode: zero grain and zero grey overlays so OLED pixels stay truly #000000. */
+    private volatile boolean pureBlack;
+
+    private static Bitmap noise() {
+        Bitmap b = sharedNoise;
+        if (b != null) return b;
+        synchronized (Scrim.class) {
+            b = sharedNoise;
+            if (b != null) return b;
+            Random r = new Random(7);
+            int[] px = new int[64 * 64];
+            for (int i = 0; i < px.length; i++) {
+                int v = r.nextInt(256);
+                px[i] = 0xFF000000 | (v << 16) | (v << 8) | v;
+            }
+            b = Bitmap.createBitmap(px, 64, 64, Bitmap.Config.ARGB_8888);
+            sharedNoise = b;
+            return b;
+        }
+    }
 
     /** @param cover screensaver layout (headline bottom-left) instead of the home layout */
     Scrim(Context c, boolean cover) {
@@ -46,21 +68,53 @@ final class Scrim extends View {
         top.setDither(true);
         vignette.setDither(true);
         paint.setDither(true);
-        Random r = new Random(7);
-        int[] px = new int[160 * 160];
-        for (int i = 0; i < px.length; i++) {
-            int v = r.nextInt(256);
-            px[i] = 0xFF000000 | (v << 16) | (v << 8) | v;
-        }
-        noise = Bitmap.createBitmap(px, 160, 160, Bitmap.Config.ARGB_8888);
-        grain.setShader(new BitmapShader(noise, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT));
         grain.setAlpha(13);
-        gradients(side, floor, top, vignette, cover);
+        gradients(side, floor, top, vignette, cover, false);
         rebuild();
     }
 
-    /** The four gradients, laid out on the {@link #BW}x{@link #BH} grid. */
-    private static void gradients(Paint side, Paint floor, Paint top, Paint vignette, boolean cover) {
+    void setCinemaMode(boolean on) {
+        if (cinemaMode == on) return;
+        cinemaMode = on;
+        gradients(side, floor, top, vignette, cover, cinemaMode);
+        lastSa = lastFa = lastTa = -1;
+        if (below) {
+            dirty = true;
+        } else {
+            rebuild();
+        }
+        invalidate();
+    }
+
+    void setPureBlack(boolean on) {
+        if (pureBlack == on) return;
+        pureBlack = on;
+        lastSa = lastFa = lastTa = -1;
+        if (below) {
+            dirty = true;
+        } else {
+            rebuild();
+        }
+        invalidate();
+    }
+
+    int modeKey() {
+        return (pureBlack ? 2 : 0) | (cinemaMode ? 1 : 0);
+    }
+
+    /** The gradients, laid out on the {@link #BW}x{@link #BH} grid. */
+    private static void gradients(Paint side, Paint floor, Paint top, Paint vignette, boolean cover, boolean cinema) {
+        if (cinema) {
+            side.setShader(null);
+            vignette.setShader(null);
+            // Bottom 38% refined cinema dock floor: upper 62% of the 4K photo stays completely untouched
+            floor.setShader(new LinearGradient(0, BH * 0.62f, 0, BH,
+                    new int[]{0x00000000, 0x45000000, 0xB8000000}, new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+            // Whisper-light top edge (top 12%, max 0x33000000) for status pill legibility
+            top.setShader(new LinearGradient(0, 0, 0, BH * 0.12f,
+                    0x33000000, 0x00000000, Shader.TileMode.CLAMP));
+            return;
+        }
         side.setShader(new LinearGradient(0, 0, BW * 0.66f, 0,
                 new int[]{0xB3000000, 0x52000000, 0x00000000}, new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
         floor.setShader(new LinearGradient(0, BH * (cover ? 0.35f : 0.48f), 0, BH,
@@ -84,9 +138,11 @@ final class Scrim extends View {
     }
 
     /** A little past the edges (the gradients clamp): baked into a photograph, the edge pixels' neighbours are shaded too. */
-    private static void layers(Canvas c, Paint side, Paint floor, Paint top, Paint vignette) {
-        c.drawRect(-1, -1, BW + 1, BH + 1, vignette);
-        c.drawRect(-1, -1, BW + 1, BH + 1, side);
+    private static void layers(Canvas c, Paint side, Paint floor, Paint top, Paint vignette, boolean cinema) {
+        if (!cinema) {
+            c.drawRect(-1, -1, BW + 1, BH + 1, vignette);
+            c.drawRect(-1, -1, BW + 1, BH + 1, side);
+        }
         c.drawRect(-1, -1, BW + 1, BH + 1, floor);
         c.drawRect(-1, -1, BW + 1, BH + 1, top);
     }
@@ -97,16 +153,23 @@ final class Scrim extends View {
     }
 
     private boolean rebuild() {
-        int sa = sideAlpha(lumaTop), fa = floorAlpha(lumaBottom), ta = topAlpha(lumaTop);
+        if (pureBlack) {
+            if (lastSa == -2) return false;
+            lastSa = lastFa = lastTa = -2;
+            baked.eraseColor(0);
+            return true;
+        }
+        boolean cinema = cinemaMode;
+        int sa = cinema ? 0 : sideAlpha(lumaTop), fa = floorAlpha(lumaBottom), ta = topAlpha(lumaTop);
         if (sa == lastSa && fa == lastFa && ta == lastTa) return false;
         lastSa = sa;
         lastFa = fa;
         lastTa = ta;
-        side.setAlpha(sa);
+        if (!cinema) side.setAlpha(sa);
         floor.setAlpha(fa);
         top.setAlpha(ta);
         baked.eraseColor(0);
-        layers(bakedCanvas, side, floor, top, vignette);
+        layers(bakedCanvas, side, floor, top, vignette, cinema);
         return true;
     }
 
@@ -120,35 +183,54 @@ final class Scrim extends View {
     }
 
     void bake(Canvas c, int w, int h, float lumaTop, float lumaBottom, android.graphics.ColorFilter cf) {
+        if (pureBlack) return;
+        boolean cinema = cinemaMode;
         Paint s = new Paint(Paint.DITHER_FLAG), f = new Paint(Paint.DITHER_FLAG), t = new Paint(Paint.DITHER_FLAG),
                 v = new Paint(Paint.DITHER_FLAG);
-        gradients(s, f, t, v, cover);
-        s.setAlpha(sideAlpha(lumaTop));
+        gradients(s, f, t, v, cover, cinema);
+        if (!cinema) s.setAlpha(sideAlpha(lumaTop));
         f.setAlpha(floorAlpha(lumaBottom));
         t.setAlpha(topAlpha(lumaTop));
         c.save();
         c.scale(w / (float) BW, h / (float) BH);
-        layers(c, s, f, t, v);
+        layers(c, s, f, t, v, cinema);
         c.restore();
-        Paint g = new Paint();
-        g.setShader(new BitmapShader(noise, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT));
-        g.setAlpha(13);
-        if (cf != null) g.setColorFilter(cf);
-        c.drawRect(-8, -8, w + 8, h + 8, g);
+        if (!cinema) {
+            Paint g = new Paint();
+            g.setShader(new BitmapShader(noise(), Shader.TileMode.REPEAT, Shader.TileMode.REPEAT));
+            g.setAlpha(13);
+            if (cf != null) g.setColorFilter(cf);
+            c.drawRect(-8, -8, w + 8, h + 8, g);
+        }
     }
+
+    private boolean dirty;
 
     /** True while the photograph beneath draws this shade itself (Light mode, see {@link Backdrop#setShade}). */
     void setBelow(boolean on) {
         if (below == on) return;
         below = on;
+        if (!below && dirty) {
+            dirty = false;
+            rebuild();
+        }
         invalidate();
     }
 
     /** The shade as it is now, drawn into {@code c}: the photograph's canvas, the same size as this view. */
     void drawOver(Canvas c) {
-        if (dst.isEmpty()) return;
+        if (pureBlack || dst.isEmpty()) return;
+        if (dirty) {
+            dirty = false;
+            rebuild();
+        }
         c.drawBitmap(baked, null, dst, paint);
-        c.drawRect(dst, grain);
+        if (!cinemaMode) {
+            if (grain.getShader() == null) {
+                grain.setShader(new BitmapShader(noise(), Shader.TileMode.REPEAT, Shader.TileMode.REPEAT));
+            }
+            c.drawRect(dst, grain);
+        }
     }
 
     @Override
@@ -159,13 +241,17 @@ final class Scrim extends View {
     private void step(float t, float b) {
         lumaTop = t;
         lumaBottom = b;
-        if (rebuild() && !below) invalidate();
+        if (below) {
+            dirty = true;
+            return;
+        }
+        if (rebuild()) invalidate();
     }
 
     void adapt(float t, float b, long ms) {
         if (anim != null) anim.cancel();
         final float t0 = lumaTop, b0 = lumaBottom;
-        if (ms <= 0) {
+        if (ms <= 0 || below) {
             step(t, b);
             return;
         }

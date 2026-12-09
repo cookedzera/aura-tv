@@ -30,9 +30,12 @@ import java.io.InputStreamReader;
 final class ProfileButton {
     private static final String PICKER = "launcherx/.profile.chooser.ProfileChooserActivity";
     private static Process proc;
+    private static Thread runner;
     private static long lastAt;
     private static boolean grantTried;
     private static volatile long retryMs = 1000;
+    private static int quickFails;
+    private static final int MAX_QUICK_FAILS = 5;
     /** Set once READ_LOGS is revoked on the Permissions page: from then on only setup grants it, never this class on its own. */
     static final String REVOKED = "logs_revoked";
 
@@ -44,7 +47,7 @@ final class ProfileButton {
 
     /** Starts listening if Aura may read the log (granting {@code READ_LOGS} over local ADB if needed, unless it was revoked). */
     static synchronized void start(Context ctx) {
-        if (proc != null) return;
+        if (runner != null) return;
         // from Android 13 every read of the log asks the viewer first, in a system window over
         // whatever's on screen: the profile button and held volume keep to what the TV does there
         if (android.os.Build.VERSION.SDK_INT >= 33) return;
@@ -60,41 +63,63 @@ final class ProfileButton {
             return;
         }
         final Handler main = new Handler(Looper.getMainLooper());
-        final Process p;
-        try {
-            // -T 1: from now on only; the tag filter keeps every other line out of this process
-            p = new ProcessBuilder("logcat", "-b", "main", "-b", "events", "-v", "brief", "-T", "1",
-                    "ActivityTaskManager:I", "KeyEventManager:D", "volume_changed:I", "vol.Events:I", "*:S")
-                    .redirectErrorStream(true).start();
-        } catch (Exception e) {
-            return;
-        }
-        proc = p;
-        final long startedAt = SystemClock.elapsedRealtime();
         Thread t = new SafeThread(() -> {
+            final Process p;
+            try {
+                // -T 1: from now on only; the tag filter keeps every other line out of this process
+                p = new ProcessBuilder("logcat", "-b", "main", "-b", "events", "-v", "brief", "-T", "1",
+                        "ActivityTaskManager:I", "KeyEventManager:D", "volume_changed:I", "vol.Events:I", "*:S")
+                        .redirectErrorStream(true).start();
+            } catch (Exception e) {
+                synchronized (ProfileButton.class) {
+                    if (runner == Thread.currentThread()) runner = null;
+                }
+                return;
+            }
+            synchronized (ProfileButton.class) {
+                if (runner != Thread.currentThread()) {
+                    p.destroy();
+                    return;
+                }
+                proc = p;
+            }
+            final long startedAt = SystemClock.elapsedRealtime();
             try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
                 for (String line; (line = in.readLine()) != null; ) {
                     parseLine(c, main, line);
                 }
             } catch (Exception ignored) {
                 // stopped, or the log went away: the button just does what the firmware does
+            } finally {
+                p.destroy();
             }
             boolean ours;
             synchronized (ProfileButton.class) {
-                ours = proc == p;
-                if (ours) proc = null;
+                ours = runner == Thread.currentThread();
+                if (ours) {
+                    runner = null;
+                    if (proc == p) proc = null;
+                }
             }
             // the log reader ended on its own (logd restarted, or killed it): it comes back while the
-            // Home button service is still running, a little later each time it dies quickly
+            // Home button service is still running, a little later each time it dies quickly, stopping
+            // if logd immediately refuses access (Fire OS / hardened SELinux ROMs)
             if (ours && HomeKeys.live) {
-                if (SystemClock.elapsedRealtime() - startedAt > 60_000) retryMs = 1000;
+                long lived = SystemClock.elapsedRealtime() - startedAt;
+                if (lived > 60_000) {
+                    retryMs = 1000;
+                    quickFails = 0;
+                } else if (lived < 10_000 && ++quickFails >= MAX_QUICK_FAILS) {
+                    return;
+                }
                 final long wait = retryMs;
                 retryMs = Math.min(retryMs * 2, 30_000);
                 main.postDelayed(() -> {
                     if (HomeKeys.live && granted(c)) start(c);
                 }, wait);
             }
-        }, "profile-button");
+        }, "profile-btn");
+        runner = t;
         t.setDaemon(true);
         t.start();
     }
@@ -165,8 +190,13 @@ final class ProfileButton {
     }
 
     static synchronized void stop() {
-        if (proc != null) proc.destroy();
+        Thread t = runner;
+        runner = null;
+        Process p = proc;
         proc = null;
+        quickFails = 0;
+        if (p != null) p.destroy();
+        if (t != null) t.interrupt();
     }
 
     private static void open(Context c) {

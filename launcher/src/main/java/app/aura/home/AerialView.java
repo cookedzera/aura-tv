@@ -23,7 +23,7 @@ import java.util.Random;
  */
 final class AerialView extends FrameLayout {
     private static final long GIVE_UP_MS = 60_000;
-    private static final java.util.concurrent.ExecutorService RELEASE = Compat.background("aerial-release", android.os.Process.THREAD_PRIORITY_BACKGROUND);
+    private static final java.util.concurrent.ExecutorService RELEASE = Compat.pool("aerial-release", 2);
 
     interface Listener {
         /** A video now fills the screen. */
@@ -55,8 +55,17 @@ final class AerialView extends FrameLayout {
     private final boolean light;
     private int failures;
     private long lastFailAt;
-    private boolean veilBusy;
+    private boolean veilBusy, paused;
     private float rest;
+    private final Runnable retry = () -> {
+        if (!paused && shown == null && coming == null && leaving == null) {
+            if (failures >= 3 && SystemClock.elapsedRealtime() - lastFailAt >= 59_500) failures = 0;
+            next(kind);
+        }
+    };
+    private final Runnable retryNext = () -> {
+        if (!paused) next(kind);
+    };
 
     /** With {@code loop}, a video plays on until {@link #next}; without, the next follows when it ends. */
     AerialView(Context c, boolean loop, Listener l) {
@@ -80,6 +89,8 @@ final class AerialView extends FrameLayout {
     /** Another video of {@code kind} ("mix" for any) that suits the light outside, never the last one. */
     void next(String kind) {
         this.kind = kind;
+        handler.removeCallbacks(retry);
+        handler.removeCallbacks(retryNext);
         // 2–3 GB an hour: not over a phone's hotspot or a capped plan unless asked for
         if (metered() && !Prefs.on(getContext(), Prefs.AERIALS_METERED)) return;
         if (failures >= 3) {
@@ -104,13 +115,14 @@ final class AerialView extends FrameLayout {
             leave(v, 500, 700);
             return;
         }
-        startComing(v, light);
+        startComing(v, !light, light);
     }
 
     /**
-     * The video on screen dips to black over {@code dip} ms and goes, what lies beneath is told it
-     * shows again, and the veil opens over {@code open}; then {@code then}, or the last video
-     * {@link #next} chose meanwhile, loads.
+     * The video on screen dips to black over {@code dip} ms and goes. With nothing to follow, what
+     * lies beneath is told it shows again and the veil opens over {@code open}; with {@code then}
+     * (or the last video {@link #next} chose meanwhile) the screen stays black until it's ready, so
+     * a photograph and its caption don't flash up between two videos.
      */
     private void leave(Aerials.Video then, long dip, long open) {
         leaving = shown;
@@ -120,10 +132,27 @@ final class AerialView extends FrameLayout {
         veil(1f, dip, () -> {
             Aerials.Video v = leavingNext;
             leavingNext = null;
-            letLeavingGo();
-            veil(0f, open, null);
-            if (v != null) startComing(v, light);
+            if (v == null) {
+                letLeavingGo();
+                veil(0f, open, null);
+                return;
+            }
+            Slot s = leaving;
+            leaving = null;
+            if (s != null) s.release();
+            startComing(v, !light, light);
+            handler.removeCallbacks(stuckOnBlack);
+            handler.postDelayed(stuckOnBlack, 6_000);
         });
+    }
+
+    private final Runnable stuckOnBlack = this::stuckOnBlack;
+
+    /** The next video didn't come in time: what lies beneath shows rather than a black screen. */
+    private void stuckOnBlack() {
+        if (shown != null || leaving != null) return;
+        veil(0f, 400, null);
+        listener.lost();
     }
 
     /** The video dipping away let go, and what lies beneath told it shows again. */
@@ -144,11 +173,76 @@ final class AerialView extends FrameLayout {
         }
     }
 
-    private void startComing(Aerials.Video v, boolean forceH264) {
+    private void startComing(Aerials.Video v, boolean allowHevc4k, boolean forceH264) {
         if (coming != null) coming.release();
-        coming = new Slot(v, forceH264);
+        coming = new Slot(v, allowHevc4k, forceH264);
         handler.removeCallbacks(giveUp);
-        handler.postDelayed(giveUp, GIVE_UP_MS);
+        if (!paused) handler.postDelayed(giveUp, GIVE_UP_MS);
+    }
+
+    /** Pauses or resumes playback safely (and stops/restarts the freeze watchdog), e.g. for Home tvOS Live Aerials. */
+    void setPaused(boolean pause) {
+        if (paused == pause) return;
+        paused = pause;
+        if (pause) {
+            handler.removeCallbacks(watchdog);
+            handler.removeCallbacks(giveUp);
+            handler.removeCallbacks(retry);
+            handler.removeCallbacks(retryNext);
+            Slot s = shown;
+            if (s != null && s.mp != null) {
+                try {
+                    if (s.mp.isPlaying()) s.mp.pause();
+                } catch (RuntimeException ignored) {
+                }
+            }
+            Slot c = coming;
+            if (c != null && c.mp != null) {
+                try {
+                    if (c.mp.isPlaying()) c.mp.pause();
+                } catch (RuntimeException ignored) {
+                }
+            }
+        } else {
+            Slot s = shown;
+            if (s != null && s.mp != null && s.prepared) {
+                try {
+                    s.mp.start();
+                    applySpeed(s.mp);
+                    watchedPos = -1;
+                    handler.removeCallbacks(watchdog);
+                    handler.postDelayed(watchdog, watchMs());
+                } catch (RuntimeException e) {
+                    failed(s, e.toString(), false);
+                }
+            }
+            Slot c = coming;
+            if (c != null) {
+                if (c.prepared && c.mp != null) {
+                    try {
+                        c.mp.start();
+                        applySpeed(c.mp);
+                    } catch (RuntimeException e) {
+                        failed(c, e.toString(), false);
+                        return;
+                    }
+                }
+                handler.removeCallbacks(giveUp);
+                handler.postDelayed(giveUp, GIVE_UP_MS);
+            } else if (shown == null && leaving == null && failures >= 3) {
+                handler.removeCallbacks(retry);
+                handler.postDelayed(retry, 60_000);
+            }
+        }
+    }
+
+    private void applySpeed(MediaPlayer x) {
+        if (android.os.Build.VERSION.SDK_INT >= 23 && Prefs.on(getContext(), Prefs.AERIAL_SLOW)) {
+            try {
+                x.setPlaybackParams(x.getPlaybackParams().setSpeed(0.75f));
+            } catch (RuntimeException ignored) {
+            }
+        }
     }
 
     /** How dim the video rests (after dark, or with room for the beat to brighten it). */
@@ -170,7 +264,16 @@ final class AerialView extends FrameLayout {
     /** The video dims away over {@code ms}, as what's next arrives (home, or the photographs). */
     void dimOut(long ms) {
         handler.removeCallbacksAndMessages(null);
+        if (coming != null) {
+            coming.release();
+            coming = null;
+        }
         leavingNext = null;
+        if (shown != null) {
+            if (leaving != null) letLeavingGo();
+            leaving = shown;
+            shown = null;
+        }
         veil(1f, ms, this::letLeavingGo);
     }
 
@@ -190,6 +293,7 @@ final class AerialView extends FrameLayout {
         final Slot old = shown != null ? shown : leaving;
         if (old == null) {
             veil.animate().cancel();
+            veilBusy = false;
             veil.setAlpha(0f);
             if (done != null) done.run();
             return;
@@ -207,6 +311,8 @@ final class AerialView extends FrameLayout {
     void release() {
         handler.removeCallbacksAndMessages(null);
         veil.animate().cancel();
+        veilBusy = false;
+        paused = false;
         if (coming != null) coming.release();
         if (shown != null) shown.release();
         coming = shown = null;
@@ -214,20 +320,29 @@ final class AerialView extends FrameLayout {
         letLeavingGo();
     }
 
+    @Override
+    protected void onDetachedFromWindow() {
+        release();
+        super.onDetachedFromWindow();
+    }
+
     // ---- one video -----------------------------------------------------------------------------
 
     /** One video and the surface it plays on: a single pixel, out of sight, until it's ready. */
     private final class Slot implements SurfaceHolder.Callback {
         final Aerials.Video v;
-        final boolean usedHevc;
+        final boolean usedHevc, usedHevc4k;
         final String streamUrl;
         final SurfaceView view;
         MediaPlayer mp;
+        boolean prepared;
+        int resumePos;
 
-        Slot(Aerials.Video v, boolean forceH264) {
+        Slot(Aerials.Video v, boolean allowHevc4k, boolean forceH264) {
             this.v = v;
-            usedHevc = !forceH264 && v.usesHevc();
-            streamUrl = usedHevc ? v.hevc : v.url;
+            usedHevc4k = !forceH264 && allowHevc4k && v.usesHevc4k(getContext());
+            usedHevc = !forceH264 && (usedHevc4k || v.usesHevc());
+            streamUrl = usedHevc4k ? v.hevc4k : usedHevc ? v.hevc : v.url;
             view = new SurfaceView(getContext());
             view.getHolder().addCallback(this);
             // beneath the veil: the video chip draws it, everything above sits on top
@@ -240,15 +355,38 @@ final class AerialView extends FrameLayout {
             try {
                 MediaPlayer m = new MediaPlayer();
                 mp = m;
+                if (android.os.Build.VERSION.SDK_INT >= 21) {
+                    m.setAudioAttributes(new android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
+                            .build());
+                }
                 m.setSurface(h.getSurface());
                 m.setDataSource(getContext(), Uri.parse(streamUrl));
                 m.setLooping(loop);
                 m.setVolume(0f, 0f);
                 m.setOnPreparedListener(x -> {
+                    prepared = true;
                     // some makers' players can't set the scaling, and say so by throwing
                     try {
                         x.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING);
+                    } catch (RuntimeException ignored) {
+                    }
+                    if (resumePos > 0) {
+                        try {
+                            x.seekTo(resumePos);
+                        } catch (RuntimeException ignored) {
+                        }
+                    }
+                    if (paused) return;
+                    try {
                         x.start();
+                        applySpeed(x);
+                        if (this == shown) {
+                            watchedPos = -1;
+                            handler.removeCallbacks(watchdog);
+                            handler.postDelayed(watchdog, watchMs());
+                        }
                     } catch (RuntimeException e) {
                         failed(this, e.toString(), false);
                     }
@@ -259,7 +397,10 @@ final class AerialView extends FrameLayout {
                 });
                 // played through (the screensaver): the next one, while this one holds its last frame
                 m.setOnCompletionListener(x -> {
-                    if (this == shown) next(kind);
+                    if (this == shown) {
+                        handler.removeCallbacks(watchdog);
+                        next(kind);
+                    }
                 });
                 m.setOnErrorListener((x, what, extra) -> {
                     // the decoder saying no is one thing; a slow network is quite another
@@ -280,6 +421,14 @@ final class AerialView extends FrameLayout {
 
         @Override
         public void surfaceDestroyed(SurfaceHolder h) {
+            if (mp != null) {
+                try {
+                    int pos = mp.getCurrentPosition();
+                    if (pos > 0) resumePos = pos;
+                } catch (RuntimeException ignored) {
+                }
+            }
+            prepared = false;
             releasePlayer();
         }
 
@@ -322,10 +471,13 @@ final class AerialView extends FrameLayout {
 
     private void ready(Slot s) {
         if (s != coming) return;
+        handler.removeCallbacks(stuckOnBlack);
         handler.removeCallbacks(giveUp);
+        handler.removeCallbacks(retry);
         failures = 0;
-        // a brief dim, the new video fills the screen, and it fades up
-        veil(1f, shown == null ? 650 : 500, () -> {
+        // a brief dim, the new video fills the screen, and it fades up; already black (one video at a
+        // time, between two), no dip at all, rather than most of a second more of black
+        Runnable swap = () -> {
             if (s != coming) {
                 // overtaken during the dip (the song changed): the veil lifts off whatever is there
                 // instead of staying black until the next video is ready
@@ -341,8 +493,19 @@ final class AerialView extends FrameLayout {
             veil(rest, 1400, null);
             watchedPos = -1;
             handler.removeCallbacks(watchdog);
-            handler.postDelayed(watchdog, WATCH_MS);
-        });
+            if (paused) {
+                if (s.mp != null) {
+                    try {
+                        if (s.mp.isPlaying()) s.mp.pause();
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+            } else {
+                handler.postDelayed(watchdog, watchMs());
+            }
+        };
+        if (veil.getAlpha() >= 0.99f && !veilBusy) swap.run();
+        else veil(1f, shown == null ? 650 : 500, swap);
     }
 
     /** How often the picture is checked for having frozen: a stalled stream raises no error of its own. */
@@ -350,7 +513,12 @@ final class AerialView extends FrameLayout {
     private int watchedPos = -1;
     private final Runnable watchdog = this::watch;
 
+    private long watchMs() {
+        return Prefs.on(getContext(), Prefs.AERIAL_SLOW) ? 15_000L : WATCH_MS;
+    }
+
     private void watch() {
+        if (paused) return;
         Slot s = shown;
         if (s == null || s.mp == null) return;
         int pos;
@@ -364,7 +532,7 @@ final class AerialView extends FrameLayout {
             return;
         }
         watchedPos = pos;
-        handler.postDelayed(watchdog, WATCH_MS);
+        handler.postDelayed(watchdog, watchMs());
     }
 
     /** {@code decoder}: the player refused the stream itself, rather than the network letting it down. */
@@ -374,11 +542,21 @@ final class AerialView extends FrameLayout {
             coming = null;
             s.release();
             handler.removeCallbacks(giveUp);
-            if (s.usedHevc && s.v.url != null && !s.v.url.equals(s.streamUrl)) {
+            if (s.usedHevc4k) {
+                if (decoder) Aerials.disableHevc4k();
+                if (s.v.usesHevc() && s.v.hevc != null && !s.v.hevc.equals(s.streamUrl)) {
+                    startComing(s.v, false, false);
+                    return;
+                }
+                if (s.v.url != null && !s.v.url.equals(s.streamUrl)) {
+                    startComing(s.v, false, true);
+                    return;
+                }
+            } else if (s.usedHevc && s.v.url != null && !s.v.url.equals(s.streamUrl)) {
                 // the H.264 copy right away; HEVC is given up for good only when the decoder itself
                 // said no, not for a timeout that would have hit either copy
                 if (decoder) Aerials.disableHevc();
-                startComing(s.v, true);
+                startComing(s.v, false, true);
                 return;
             }
             failures++;
@@ -388,8 +566,17 @@ final class AerialView extends FrameLayout {
                 oneAtATime = true;
                 lastUrl = null;
             }
-            if (failures >= 3 && shown == null) listener.lost();
-            else handler.postDelayed(() -> next(kind), 1500);
+            if (failures >= 3 && shown == null) {
+                // given up: what lies beneath shows now, not after the wait for a video that won't come
+                handler.removeCallbacks(stuckOnBlack);
+                veil(0f, 400, null);
+                listener.lost();
+                handler.removeCallbacks(retry);
+                if (!paused) handler.postDelayed(retry, 60_000);
+            } else {
+                handler.removeCallbacks(retryNext);
+                if (!paused) handler.postDelayed(retryNext, 1500);
+            }
         } else if (s == shown) {
             // the video on screen stopped (the network went): what's beneath comes back
             Aerials.Video then = null;
