@@ -803,7 +803,9 @@ final class ControlCenter {
         screenOff.onLongClick = this::toggleNightGlassQuick;
         picture.onClick = () -> host.guarded(() -> launch(new Intent("android.settings.DISPLAY_SETTINGS"), picture));
         sound.onClick = () -> host.guarded(() -> {
-            Intent s = new Intent(Settings.ACTION_SOUND_SETTINGS);
+            Intent s = new Intent();
+            s.setClassName("com.mediatek.tv.settings", "com.mediatek.tv.settings.displayandsound.sound.SoundActivity");
+            if (s.resolveActivity(a.getPackageManager()) == null) s = new Intent(Settings.ACTION_SOUND_SETTINGS);
             launch(s.resolveActivity(a.getPackageManager()) != null ? s : new Intent(Settings.ACTION_SETTINGS), sound);
         });
         settings.onClick = () -> host.guarded(() -> launch(new Intent(Settings.ACTION_SETTINGS), settings));
