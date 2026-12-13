@@ -14,6 +14,7 @@ import android.net.ConnectivityManager;
 import android.net.wifi.ScanResult;
 import android.net.wifi.SupplicantState;
 import android.net.wifi.WifiConfiguration;
+import android.net.wifi.WifiEnterpriseConfig;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Handler;
@@ -62,7 +63,7 @@ final class WifiSheet extends GlassFrame {
     private final Pad toggle, showPassBtn, joinBtn;
     private final LinearLayout list, join;
     private final ScrollView scroll;
-    private final EditText password;
+    private final EditText password, username;
     private final TextView joinLabel;
     private final GlassFrame.Hold hold;
     private final GlassFrame.Way way;
@@ -79,6 +80,8 @@ final class WifiSheet extends GlassFrame {
     private boolean pendingJoinSecure;
     private String pendingDisconnectSsid;
     private boolean passwordVisible;
+    /** The prompt is for a WPA2/WPA3-Enterprise network (campus, office): a username as well as a password. */
+    private boolean joinEnterprise;
     private boolean scanning;
     private boolean listening;
 
@@ -132,7 +135,7 @@ final class WifiSheet extends GlassFrame {
                         }
                     }
                     host.hud(R.drawable.ic_info, act.getString(R.string.wifi_wrong_password, failedSsid));
-                    openPasswordPrompt(failedSsid);
+                    openPasswordPrompt(failedSsid, joinEnterprise);
                     return;
                 }
             }
@@ -195,6 +198,36 @@ final class WifiSheet extends GlassFrame {
         joinLabel.setSingleLine(true);
         joinLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
         jcol.addView(joinLabel);
+        username = new EditText(a);
+        username.setId(View.generateViewId());
+        username.setSingleLine(true);
+        username.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        username.setImeOptions(EditorInfo.IME_ACTION_NEXT);
+        username.setTextColor(0xFFFFFFFF);
+        username.setHintTextColor(0x66FFFFFF);
+        username.setHint(act.getString(R.string.wifi_username));
+        username.setTextSize(13);
+        username.setTypeface(Ui.medium);
+        username.setPadding(Ui.dp(12), Ui.dp(6), Ui.dp(12), Ui.dp(6));
+        final GradientDrawable userField = new GradientDrawable();
+        userField.setColor(0x1FFFFFFF);
+        userField.setCornerRadius(Ui.dpf(12));
+        userField.setStroke(Math.max(1, Ui.hair()), 0x40FFFFFF);
+        username.setBackground(userField);
+        username.setOnFocusChangeListener((v, has) -> {
+            userField.setStroke(has ? Math.max(2, Ui.dp(1.5f)) : Math.max(1, Ui.hair()), has ? 0xE6FFFFFF : 0x40FFFFFF);
+            userField.setColor(has ? 0x2BFFFFFF : 0x1FFFFFFF);
+        });
+        username.setOnEditorActionListener((v, actionId, e) -> {
+            if (e != null && e.getAction() != KeyEvent.ACTION_DOWN) return true;
+            View next = focusSearch(v, View.FOCUS_DOWN);
+            if (next != null) next.requestFocus();
+            return true;
+        });
+        username.setVisibility(View.GONE);
+        LinearLayout.LayoutParams ul = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(34));
+        ul.topMargin = Ui.dp(4);
+        jcol.addView(username, ul);
         password = new EditText(a);
         password.setId(View.generateViewId());
         password.setSingleLine(true);
@@ -746,8 +779,13 @@ final class WifiSheet extends GlassFrame {
         toggle.setNextFocusLeftId(toggle.getId());
         toggle.setNextFocusRightId(toggle.getId());
         toggle.setNextFocusUpId(toggle.getId());
-        toggle.setNextFocusDownId(joinShown ? password.getId() : (firstRowId != View.NO_ID ? firstRowId : toggle.getId()));
+        int firstField = joinEnterprise ? username.getId() : password.getId();
+        toggle.setNextFocusDownId(joinShown ? firstField : (firstRowId != View.NO_ID ? firstRowId : toggle.getId()));
         if (joinShown) {
+            username.setNextFocusUpId(toggle.getId());
+            username.setNextFocusDownId(password.getId());
+            username.setNextFocusRightId(username.getId());
+            password.setNextFocusUpId(joinEnterprise ? username.getId() : toggle.getId());
             int downTarget = firstRowId != View.NO_ID ? firstRowId : password.getId();
             password.setNextFocusDownId(downTarget);
             showPassBtn.setNextFocusDownId(firstRowId != View.NO_ID ? firstRowId : showPassBtn.getId());
@@ -1043,21 +1081,26 @@ final class WifiSheet extends GlassFrame {
         showPassText.setText(act.getString(passwordVisible ? R.string.wifi_hide_password : R.string.wifi_show_password));
     }
 
-    private void openPasswordPrompt(String ssid) {
+    private void openPasswordPrompt(String ssid, boolean enterprise) {
+        // a retry on the same network keeps the username; a new network starts empty
+        if (!enterprise || !ssid.equals(joinSsid)) username.setText("");
         joinSsid = ssid;
+        joinEnterprise = enterprise;
+        username.setVisibility(enterprise ? View.VISIBLE : View.GONE);
         passwordVisible = false;
         password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         password.setTypeface(Ui.medium);
         showPassText.setText(act.getString(R.string.wifi_show_password));
-        joinLabel.setText(act.getString(R.string.password_for, ssid).toUpperCase(Locale.getDefault()));
+        joinLabel.setText(act.getString(enterprise ? R.string.wifi_sign_in_to : R.string.password_for, ssid).toUpperCase(Locale.getDefault()));
         password.setText("");
         join.setVisibility(View.VISIBLE);
         wireFocus();
-        password.requestFocus();
-        password.post(() -> {
+        final EditText first = enterprise && username.length() == 0 ? username : password;
+        first.requestFocus();
+        first.post(() -> {
             // closed again before this ran: a keyboard now would take the remote
-            if (join.getVisibility() != View.VISIBLE || !password.hasFocus()) return;
-            Compat.keyboard(password, true);
+            if (join.getVisibility() != View.VISIBLE || !first.hasFocus()) return;
+            Compat.keyboard(first, true);
         });
     }
 
@@ -1140,8 +1183,10 @@ final class WifiSheet extends GlassFrame {
         handler.removeCallbacks(clearDisconnectConfirm);
         if (n.configId >= 0) {
             connect(n.configId, n.ssid, false);
-        } else if (n.caps != null && (n.caps.contains("EAP")
-                || n.caps.contains("WEP")
+        } else if (n.caps != null && n.caps.contains("EAP") && !n.caps.contains("WEP")) {
+            // campus and office Wi-Fi: PEAP with a username and password, which many TV settings apps can't ask for
+            openPasswordPrompt(n.ssid, true);
+        } else if (n.caps != null && (n.caps.contains("WEP")
                 || (n.caps.contains("SAE") && !n.caps.contains("PSK")))) {
             // enterprise, WEP and WPA3-only networks need security modes the legacy WPA_PSK config can't join
             openWifiSettings();
@@ -1159,7 +1204,7 @@ final class WifiSheet extends GlassFrame {
             pendingJoinSecure = false;
             connect(id, n.ssid, true);
         } else {
-            openPasswordPrompt(n.ssid);
+            openPasswordPrompt(n.ssid, false);
         }
     }
 
@@ -1179,6 +1224,10 @@ final class WifiSheet extends GlassFrame {
 
     @SuppressWarnings("deprecation")
     private void joinWithPassword() {
+        if (joinEnterprise) {
+            joinEnterprise();
+            return;
+        }
         String pass = password.getText().toString();
         boolean hex64 = isHexPsk(pass);
         if (joinSsid == null || pass.length() < 8 || (pass.length() > 63 && !hex64)) {
@@ -1197,6 +1246,49 @@ final class WifiSheet extends GlassFrame {
             }
         }
         hideKeyboard();
+        join.setVisibility(View.GONE);
+        wireFocus();
+        View restore = list.getChildCount() > 0 ? list.getChildAt(0) : toggle;
+        if (restore != null) restore.requestFocus();
+        pendingJoinSecure = true;
+        connect(id, joinSsid, true);
+    }
+
+    /** WPA2/WPA3-Enterprise as campus networks set it up: PEAP, MSCHAPv2 inside, the user's own username and password. */
+    @SuppressWarnings("deprecation")
+    private void joinEnterprise() {
+        String user = username.getText().toString().trim();
+        String pass = password.getText().toString();
+        if (joinSsid == null || user.isEmpty() || pass.isEmpty()) {
+            host.hud(R.drawable.ic_info, act.getString(R.string.wifi_need_username));
+            (user.isEmpty() ? username : password).requestFocus();
+            return;
+        }
+        int id = -1;
+        if (wifi != null) {
+            try {
+                WifiConfiguration c = new WifiConfiguration();
+                c.SSID = quoteWifi(joinSsid);
+                c.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_EAP);
+                c.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.IEEE8021X);
+                WifiEnterpriseConfig ec = new WifiEnterpriseConfig();
+                ec.setEapMethod(WifiEnterpriseConfig.Eap.PEAP);
+                ec.setPhase2Method(WifiEnterpriseConfig.Phase2.MSCHAPV2);
+                ec.setIdentity(user);
+                ec.setPassword(pass);
+                c.enterpriseConfig = ec;
+                id = wifi.addNetwork(c);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        hideKeyboard();
+        if (id < 0) {
+            // this TV wouldn't take the network from an app: its own Wi-Fi settings are the last chance
+            join.setVisibility(View.GONE);
+            host.hud(R.drawable.ic_info, act.getString(R.string.wifi_enterprise_refused));
+            openWifiSettings();
+            return;
+        }
         join.setVisibility(View.GONE);
         wireFocus();
         View restore = list.getChildCount() > 0 ? list.getChildAt(0) : toggle;

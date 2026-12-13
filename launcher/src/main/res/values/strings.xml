@@ -959,6 +959,10 @@
     <string name="ping_ms">Ping %1$d ms</string>
     <string name="disconnected_from">Disconnected from %1$s</string>
     <string name="password_for">Password for %1$s</string>
+    <string name="wifi_username">Username</string>
+    <string name="wifi_sign_in_to">Sign in to %1$s</string>
+    <string name="wifi_need_username">Enter your username and password</string>
+    <string name="wifi_enterprise_refused">This TV won\'t take that network from Aura · opening Wi-Fi settings</string>
     <string name="connecting_to_ellipsis">Connecting to %1$s…</string>
     <string name="joining">Joining %1$s</string>
     <!-- Music scenes -->
