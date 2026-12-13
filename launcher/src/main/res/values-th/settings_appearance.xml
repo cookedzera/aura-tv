@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_appearance">ลักษณะ</string>
+    <string name="home_appearance_light">สว่าง</string>
+    <string name="home_appearance_dark">มืด</string>
+    <string name="help_home_appearance">ตั้งสีของกระจกบนหน้าหลัก</string>
+</resources>
