@@ -805,7 +805,9 @@ final class ControlCenter {
         sound.onClick = () -> host.guarded(() -> {
             Intent s = new Intent();
             s.setClassName("com.mediatek.tv.settings", "com.mediatek.tv.settings.displayandsound.sound.SoundActivity");
-            if (s.resolveActivity(a.getPackageManager()) == null) s = new Intent(Settings.ACTION_SOUND_SETTINGS);
+            android.content.pm.ResolveInfo ri = a.getPackageManager().resolveActivity(s, 0);
+            android.content.pm.ActivityInfo ai = ri != null ? ri.activityInfo : null;
+            if (ai == null || !ai.exported || ai.permission != null) s = new Intent(Settings.ACTION_SOUND_SETTINGS);
             launch(s.resolveActivity(a.getPackageManager()) != null ? s : new Intent(Settings.ACTION_SETTINGS), sound);
         });
         settings.onClick = () -> host.guarded(() -> launch(new Intent(Settings.ACTION_SETTINGS), settings));
