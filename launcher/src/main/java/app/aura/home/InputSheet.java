@@ -97,7 +97,7 @@ final class InputSheet extends GlassFrame {
     }
 
     static final int GREEN = 0xFF30D158, AMBER = 0xFFFF9F0A;
-    /** dp: two cards a row, 6 apart; a card's padding. */
+    /** dp: two cards a row, 10 apart; a card's padding. */
     private static final int CARD_H = 52, GAP = 10, PAD = 8;
     /** A source with nothing plugged in sits back, this much of its light. */
     private static final float QUIET = 0.62f;
@@ -138,9 +138,10 @@ final class InputSheet extends GlassFrame {
         scroll.setVerticalFadingEdgeEnabled(true);
         scroll.setFadingEdgeLength(Ui.dp(12));
         scroll.setClipToPadding(false);
-        scroll.setClipChildren(false);
-        // room for a focused card to grow into at the deck's edges
-        scroll.setPadding(Ui.dp(6), Ui.dp(4), Ui.dp(6), Ui.dp(4));
+        // clip at the panel bottom so a long list can't spill over the edge; side/top/bottom
+        // padding gives a focused card room to grow without being cut
+        scroll.setClipChildren(true);
+        scroll.setPadding(Ui.dp(6), Ui.dp(6), Ui.dp(6), Ui.dp(6));
         list = new LinearLayout(a);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setClipChildren(false);
@@ -299,7 +300,7 @@ final class InputSheet extends GlassFrame {
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams nl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         line.addView(name, nl);
-        TextView foot = p.tint(Ui.text(act, 8.5f, Ui.medium, 0xFFFFFFFF), 0.65f);
+        TextView foot = p.tint(Ui.text(act, 9.5f, Ui.medium, 0xFFFFFFFF), 0.65f);
         foot.setText(s.port.isEmpty() ? s.state : s.port.toUpperCase(Locale.getDefault()) + "  ·  " + s.state);
         foot.setSingleLine(true);
         foot.setEllipsize(android.text.TextUtils.TruncateAt.END);
