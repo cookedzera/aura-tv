@@ -97,8 +97,8 @@ final class InputSheet extends GlassFrame {
     }
 
     static final int GREEN = 0xFF30D158, AMBER = 0xFFFF9F0A;
-    /** dp: two cards a row, 86 tall, 10 apart; a card's padding. */
-    private static final int CARD_H = 86, GAP = 10, PAD = 12;
+    /** dp: two cards a row, GAP = 10 apart; a card's padding, and its inset from the row edges. */
+    private static final int CARD_H = 48, GAP = 10, PAD = 8, SIDE = 8, TOP = 4;
     /** A source with nothing plugged in sits back, this much of its light. */
     private static final float QUIET = 0.62f;
     private final Context act;
@@ -123,7 +123,7 @@ final class InputSheet extends GlassFrame {
         setClipContent(false);
         LinearLayout col = new LinearLayout(a);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(Ui.dp(18), Ui.dp(16), Ui.dp(18), Ui.dp(12));
+        col.setPadding(Ui.dp(16), Ui.dp(14), Ui.dp(16), Ui.dp(10));
         col.setClipChildren(false);
         col.setClipToPadding(false);
         col.setClickable(true);
@@ -136,18 +136,19 @@ final class InputSheet extends GlassFrame {
         ScrollView scroll = new ScrollView(a);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setVerticalFadingEdgeEnabled(true);
-        scroll.setFadingEdgeLength(Ui.dp(18));
+        scroll.setFadingEdgeLength(Ui.dp(12));
         scroll.setClipToPadding(false);
-        scroll.setClipChildren(false);
-        // room for a focused card to grow into at the deck's edges
-        scroll.setPadding(Ui.dp(4), Ui.dp(6), Ui.dp(4), Ui.dp(6));
+        // clip at the panel bottom so a long list can't spill over the edge; wider side padding
+        // gives a focused card room to grow without being cut at the outer edges
+        scroll.setClipChildren(true);
+        scroll.setPadding(Ui.dp(8), Ui.dp(6), Ui.dp(8), Ui.dp(6));
         list = new LinearLayout(a);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setClipChildren(false);
         list.setClipToPadding(false);
         scroll.addView(list, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        sl.topMargin = Ui.dp(6);
+        sl.topMargin = Ui.dp(4);
         sl.leftMargin = sl.rightMargin = -Ui.dp(4);
         col.addView(scroll, sl);
         addView(col, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -180,14 +181,17 @@ final class InputSheet extends GlassFrame {
         for (int i = 0; i < sources.size(); i++) {
             if (i % 2 == 0) {
                 row = new LinearLayout(act);
+                // inset the cards from the row's edges so a focused card can grow on every
+                // side instead of being cut at the top, bottom, or outer borders
+                row.setPadding(Ui.dp(SIDE), Ui.dp(TOP), Ui.dp(SIDE), Ui.dp(TOP));
                 row.setClipChildren(false);
                 row.setClipToPadding(false);
-                LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(CARD_H));
+                LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(CARD_H + 2 * TOP));
                 if (i > 0) rl.topMargin = Ui.dp(GAP);
                 list.addView(row, rl);
             }
             Pad card = card(sources.get(i));
-            LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(0, Ui.dp(CARD_H), 1f);
             if (i % 2 == 1) cl.leftMargin = Ui.dp(GAP);
             row.addView(card, cl);
             cards.add(card);
@@ -195,7 +199,7 @@ final class InputSheet extends GlassFrame {
         }
         // an odd last card keeps its size: an empty twin holds the other half of the row
         if (row != null && row.getChildCount() == 1) {
-            LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(0, Ui.dp(CARD_H), 1f);
             cl.leftMargin = Ui.dp(GAP);
             row.addView(new View(act), cl);
         }
@@ -263,8 +267,8 @@ final class InputSheet extends GlassFrame {
     }
 
     /**
-     * A device's card: its glyph and a dot for its state along the top, its name, and the port with
-     * the state in words along the foot. One with nothing plugged in sits back until it has the focus.
+     * A device's card: its glyph and name on the first line, its state dot at the end, and the
+     * port/state in words beneath. One with nothing plugged in sits back until it has the focus.
      */
     private Pad card(Source s) {
         Pad p = new Pad(act, null, 20, 0f);
@@ -272,36 +276,41 @@ final class InputSheet extends GlassFrame {
         p.edgeLight = false;
         LinearLayout col = new LinearLayout(act);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(Ui.dp(PAD), Ui.dp(PAD), Ui.dp(PAD), Ui.dp(PAD - 2));
-        LinearLayout top = new LinearLayout(act);
-        top.setGravity(Gravity.CENTER_VERTICAL);
+        // centre the two lines so the space above and below them matches
+        col.setGravity(Gravity.CENTER_VERTICAL);
+        col.setPadding(Ui.dp(PAD), Ui.dp(PAD), Ui.dp(PAD), Ui.dp(PAD));
+        LinearLayout head = new LinearLayout(act);
+        head.setGravity(Gravity.CENTER_VERTICAL);
         ImageView glyph = p.tint(new ImageView(act), 1f);
         glyph.setImageResource(s.glyph());
         glyph.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        top.addView(glyph, new LinearLayout.LayoutParams(Ui.dp(20), Ui.dp(20)));
-        top.addView(new View(act), new LinearLayout.LayoutParams(0, 1, 1f));
+        head.addView(glyph, new LinearLayout.LayoutParams(Ui.dp(16), Ui.dp(16)));
+        TextView name = p.tint(Ui.text(act, 11f, Ui.semibold, 0xFFFFFFFF), 1f);
+        name.setText(s.name);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams nl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        nl.leftMargin = Ui.dp(6);
+        head.addView(name, nl);
         View dot = new View(act);
         GradientDrawable g = new GradientDrawable();
         g.setShape(GradientDrawable.OVAL);
         g.setColor(s.live ? GREEN : s.standby ? AMBER : 0x59FFFFFF);
         dot.setBackground(g);
         dot.setVisibility(s.kind == TUNER ? View.INVISIBLE : View.VISIBLE);
-        top.addView(dot, new LinearLayout.LayoutParams(Ui.dp(7), Ui.dp(7)));
-        col.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView name = p.tint(Ui.text(act, 13.5f, Ui.semibold, 0xFFFFFFFF), 1f);
-        name.setText(s.name);
-        name.setSingleLine(true);
-        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams nl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        nl.topMargin = Ui.dp(8);
-        col.addView(name, nl);
+        head.addView(dot, new LinearLayout.LayoutParams(Ui.dp(6), Ui.dp(6)));
+        col.addView(head, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Port/state on its own line, aligned under the name.
         TextView foot = p.tint(Ui.text(act, 9.5f, Ui.medium, 0xFFFFFFFF), 0.65f);
         foot.setText(s.port.isEmpty() ? s.state : s.port.toUpperCase(Locale.getDefault()) + "  ·  " + s.state);
         foot.setSingleLine(true);
         foot.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams fl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fl.topMargin = Ui.dp(3);
+        fl.topMargin = Ui.dp(4);
+        fl.leftMargin = Ui.dp(22); // 16 icon + 6 gap: starts under the name
         col.addView(foot, fl);
+
         p.addView(col, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         if (!s.live && !s.standby && s.kind != TUNER) {
             // its words and glyph sit back (the card's own alpha is the deck's entrance)
