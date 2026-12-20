@@ -225,15 +225,57 @@ public class PhaseZeroServiceTest {
         Assert.assertNull(js.getPendingJob(DailyJob.HEAL_JOB));
         shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(android.Manifest.permission.WRITE_SECURE_SETTINGS);
         HomeKeys hk = connected();
+        // asked for behind the screen: just after a restart Android is slow to answer
+        long until = System.nanoTime() + 5_000_000_000L;
+        while (js.getPendingJob(DailyJob.HEAL_JOB) == null && System.nanoTime() < until) Thread.yield();
         JobInfo job = js.getPendingJob(DailyJob.HEAL_JOB);
         Assert.assertNotNull("the service connecting starts the looks", job);
         Assert.assertEquals(new ComponentName(c, DailyJob.class), job.getService());
         Assert.assertTrue(job.isPeriodic());
-        Assert.assertTrue("no more often than Android allows", job.getIntervalMillis() >= 15 * 60_000L);
+        Assert.assertEquals("only behind the alarm: each timed job stalls some TVs", 6 * 3_600_000L, job.getIntervalMillis());
         Assert.assertTrue("kept through a restart", job.isPersisted());
+        org.robolectric.shadows.ShadowAlarmManager alarms = shadowOf((android.app.AlarmManager) c.getSystemService(Context.ALARM_SERVICE));
+        Assert.assertEquals(1, looks(alarms));
+        DailyJob.healing(c, true);
+        Assert.assertEquals("one alarm, however often it's asked for", 1, looks(alarms));
         hk.onUnbind(new Intent());
         DailyJob.healing(c, false);
         Assert.assertNull("no longer wanted: no more looks", js.getPendingJob(DailyJob.HEAL_JOB));
+        Assert.assertEquals(0, looks(alarms));
+    }
+
+    private static int looks(org.robolectric.shadows.ShadowAlarmManager alarms) {
+        int n = 0;
+        for (org.robolectric.shadows.ShadowAlarmManager.ScheduledAlarm a : alarms.getScheduledAlarms()) if (a.interval == 15 * 60_000L) n++;
+        return n;
+    }
+
+    /** A TV updated from a version whose job ran every quarter of an hour: made again, once an hour. */
+    @Test
+    public void theOldQuarterHourlyJobIsSlowedDown() {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(android.Manifest.permission.WRITE_SECURE_SETTINGS);
+        JobScheduler js = (JobScheduler) c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+        js.schedule(new JobInfo.Builder(DailyJob.HEAL_JOB, new ComponentName(c, DailyJob.class)).setPeriodic(15 * 60_000L).build());
+        DailyJob.healing(c, true);
+        Assert.assertEquals(6 * 3_600_000L, js.getPendingJob(DailyJob.HEAL_JOB).getIntervalMillis());
+        DailyJob.healing(c, false);
+    }
+
+    /** The alarm finds the service on but not running, and switches it off and on again. */
+    @Test
+    public void theAlarmHealsTheService() {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(android.Manifest.permission.WRITE_SECURE_SETTINGS);
+        Assert.assertTrue(HomeKeys.set(c, true));
+        run(20_000);
+        Assert.assertFalse(HomeKeys.live);
+        new DailyJob.Look().onReceive(c, new Intent());
+        run(6_400);
+        Assert.assertTrue("the process's own look goes first", HomeKeys.on(c));
+        run(150);
+        Assert.assertFalse("switched off", HomeKeys.on(c));
+        run(500);
+        Assert.assertTrue("and on again", HomeKeys.on(c));
+        DailyJob.healing(c, false);
     }
 
     /** A remote's Home press, from the device {@code id}. */

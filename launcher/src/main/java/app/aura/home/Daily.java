@@ -49,6 +49,7 @@ final class Daily {
             JobInfo.Builder b = new JobInfo.Builder(JOB_DAILY, job)
                     .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
                     .setPeriodic(6 * 3_600_000L)
+                    .setBackoffCriteria(BACKOFF_MS, JobInfo.BACKOFF_POLICY_LINEAR)
                     .setPersisted(true);
             if (android.os.Build.VERSION.SDK_INT >= 26) b.setRequiresStorageNotLow(true);
             js.schedule(b.build());
@@ -58,13 +59,21 @@ final class Daily {
                     .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
                     // just after the TV started, Android is busy enough: the catch-up waits a few minutes;
                     // otherwise two, past the first minute of home after an update, which is the slowest
-                    .setMinimumLatency(Compat.justBooted() ? 180_000 : 120_000);
+                    .setMinimumLatency(Compat.justBooted() ? 180_000 : 120_000)
+                    .setBackoffCriteria(BACKOFF_MS, JobInfo.BACKOFF_POLICY_LINEAR);
             if (android.os.Build.VERSION.SDK_INT >= 26) b.setRequiresStorageNotLow(true);
             js.schedule(b.build());
         }
     }
 
-    /** The job with this id that is waiting, or null. */
+    /**
+     * A run put off (a film is on, the TV has just started) is tried again this much later, not after
+     * Android's own half a minute, then one, two, four...: on MediaTek's Android 11 each try stops the
+     * whole TV for two seconds, and those all fell within the film it was put off for.
+     */
+    private static final long BACKOFF_MS = 45 * 60_000L;
+
+    /** The job with this id that is waiting, or null; getPendingJob arrived in Android 7. */
     static JobInfo waiting(JobScheduler js, int id) {
         if (js == null) return null;
         try {
@@ -77,7 +86,7 @@ final class Daily {
     /** Whether a waiting job already asks for an unmetered network and (Android 8+) free storage. */
     @SuppressWarnings("deprecation")
     static boolean upToDate(JobInfo j) {
-        if (j == null) return false;
+        if (j == null || j.getInitialBackoffMillis() != BACKOFF_MS) return false;
         if (j.getNetworkType() != JobInfo.NETWORK_TYPE_UNMETERED) return false;
         return android.os.Build.VERSION.SDK_INT < 26 || j.isRequireStorageNotLow();
     }
@@ -90,7 +99,8 @@ final class Daily {
         if (js == null) return;
         JobInfo.Builder b = new JobInfo.Builder(JOB_NOW, new ComponentName(c, DailyJob.class))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
-                .setMinimumLatency(3_000);
+                .setMinimumLatency(3_000)
+                .setBackoffCriteria(BACKOFF_MS, JobInfo.BACKOFF_POLICY_LINEAR);
         if (android.os.Build.VERSION.SDK_INT >= 26) b.setRequiresStorageNotLow(true);
         js.schedule(b.build());
     }

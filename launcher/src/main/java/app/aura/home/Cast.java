@@ -32,6 +32,11 @@ import java.net.URL;
  * fades while it plays. The sender's own play bar follows along.
  */
 public class Cast extends Activity implements Renderer.Player {
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(Ui.fit(base));
+    }
+
     private static final long SKIP_MS = 10_000, BAR_MS = 3_500;
 
     private final Handler main = new Handler(Looper.getMainLooper());

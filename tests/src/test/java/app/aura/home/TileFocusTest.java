@@ -152,7 +152,7 @@ public class TileFocusTest {
         float lit = field(Card.class, a, "focus");
         ValueAnimator light = field(Card.class, a, "focusAnim");
         Assert.assertEquals("lit at once: one redraw", 1f, lit, 0f);
-        Assert.assertFalse("no light redrawn frame by frame", light.isStarted());
+        Assert.assertNull("instant focus needs no glow animator on Light", light);
         float peak = 0f;
         for (int i = 0; i < 16; i++) {
             run(16);

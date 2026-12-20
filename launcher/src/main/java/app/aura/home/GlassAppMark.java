@@ -1,5 +1,6 @@
 package app.aura.home;
 
+import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
@@ -30,49 +31,108 @@ final class GlassAppMark {
     }
 
     private static final class Marks {
-        static final Tiles.Painter CX = centered(folder(), 0.66f);
-        static final Tiles.Painter SPOTIFY = centered(spotify(), 0.60f);
-        static final Tiles.Painter VLC = centered(cone(), 0.63f);
-        static final Tiles.Painter KODI = centered(kodi(), 0.59f);
-        static final Tiles.Painter PLEX = centered(plex(), 0.56f);
-        static final Tiles.Painter PLAY_STORE = centered(playStore(), 0.58f);
-        static final Tiles.Painter SONY_LIV = centered(sonyLiv(), 0.84f);
-        static final Tiles.Painter ZEE5 = centered(zee5(), 0.83f);
+        static final Tiles.Painter CX = centered(GlassAppMark::folder, 0.66f);
+        static final Tiles.Painter SPOTIFY = centered(GlassAppMark::spotify, 0.60f);
+        static final Tiles.Painter VLC = centered(GlassAppMark::cone, 0.63f);
+        static final Tiles.Painter KODI = centered(GlassAppMark::kodi, 0.59f);
+        static final Tiles.Painter PLEX = centered(GlassAppMark::plex, 0.56f);
+        static final Tiles.Painter PLAY_STORE = centered(GlassAppMark::playStore, 0.58f);
+        static final Tiles.Painter SONY_LIV = lettering(GlassAppMark::sonyLiv, 0.84f);
+        static final Tiles.Painter ZEE5 = lettering(GlassAppMark::zee5, 0.83f);
     }
 
-    static Tiles.Painter centered(Path mark, float fraction) {
-        Paint ivory = new Paint(Paint.ANTI_ALIAS_FLAG);
-        ivory.setColor(0xFFFCFBF8);
+    // Shared geometry stays read-only. A worker painting Aurora must never recolor
+    // the same logo in a Glass card or media shelf.
+    private static final class DefaultInk {
+        static final Paint IVORY = new Paint(Paint.ANTI_ALIAS_FLAG);
+        static { IVORY.setColor(0xFFFCFBF8); }
+    }
+
+    interface Symbol extends Tiles.Painter {
+        void draw(Canvas canvas, int width, int height, Paint ink);
+
+        @Override
+        default void paint(Canvas canvas, int width, int height) {
+            draw(canvas, width, height, DefaultInk.IVORY);
+        }
+    }
+
+    /** A complete name or lockup. Never typeset the app name a second time beside it. */
+    interface Lettering extends Symbol {}
+
+    static Lettering lettering(Shape shape, float fraction) {
+        Symbol symbol = centered(shape, fraction);
+        return symbol::draw;
+    }
+
+    /** A mark's outline, worked out when it's first needed. */
+    interface Shape {
+        Path outline();
+    }
+
+    /**
+     * An outline kept once made. Made as its first tile is painted, which is on the painter thread:
+     * every mark used to be worked out together, on the main thread, as home first came up, most of
+     * them for apps that aren't on the TV.
+     */
+    private static final class Outline {
+        private final Shape shape;
+        private final RectF bounds = new RectF();
+        private volatile Path path;
+
+        Outline(Shape shape) {
+            this.shape = shape;
+        }
+
+        Path path() {
+            Path made = path;
+            if (made != null) return made;
+            synchronized (this) {
+                if (path == null) {
+                    made = shape.outline();
+                    made.computeBounds(bounds, true);
+                    path = made;
+                }
+                return path;
+            }
+        }
+    }
+
+    static Symbol centered(Shape shape, float fraction) {
+        Outline mark = new Outline(shape);
         // Marks share a 100-unit square and fit the shorter side of the tile, including square tiles.
-        return (canvas, width, height) -> {
+        return (canvas, width, height, ink) -> {
             if (width <= 0 || height <= 0) return;
             float size = Math.min(width, height) * fraction;
             int saved = canvas.save();
             canvas.translate((width - size) / 2f, (height - size) / 2f);
             canvas.scale(size / 100f, size / 100f);
-            canvas.drawPath(mark, ivory);
+            canvas.drawPath(mark.path(), ink);
             canvas.restoreToCount(saved);
         };
     }
 
     /** Fit the ink itself so wide names have clear margins on both TV and square tiles. */
-    static Tiles.Painter wordmark(String text, String family, int style, float heightFraction) {
-        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        paint.setColor(0xFFFCFBF8);
-        paint.setTypeface(Typeface.create(family, style));
-        paint.setTextSize(100f);
-        Path ink = new Path();
-        paint.getTextPath(text, 0, text.length(), 0, 0, ink);
-        RectF bounds = new RectF();
-        ink.computeBounds(bounds, true);
-        return (canvas, width, height) -> {
-            if (width <= 0 || height <= 0 || bounds.isEmpty()) return;
+    static Symbol wordmark(String text, String family, int style, float heightFraction) {
+        Outline word = new Outline(() -> {
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setTypeface(Typeface.create(family, style));
+            paint.setTextSize(100f);
+            Path ink = new Path();
+            paint.getTextPath(text, 0, text.length(), 0, 0, ink);
+            return ink;
+        });
+        return (Lettering) (canvas, width, height, color) -> {
+            if (width <= 0 || height <= 0) return;
+            Path ink = word.path();
+            RectF bounds = word.bounds;
+            if (bounds.isEmpty()) return;
             float scale = Math.min(width * 0.78f / bounds.width(), height * heightFraction / bounds.height());
             int saved = canvas.save();
             canvas.translate(width * 0.5f, height * 0.5f);
             canvas.scale(scale, scale);
             canvas.translate(-bounds.centerX(), -bounds.centerY());
-            canvas.drawPath(ink, paint);
+            canvas.drawPath(ink, color);
             canvas.restoreToCount(saved);
         };
     }

@@ -222,7 +222,7 @@ final class WeatherSheet extends FrameLayout {
         Weather.Now w = weatherOn ? Weather.now(act) : null;
         Weather.Forecast f = w != null ? Weather.forecast(act) : null;
         String place = w != null && w.city != null && !w.city.isEmpty() ? w.city : act.getString(R.string.outside);
-        city.setText(place.toUpperCase(Locale.getDefault()));
+        city.setText(place);
         nowBlock.setVisibility(w != null ? VISIBLE : GONE);
         hoursBlock.setVisibility(f != null && !f.hours.isEmpty() ? VISIBLE : GONE);
         daysBlock.setVisibility(f != null && !f.days.isEmpty() ? VISIBLE : GONE);

@@ -18,6 +18,84 @@ import static org.junit.Assert.*;
 @Config(sdk = 30, application = AuraApp.class)
 public class LogicTest {
     @Test
+    public void exactShowsAndUnicodeHides() throws Exception {
+        Context c = RuntimeEnvironment.getApplication();
+        for (String title : new String[]{"दिल", "दाल", "القمر", "夜", "🌙"}) assertFalse(Continue.key(title).isEmpty());
+        assertFalse(Continue.key("दिल").equals(Continue.key("दाल")));
+        assertTrue(Continue.key("Dune: Part Two").equals("duneparttwo"));
+        Taste.decline(c, Continue.key("दिल"));
+        assertTrue(Taste.view(c).declined(Continue.key("दिल")));
+        assertFalse(Taste.view(c).declined(Continue.key("दाल")));
+        assertFalse(Taste.matches("Dark Matter", Collections.singletonList("dark")));
+        assertTrue(Taste.matches("Dark S2E1", Collections.singletonList("dark")));
+        Fresh.Show release = new Fresh.Show(new org.json.JSONObject().put("name", "Dark").put("pkg", "stream"));
+        assertTrue(HomeActivity.sameShow("Dark Matter", "stream", Collections.singletonList(release)) == null);
+        assertTrue(HomeActivity.sameShow("Dark", "another", Collections.singletonList(release)) == null);
+        assertTrue(HomeActivity.sameShow("Dark", "stream", Collections.singletonList(release)) == release);
+    }
+
+    /** "Not interested" said before titles kept their accents still counts. */
+    @Test
+    public void oldChoicesOnAccentedTitlesAreKept() {
+        Context c = RuntimeEnvironment.getApplication();
+        Taste.decline(c, "mllersbro");
+        assertTrue(Taste.view(c).declined(Continue.key("Müllers Büro")));
+        assertFalse(Taste.view(c).declined(Continue.key("Millers Biro")));
+        Taste.decline(c, "lite");
+        assertFalse("too little was left of it to tell", Taste.view(c).declined(Continue.key("Жлите Ива")));
+    }
+
+    @Test
+    public void sharingDoesNotPublishHistory() {
+        Context c = RuntimeEnvironment.getApplication();
+        Shows.save(c, "Dark", "provider");
+        Shows.Entry e = new Shows.Entry("Dark", "provider");
+        Shows lib = new Shows(c);
+        assertTrue(lib.saved.containsKey(e.key));
+        assertTrue(lib.together.isEmpty());
+        Shows.change(c, Shows.SHARE, e, true);
+        Shows.change(c, Shows.FINISH, e, true);
+        lib = new Shows(c);
+        assertTrue(lib.together.containsKey(e.key));
+        assertTrue(lib.sections.get(Shows.SAVED).isEmpty());
+        assertTrue(lib.finished.containsKey(e.key));
+        Shows.change(c, Shows.FINISH, e, false);
+        assertTrue(new Shows(c).sections.get(Shows.SAVED).size() == 1);
+    }
+
+    @Test
+    public void pinAndHistoryBelongToTheViewer() {
+        Context c = RuntimeEnvironment.getApplication();
+        String owner = Profiles.current(c);
+        String second = Profiles.add(c, "Second").id;
+        assertEquals("", HomeShortcut.id(c));
+        HomeShortcut.set(c, "shows:mine", "My Shows");
+        assertEquals(MyShows.class.getName(),
+                HomeShortcut.resolve(c, "shows:mine").intent.getComponent().getClassName());
+        Shows.Entry item = new Shows.Entry("夜", "app.example");
+        Shows.change(c, Shows.SAVE, item, true);
+        Shows.change(c, Shows.SHARE, item, true);
+        try {
+            Profiles.use(c, second);
+            assertEquals("", HomeShortcut.id(c));
+            assertNull(HomeShortcut.resolve(c, "shows:mine").intent);
+            Shows other = new Shows(c);
+            assertFalse(other.saved.containsKey(item.key));
+            assertTrue(other.together.containsKey(item.key));
+            Shows.change(c, Shows.HIDE, item, true);
+            assertTrue(new Shows(c).sections.get(Shows.TOGETHER).isEmpty());
+            Profiles.setKids(c, second, true);
+            HomeShortcut.set(c, "shows:mine", "My Shows");
+            assertEquals("", HomeShortcut.id(c));
+            assertTrue(new Shows(c).sections.get(Shows.TOGETHER).isEmpty());
+        } finally {
+            Profiles.use(c, owner);
+        }
+        assertEquals("shows:mine", HomeShortcut.id(c));
+        assertTrue(new Shows(c).sections.get(Shows.TOGETHER).size() == 1);
+    }
+
+    @Test
     public void tasteLearns() {
         Context c = RuntimeEnvironment.getApplication();
         String kapil = Continue.key("The Great Indian Kapil Show");
@@ -47,6 +125,28 @@ public class LogicTest {
         // apps are kept apart from titles
         Taste.opened(c, Taste.app("com.netflix.ninja"));
         assertFalse(Taste.view(c).openedTitles().contains("app:com.netflix.ninja"));
+    }
+
+    /** Issue #25: an error from before an update stays in the report, but isn't this version's problem. */
+    @Test
+    public void troubleFromAnEarlierVersionIsHistory() throws Exception {
+        Context c = RuntimeEnvironment.getApplication();
+        Trouble.clear(c);
+        // Android didn't say which version this is the first time (a TV busy starting): asked again
+        java.lang.reflect.Field installed = Trouble.class.getDeclaredField("installed");
+        installed.setAccessible(true);
+        installed.set(null, "?");
+        java.lang.reflect.Method write = Trouble.class.getDeclaredMethod("write", String.class, String.class, String.class, String.class);
+        write.setAccessible(true);
+        write.invoke(null, "CAUGHT", "in opening Fire TV profiles", "java.lang.SecurityException: no", "7.8");
+        assertEquals("an old version's error isn't counted: " + Trouble.report(c), 0, Trouble.count(c));
+        String told = Trouble.report(c);
+        assertTrue(told, told.contains("Nothing has gone wrong lately") && told.contains("before the update, in Aura 7.8"));
+        // the same error again, in this version, is
+        Trouble.caught("opening Fire TV profiles", new SecurityException("no"));
+        assertEquals(1, Trouble.count(c));
+        assertTrue(Trouble.items(c).get(0).problem);
+        Trouble.clear(c);
     }
 
     @Test

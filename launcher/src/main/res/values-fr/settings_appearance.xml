@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="home_appearance">Couleur du verre</string>
+    <string name="home_appearance_light">Clair</string>
+    <string name="home_appearance_dark">Sombre</string>
+    <string name="help_home_appearance">Fixe la teinte du verre sur votre écran d’accueil.</string>
+</resources>

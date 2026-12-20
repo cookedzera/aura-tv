@@ -516,8 +516,15 @@ final class WatchScreen extends FrameLayout {
     }
 
     /** My list changed (a title saved or taken off): shown again when it's the one on show. */
+    private void evictMineShelf() {
+        Shelf old = shelves.remove(Watch.MINE);
+        if (old != null) {
+            for (Poster p : old.posters) p.clearMirror();
+        }
+    }
+
     private void mineChanged() {
-        shelves.remove(Watch.MINE);
+        evictMineShelf();
         if (current >= 0 && ids.get(current).equals(Watch.MINE)) {
             int k = current;
             current = -1;
@@ -636,6 +643,7 @@ final class WatchScreen extends FrameLayout {
             final Bitmap b = picture(at, w, h, Ui.dpf(104), glass);
             if (b != null) post(() -> {
                 if (mine == heroAsked && pose == REST) hero.open(b);
+                else b.recycle();
             });
         });
     }
@@ -651,7 +659,7 @@ final class WatchScreen extends FrameLayout {
         if (installed != null) window.removeView(installed.view);
         installed = null;
         inFocus = null;
-        headName.setText(titles.get(k).toUpperCase(Locale.getDefault()));
+        headName.setText(titles.get(k));
         headCount.setText("");
         hair.to(0f);
         Shelf kept = shelves.get(id);
@@ -1651,7 +1659,7 @@ final class WatchScreen extends FrameLayout {
             about.setText(p == null ? "" : p.about);
             if (p == null) return;
             Watch.Facts f = new Watch.Facts(p.line);
-            kicker.setText(f.kinds.toUpperCase(Locale.getDefault()));
+            kicker.setText(f.kinds);
             top.setVisibility(f.kinds.isEmpty() ? GONE : VISIBLE);
             boolean scored = f.score > 0f;
             dial.setVisibility(scored ? VISIBLE : GONE);
@@ -1671,7 +1679,7 @@ final class WatchScreen extends FrameLayout {
         /** While the row spins: only the name of the title going by, under a line that says it's deciding. */
         void deciding(String saying) {
             top.setVisibility(VISIBLE);
-            kicker.setText(saying.toUpperCase(Locale.getDefault()));
+            kicker.setText(saying);
             meta.setVisibility(INVISIBLE);
             about.setText("");
         }
@@ -1844,7 +1852,7 @@ final class WatchScreen extends FrameLayout {
             setVisibility(INVISIBLE);
             if (mineStale) {
                 mineStale = false;
-                shelves.remove(Watch.MINE);
+                evictMineShelf();
                 if (current >= 0 && ids.get(current).equals(Watch.MINE)) current = -1;
             }
         }
@@ -1889,7 +1897,7 @@ final class WatchScreen extends FrameLayout {
             } else if (k == 1) {
                 Intent app = null;
                 if (from.app != null) {
-                    app = AuraLink.buildTitleIntent(act, from.app.pkg, p.name, null, null);
+                    app = AuraLink.buildTitleIntent(act, from.app.pkg, p.name, null, null, p.type);
                 }
                 host.open(app != null ? app : find(p), tab);
             } else {
@@ -1902,7 +1910,7 @@ final class WatchScreen extends FrameLayout {
             final Picks.Pick p = from.pick;
             boolean on = Watch.toggle(act, p);
             mineStale = true;
-            shelves.remove(Watch.MINE);
+            evictMineShelf();
             label();
             said.setText(act.getString(on ? R.string.watch_saved : R.string.watch_taken_off, p.name));
             speak(1f);

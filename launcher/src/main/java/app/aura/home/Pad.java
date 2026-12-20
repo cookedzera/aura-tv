@@ -44,7 +44,7 @@ class Pad extends GlassFrame {
         public void fill(float f) {
             highlight = f;
             // HIGH lifts a lit control off the glass; LOW casts no shadow at all
-            setTranslationZ(Ui.light ? 0f : Ui.dpf(10) * f);
+            setTranslationZ(Ui.calm() ? 0f : Ui.dpf(10) * f);
             apply();
         }
     });
@@ -56,6 +56,11 @@ class Pad extends GlassFrame {
         setClickable(true);
         // what a pad holds stays inside it, and it draws its own rounded shape: LOW spares the clip
         if (Ui.light) setClipToOutline(false);
+    }
+
+    /** Flat menu rows can show the entire focus change in the next frame on slower TVs. */
+    void quickFocus() {
+        lift.immediateOnLight = true;
     }
 
     <T extends View> T tint(T v, float alpha) {
@@ -263,6 +268,7 @@ class Pad extends GlassFrame {
         private final ValueAnimator filler = ValueAnimator.ofFloat(0f, 1f), scaler = ValueAnimator.ofFloat(0f, 1f);
         private float lit, litFrom, litTo, scaleFrom;
         private int goal = REST;
+        private boolean immediateOnLight;
 
         Lift(View view, Host host) {
             this.view = view;
@@ -308,8 +314,17 @@ class Pad extends GlassFrame {
             return goal == REST ? 1f : goal == FOCUSED ? host.lifted() : host.lifted() * Ui.PRESS_FACTOR;
         }
 
+        private boolean immediate() {
+            return Ui.reduceMotion || immediateOnLight && Ui.light;
+        }
+
         private void fillTo(float to, long ms, TimeInterpolator curve) {
             filler.cancel();
+            if (immediate()) {
+                lit = to;
+                host.fill(to);
+                return;
+            }
             if (Ui.light && Math.abs(lit - to) < 1e-4f) {
                 if (lit != to) {
                     lit = to;
@@ -327,6 +342,11 @@ class Pad extends GlassFrame {
         private void scaleTo(int to, long ms, TimeInterpolator curve) {
             scaler.cancel();
             goal = to;
+            if (immediate()) {
+                view.setScaleX(1f);
+                view.setScaleY(1f);
+                return;
+            }
             float dst = target();
             if (Ui.light && Math.abs(view.getScaleX() - dst) < 1e-4f) {
                 if (view.getScaleX() != dst) {

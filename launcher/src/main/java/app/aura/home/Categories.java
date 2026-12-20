@@ -261,6 +261,13 @@ final class Categories {
         }
     }
 
+    /** The known apps to watch or listen with. */
+    static java.util.Set<String> streaming() {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        for (Map.Entry<String, String> k : KNOWN.entrySet()) if (!"games".equals(k.getValue())) out.add(k.getKey());
+        return out;
+    }
+
     private static final ConcurrentHashMap<String, String> kinds = new ConcurrentHashMap<>();
 
     /** video, music, games, news, or "" when the app says nothing and isn't a known one. */
@@ -413,11 +420,16 @@ final class Categories {
         return c.getSharedPreferences(Profiles.file(c) + "_launches", Context.MODE_PRIVATE);
     }
 
+    /** Writes to storage: call it off the main thread (see {@link Habits#noteOpened}). */
     static void launched(Context c, String pkg) {
+        launched(c, pkg, Profiles.current(c), System.currentTimeMillis());
+    }
+
+    static void launched(Context c, String pkg, String profile, long at) {
         if (pkg == null) return;
-        SharedPreferences p = usage(c);
-        // the count for Most used, and when, for Recent: both this profile's own
-        p.edit().putInt(pkg, p.getInt(pkg, 0) + 1).putLong("@" + pkg, System.currentTimeMillis()).apply();
+        // A profile switch during the disk write must not credit the next viewer.
+        SharedPreferences p = c.getSharedPreferences(Profiles.file(profile) + "_launches", Context.MODE_PRIVATE);
+        p.edit().putInt(pkg, p.getInt(pkg, 0) + 1).putLong("@" + pkg, at).commit();
     }
 
     static Map<String, Integer> counts(Context c) {

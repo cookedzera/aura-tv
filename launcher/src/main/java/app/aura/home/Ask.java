@@ -27,19 +27,25 @@ final class Ask extends FrameLayout {
         void got(String text);
     }
 
-    private final GlassFrame card;
-    private final TextView kicker;
-    private final EditText field;
-    private final LinearLayout chips;
+    private GlassFrame card;
+    private TextView kicker;
+    private EditText field;
+    private LinearLayout chips;
     private Done done;
     Runnable onCancel;
     private boolean shown;
+
+    private final Backdrop backdrop;
 
     Ask(Context c, Backdrop b) {
         super(c);
         setVisibility(GONE);
         setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
         setClipChildren(false);
+        backdrop = b;
+    }
+
+    private void buildContent(Context c, Backdrop b) {
         View dim = new View(c);
         dim.setBackgroundColor(0x99000000);
         dim.setOnClickListener(v -> cancel());
@@ -117,6 +123,7 @@ final class Ask extends FrameLayout {
 
     /** Opens with {@code text} selected, the keyboard up, and {@code suggestions} (up to four) under it. */
     void show(String title, String text, String hint, List<String> suggestions, Done d) {
+        if (field == null) buildContent(getContext(), backdrop);
         done = d;
         field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
         field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(24)});

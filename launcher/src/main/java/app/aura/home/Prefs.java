@@ -35,19 +35,25 @@ final class Prefs {
 
     private Prefs() { }
 
+    /** Application context when available so every SharedPreferences call reuses one ContextImpl path cache. */
+    static Context app(Context c) {
+        Context a = c != null ? c.getApplicationContext() : null;
+        return a != null ? a : c;
+    }
+
     /** The settings of the profile in use (see {@link Profiles}). */
     static SharedPreferences of(Context c) {
-        return c.getSharedPreferences(Profiles.file(c), Context.MODE_PRIVATE);
+        return app(c).getSharedPreferences(Profiles.file(c), Context.MODE_PRIVATE);
     }
 
     /** The settings of profile {@code id}, whichever is in use. */
     static SharedPreferences of(Context c, String id) {
-        return c.getSharedPreferences(Profiles.file(id), Context.MODE_PRIVATE);
+        return app(c).getSharedPreferences(Profiles.file(id), Context.MODE_PRIVATE);
     }
 
     /** Settings shared by everyone on this TV: updates, Block ads, the weather's location. */
     static SharedPreferences device(Context c) {
-        return c.getSharedPreferences("aura", Context.MODE_PRIVATE);
+        return app(c).getSharedPreferences("aura", Context.MODE_PRIVATE);
     }
 
     /** Keep stepping held volume buttons inside apps (stored in {@link #device}, on by default). */
@@ -136,13 +142,46 @@ final class Prefs {
     }
 
     static final String TILE_STYLE = "set_tile_style";
-    static final String[] TILE_STYLES = {"tvos", "glass", "vivid", "midnight", "original"};
-    static final int[] TILE_NAMES = {R.string.tile_apple_tv, R.string.tile_glass, R.string.tile_vivid, R.string.tile_midnight, R.string.tile_original};
+    static final String[] TILE_STYLES = {"tvos", "aurora", "glass", "original"};
+    static final int[] TILE_NAMES = {R.string.tile_apple_tv, R.string.tile_aurora, R.string.tile_glass, R.string.tile_original};
     /** The same, short enough for the welcome's small tiles. */
-    static final int[] TILE_SHORT_NAMES = {R.string.tile_apple_tv, R.string.tile_glass, R.string.tile_vivid, R.string.tile_midnight, R.string.tile_original_short};
+    static final int[] TILE_SHORT_NAMES = {R.string.tile_apple_tv, R.string.tile_aurora, R.string.tile_glass, R.string.tile_original_short};
 
     /** Apps a row holds: large tiles, or more of your apps on screen at once, as on tvOS. */
     static final String GRID = "set_grid";
+    // Profile-scoped. A missing key is a normal tile, including after a reset.
+    static final String SKY_AT = "home_sky_position_v1";
+    static final String TILE_SPAN = "home_span_v1:";
+
+    static int tileSpan(SharedPreferences prefs, String pkg) {
+        return tileSpan(prefs, pkg, HomeGrid.SMALL);
+    }
+
+    static int tileSpan(SharedPreferences prefs, String pkg, int fallback) {
+        if (!prefs.contains(TILE_SPAN + pkg)) return fallback;
+        try {
+            int size = prefs.getInt(TILE_SPAN + pkg, fallback);
+            return size == HomeGrid.SMALL || size == HomeGrid.WIDE || size == HomeGrid.LARGE ? size : fallback;
+        } catch (ClassCastException invalidBackup) {
+            return fallback;
+        }
+    }
+
+    /** Aura Home's category tab behavior: "tabs" (classic), "clean" (apps-only tabs, Bento kept on Home), or "off" (All Apps drawer only). */
+    static final String HOME_TABS = "set_home_tabs";
+    static final String[] HOME_TAB_MODES = {"tabs", "clean", "off"};
+    static final int[] HOME_TAB_LABELS = {R.string.home_tabs_default, R.string.home_tabs_clean, R.string.home_tabs_off};
+
+    static String homeTabs(Context c) {
+        String m = of(c).getString(HOME_TABS, "tabs");
+        return "clean".equals(m) || "off".equals(m) ? m : "tabs";
+    }
+
+    static void setHomeTabs(Context c, String mode) {
+        String clean = "clean".equals(mode) || "off".equals(mode) ? mode : "tabs";
+        of(c).edit().putString(HOME_TABS, clean).apply();
+    }
+
     /** Two rows of apps with the rest on pages to the side (on), or one long grid scrolling down. */
     static final String GRID_PAGES = "set_grid_pages";
     static final int[] GRID_COLS = {5, 6, 7};
@@ -160,18 +199,21 @@ final class Prefs {
 
     private static String tileStyle(SharedPreferences sp) {
         String style = sp.getString(TILE_STYLE, null);
+        // two looks there were until 8.0.1: each goes to the one nearest it
+        if ("vivid".equals(style)) return "original";
+        if ("midnight".equals(style)) return "aurora";
         return style != null ? style : defaultTileStyle(sp, layout(sp));
     }
 
     private static String defaultTileStyle(SharedPreferences sp, String layout) {
-        return "tvos".equals(layout) ? "tvos" : on(sp, GLASS_TILES) ? "glass" : "original";
+        return "tvos".equals(layout) ? "tvos" : sp.contains(GLASS_TILES) && on(sp, GLASS_TILES) ? "glass" : "original";
     }
 
     /** The screensaver's scene: the photographs, famous quotes over them, or Auto, the two by turns (see Ambient). */
     static final String SAVER = "set_saver";
-    static final String[] SAVERS = {"auto", "photos", "sayings", "aerials", "aerial_sayings"};
+    static final String[] SAVERS = {"auto", "photos", "sayings", "aerials", "aerial_sayings", "off"};
     static final int[] SAVER_NAMES = {R.string.saver_auto, R.string.photographs, R.string.saver_sayings,
-            R.string.saver_aerials, R.string.saver_aerial_quotes};
+            R.string.saver_aerials, R.string.saver_aerial_quotes, R.string.off};
     /** Apple's aerial videos join Auto's turns (photographs, aerials, quotes over aerials); off, as they stream. */
     static final String AERIALS_AUTO = "set_aerials_auto";
     /** Show the clock, date and weather overlay on the screensaver and Photo Mode (on by default). */
@@ -187,6 +229,10 @@ final class Prefs {
     static boolean aerialSaver(Context c, String mode) {
         if (android.os.Build.VERSION.SDK_INT < 24) return false;
         return mode.startsWith("aerial") || mode.equals("auto") && on(c, AERIALS_AUTO);
+    }
+
+    static boolean saverEnabled(Context c) {
+        return !"off".equals(saver(c));
     }
 
     static String saver(Context c) {
@@ -206,7 +252,9 @@ final class Prefs {
     }
 
     static String pinnedWall(Context c) {
-        return of(c).getString(WALL_PINNED, "");
+        String pin = of(c).getString(WALL_PINNED, "");
+        // Aura's own picture was the northern lights until the lake: whoever kept it on keeps Aura's own
+        return "aurora.webp".equals(pin) ? "lake.webp" : pin;
     }
 
     static void setPinnedWall(Context c, String key) {

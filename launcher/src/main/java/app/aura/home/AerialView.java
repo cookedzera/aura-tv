@@ -54,6 +54,7 @@ final class AerialView extends FrameLayout {
      */
     private final boolean light;
     private int failures;
+    private final java.util.Map<String, Integer> stalled = new java.util.HashMap<>();
     private long lastFailAt;
     private boolean veilBusy, paused;
     private float rest;
@@ -73,7 +74,7 @@ final class AerialView extends FrameLayout {
         this.loop = loop;
         listener = l;
         light = Perf.light(c);
-        oneAtATime = light;
+        oneAtATime = light || Perf.lowEnd(c);
         veil = new View(c) {
             // one flat colour: it fades without an offscreen layer the size of the screen
             @Override
@@ -98,7 +99,18 @@ final class AerialView extends FrameLayout {
             if (SystemClock.elapsedRealtime() - lastFailAt < 60_000) return;
             failures = 0;
         }
-        Aerials.Video v = Aerials.pick(Aerials.all(getContext()), kind, Sun.phase(System.currentTimeMillis()), lastUrl, rnd);
+        java.util.List<Aerials.Video> choices = Aerials.all(getContext());
+        if (!stalled.isEmpty()) {
+            java.util.List<Aerials.Video> healthy = new java.util.ArrayList<>(choices.size());
+            for (Aerials.Video clip : choices) {
+                Integer count = stalled.get(clip.url);
+                if (count == null || count < 2) healthy.add(clip);
+            }
+            choices = healthy;
+        }
+        Aerials.Video v = Aerials.pick(choices, kind, Sun.phase(System.currentTimeMillis()), lastUrl, rnd);
+        if (v == null && !stalled.isEmpty() && shown == null)
+            v = Aerials.pick(choices, kind, Sun.phase(System.currentTimeMillis()), null, rnd);
         if (v == null) return;
         lastUrl = v.url;
         if (coming != null) {
@@ -175,7 +187,7 @@ final class AerialView extends FrameLayout {
 
     private void startComing(Aerials.Video v, boolean allowHevc4k, boolean forceH264) {
         if (coming != null) coming.release();
-        coming = new Slot(v, allowHevc4k, forceH264);
+        coming = new Slot(v, allowHevc4k, forceH264 || !stalled.isEmpty());
         handler.removeCallbacks(giveUp);
         if (!paused) handler.postDelayed(giveUp, GIVE_UP_MS);
     }
@@ -335,7 +347,7 @@ final class AerialView extends FrameLayout {
         final String streamUrl;
         final SurfaceView view;
         MediaPlayer mp;
-        boolean prepared;
+        boolean prepared, buffering;
         int resumePos;
 
         Slot(Aerials.Video v, boolean allowHevc4k, boolean forceH264) {
@@ -393,6 +405,8 @@ final class AerialView extends FrameLayout {
                 });
                 m.setOnInfoListener((x, what, extra) -> {
                     if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) ready(this);
+                    if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) buffering = true;
+                    if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) buffering = false;
                     return false;
                 });
                 // played through (the screensaver): the next one, while this one holds its last frame
@@ -509,12 +523,13 @@ final class AerialView extends FrameLayout {
     }
 
     /** How often the picture is checked for having frozen: a stalled stream raises no error of its own. */
-    private static final long WATCH_MS = 10_000;
+    private static final long WATCH_MS = 2000;
+    private int stillChecks;
     private int watchedPos = -1;
     private final Runnable watchdog = this::watch;
 
     private long watchMs() {
-        return Prefs.on(getContext(), Prefs.AERIAL_SLOW) ? 15_000L : WATCH_MS;
+        return WATCH_MS;
     }
 
     private void watch() {
@@ -525,10 +540,16 @@ final class AerialView extends FrameLayout {
         try {
             pos = s.mp.getCurrentPosition();
         } catch (RuntimeException e) {
-            return;
+            pos = watchedPos;
         }
-        if (pos == watchedPos) {
-            failed(s, "the picture froze", false);
+        stillChecks = pos == watchedPos ? stillChecks + 1 : 0;
+        if (stillChecks >= (s.buffering ? 4 : 2)) {
+            Integer count = stalled.get(s.v.url);
+            stalled.put(s.v.url, count == null ? 1 : count + 1);
+            oneAtATime = true;
+            stillChecks = 0;
+            failed(s, "stalled at " + pos + "ms, " + (s.usedHevc4k ? "HEVC 4K" : s.usedHevc ? "HEVC" : "H.264")
+                    + (s.buffering ? ", buffering" : ""), false);
             return;
         }
         watchedPos = pos;

@@ -89,7 +89,7 @@ public class SettingsLookTest {
             }
             run(700);
             shot(a, "main-" + tier);
-            // the first row (Set up on this TV) in focus
+            // the first option of the selected category in focus
             for (int i = 0; i < rows.getChildCount(); i++) {
                 View r = rows.getChildAt(i);
                 if (!r.isFocusable()) continue;
@@ -133,13 +133,14 @@ public class SettingsLookTest {
             run(1500);
             call(a, "openCc", new Class<?>[]{boolean.class}, false);
             run(900);
-            ControlCenter cc = field(a, "cc");
-            ControlCenter.Round wifi = field(cc, "wifi");
-            wifi.setOn(true);
-            Pad sound = field(cc, "sound");
-            call(cc, "caption", new Class<?>[]{Pad.class, String.class}, sound, "TV speakers\nAtmos");
-            Pad picture = field(cc, "picture");
-            call(cc, "caption", new Class<?>[]{Pad.class, String.class}, picture, "720p · 60 Hz\nHDR10");
+            ControlCenter cc = a.controlCenter();
+            shot(a, "horizon-" + tier);
+            cc.allControls();
+            run(400);
+            SidePane.Toggle wifi = field(cc, "wifi");
+            SidePane.Row sound = field(cc, "sound"), picture = field(cc, "picture");
+            sound.value("TV speakers");
+            picture.value("720p, 60 Hz");
             run(300);
             shot(a, "cc-" + tier);
             wifi.setFocusableInTouchMode(true);
@@ -151,7 +152,7 @@ public class SettingsLookTest {
             settings.requestFocus();
             run(700);
             shot(a, "cc-settings-" + tier);
-            Assert.assertTrue(settings.getHeight() < picture.getHeight());
+            Assert.assertTrue(settings.getHeight() == picture.getHeight());
         } finally {
             ac.pause().stop().destroy();
         }

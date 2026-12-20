@@ -1,13 +1,13 @@
 [
  {
-  "file": "aurora.webp",
-  "place": "Northern lights",
+  "file": "lake.webp",
+  "place": "Cabin by the lake",
   "region": "Aura",
   "author": "Aura",
-  "line": "Light moving through the night, until the day's photographs arrive.",
+  "line": "Somebody left the lights on, until the day's photographs arrive.",
   "mood": "night",
   "license": "",
   "source": "",
-  "accent": "#8BE39A"
+  "accent": "#9FE8EC"
  }
 ]

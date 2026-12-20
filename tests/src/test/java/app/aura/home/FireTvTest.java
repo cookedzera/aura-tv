@@ -37,6 +37,21 @@ public class FireTvTest {
     }
 
     @Test
+    public void protectedPickerIsRejectedEvenWhenAnOldShortcutNamesIt() throws Exception {
+        Context c = RuntimeEnvironment.getApplication();
+        String pkg = "com.amazon.ftv.profilepicker";
+        activity(shadowOf(c.getPackageManager()), pkg, pkg + ".Main", Intent.ACTION_MAIN, Intent.CATEGORY_LEANBACK_LAUNCHER);
+        Intent explicit = new Intent(Intent.ACTION_MAIN).setClassName(pkg, pkg + ".Main");
+        assertTrue(AppRepo.targetsPicker(explicit));
+        assertTrue(AppRepo.targetsPicker(new Intent().setPackage(pkg)));
+        assertFalse(AppRepo.targetsPicker(new Intent(Settings.ACTION_SETTINGS)));
+        assertFalse(HomeKeys.allowed(c, pkg));
+        assertTrue(HomeKeys.allowed(c, "com.amazon.firetv.youtube"));
+        HomeKeys.launch(c, pkg);
+        assertNull(shadowOf(RuntimeEnvironment.getApplication()).getNextStartedActivity());
+    }
+
+    @Test
     public void settingsOpenAmazonsOwnPage() throws Exception {
         Context c = RuntimeEnvironment.getApplication();
         ShadowPackageManager pm = shadowOf(c.getPackageManager());

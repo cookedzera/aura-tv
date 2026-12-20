@@ -167,4 +167,43 @@ public class PhotoMusicTest {
         ac.stop().destroy();
         session.release();
     }
+
+    /** Back from a film whose app still says it is playing: home's own cards stay, with no player among them. */
+    @Test
+    public void aFilmJustLeftPutsNoPlayerOnHome() throws Exception {
+        Context c = RuntimeEnvironment.getApplication();
+        Prefs.device(c).edit().putBoolean("welcomed", true).putString("set_light", "on").commit();
+        ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        HomeActivity a = ac.get();
+        run(2500);
+        java.util.List<?> before = new java.util.ArrayList<>((java.util.List<?>) field(a, "widgets"));
+        Assert.assertFalse(before.isEmpty());
+        ac.pause().stop();
+        android.media.session.MediaController m = new MediaSession(c, "film").getController();
+        org.robolectric.shadows.ShadowMediaController sc = org.robolectric.Shadows.shadowOf(m);
+        sc.setPackageName("in.startv.hotstar");
+        sc.setMetadata(new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE, "The long film")
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, 9_000_000).build());
+        sc.setPlaybackState(new PlaybackState.Builder().setState(PlaybackState.STATE_PLAYING, 80_000, 1f).build());
+        org.robolectric.Shadows.shadowOf((android.media.session.MediaSessionManager) c.getSystemService(Context.MEDIA_SESSION_SERVICE)).addController(m);
+        Method bind = MediaWatch.class.getDeclaredMethod("bindControllers", Context.class, java.util.List.class);
+        bind.setAccessible(true);
+        bind.invoke(null, c, java.util.Collections.singletonList(m));
+        ac.restart().start().resume();
+        Assert.assertNotNull("the film is still said to play", MediaWatch.now(a));
+        for (int ms : new int[]{50, 500, 3000}) {
+            run(ms);
+            Assert.assertEquals(before, field(a, "widgets"));
+            for (Object w : before) Assert.assertFalse("no film on home", words((View) w).contains("The long film"));
+        }
+        bind.invoke(null, c, null);
+        ac.pause().stop().destroy();
+    }
+
+    private static String words(View v) {
+        if (v instanceof android.widget.TextView) return ((android.widget.TextView) v).getText() + " ";
+        StringBuilder b = new StringBuilder();
+        if (v instanceof android.view.ViewGroup) for (int i = 0; i < ((android.view.ViewGroup) v).getChildCount(); i++) b.append(words(((android.view.ViewGroup) v).getChildAt(i)));
+        return b.toString();
+    }
 }

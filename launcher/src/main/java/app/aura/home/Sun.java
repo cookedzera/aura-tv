@@ -86,9 +86,13 @@ final class Sun {
     /** The next sunrise ({@code rise}) or sunset after {@code t}, or -1 within a day (polar edge cases). */
     static long next(long t, boolean rise) {
         double prev = elevation(t);
-        for (long s = t + 120_000; s < t + 26 * 3_600_000L; s += 120_000) {
+        // Search whole minutes, then check the skipped minute at the crossing. A search
+        // from midnight and one from the current time must agree across Sky and Horizon.
+        for (long s = t - t % 60_000 + 120_000; s < t + 26 * 3_600_000L; s += 120_000) {
             double e = elevation(s);
-            if (rise ? (prev < HORIZON && e >= HORIZON) : (prev >= HORIZON && e < HORIZON)) return s;
+            if (rise ? (prev < HORIZON && e >= HORIZON) : (prev >= HORIZON && e < HORIZON)) {
+                return isUp(s - 60_000) == rise ? s - 60_000 : s;
+            }
             prev = e;
         }
         return -1;
@@ -117,20 +121,6 @@ final class Sun {
                 return Words.get(R.string.sky_golden);
             default:
                 return Words.get(R.string.sky_day);
-        }
-    }
-
-    /** "Photos follow the golden hour outside." */
-    static String photosFollow(Phase p) {
-        switch (p) {
-            case NIGHT:
-                return Words.get(R.string.photos_follow_night);
-            case DAWN:
-                return Words.get(R.string.photos_follow_dawn);
-            case GOLDEN:
-                return Words.get(R.string.photos_follow_golden);
-            default:
-                return Words.get(R.string.photos_follow_day);
         }
     }
 

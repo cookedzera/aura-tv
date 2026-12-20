@@ -105,7 +105,7 @@ final class Sayings extends Scene {
     @Override
     protected void onDetachedFromWindow() {
         stop();
-        worker.shutdown();
+        worker.shutdownNow();
         super.onDetachedFromWindow();
     }
 
@@ -187,12 +187,6 @@ final class Sayings extends Scene {
 
     /** Where the quote sits, as a share of the height: a little higher while a song plays beneath it. */
     private float centre = 0.46f;
-
-    void setCentre(float c) {
-        if (c == centre) return;
-        centre = c;
-        invalidate();
-    }
 
     /** How long a new quote takes to come up: slow, like a breath. */
     private static final long RISE_MS = 1_600;

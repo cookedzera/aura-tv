@@ -217,20 +217,21 @@ final class Bedtime {
         return -1L;
     }
 
-    private static PendingIntent alarmIntent(Context c, String action, int reqCode) {
+    private static PendingIntent alarmIntent(Context c, String action, int reqCode, int mode) {
         Intent i = new Intent(c, SleepReceiver.class).setAction(action);
-        int flags = (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0) | PendingIntent.FLAG_UPDATE_CURRENT;
+        int flags = (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0) | mode;
         return PendingIntent.getBroadcast(c, reqCode, i, flags);
     }
 
     private static void cancelAlarm(Context c, AlarmManager am, String action, int reqCode) {
-        PendingIntent pi = alarmIntent(c, action, reqCode);
+        PendingIntent pi = alarmIntent(c, action, reqCode, PendingIntent.FLAG_NO_CREATE);
+        if (pi == null) return;
         am.cancel(pi);
         pi.cancel();
     }
 
     private static void scheduleAlarm(Context c, AlarmManager am, String action, int reqCode, long at) {
-        PendingIntent pi = alarmIntent(c, action, reqCode);
+        PendingIntent pi = alarmIntent(c, action, reqCode, PendingIntent.FLAG_UPDATE_CURRENT);
         try {
             if (Build.VERSION.SDK_INT >= 23) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
             else am.setExact(AlarmManager.RTC_WAKEUP, at, pi);

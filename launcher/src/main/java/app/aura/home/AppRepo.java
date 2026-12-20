@@ -203,6 +203,10 @@ final class AppRepo {
      * package can't be read is left out, rather than leaving the whole grid empty. Off the main thread.
      */
     static List<App> load(Context c) {
+        return load(c, null);
+    }
+
+    static List<App> load(Context c, List<App> saved) {
         remember(c);
         PackageManager pm = c.getPackageManager();
         Resources res = c.getResources();
@@ -234,6 +238,10 @@ final class AppRepo {
                 category.put(pkg, cat);
             }
         }
+        // The saved grid already has artwork and category data. Confirm all launch
+        // targets first. Avoid opening a second copy of every icon, banner and custom
+        // image just to discard them once the main thread compares the two lists.
+        if (matchesSaved(pm, found, category, saved, light)) return saved;
         boolean quiet = hasSaved(c);
         int threads = quiet ? 1 : Math.max(1, Math.min(3, Runtime.getRuntime().availableProcessors() - 1));
         int prio = quiet ? android.os.Process.THREAD_PRIORITY_BACKGROUND : android.os.Process.THREAD_PRIORITY_DEFAULT;
@@ -287,6 +295,24 @@ final class AppRepo {
         return DisplayMetrics.DENSITY_XXXHIGH;
     }
 
+    static boolean matchesSaved(PackageManager pm, Map<String, ResolveInfo> found,
+                                Map<String, String> categories, List<App> saved, boolean light) {
+        if (saved == null || saved.isEmpty() || found.size() != saved.size()) return false;
+        java.util.Set<String> checked = new java.util.HashSet<>();
+        try {
+            for (App a : saved) {
+                ResolveInfo ri = found.get(a.pkg);
+                if (ri == null || !checked.add(a.pkg) || (a.light && !light) || a.src == null || a.src.isEmpty()
+                        || !a.src.equals(ri.activityInfo.applicationInfo.sourceDir)
+                        || !ri.activityInfo.name.equals(a.cls) || !categories.get(a.pkg).equals(a.category)
+                        || !String.valueOf(ri.loadLabel(pm)).trim().equals(a.label)) return false;
+            }
+        } catch (RuntimeException unreadable) {
+            return false;
+        }
+        return true;
+    }
+
     private static App make(PackageManager pm, Resources res, ResolveInfo ri, String category, int bannerDensity,
                             int iconDensity, boolean light) {
         ActivityInfo ai = ri.activityInfo;
@@ -306,6 +332,16 @@ final class AppRepo {
         return a;
     }
 
+    // Discovery, saved shortcuts and back-to-app paths can all receive this private Fire TV package.
+    static boolean protectedPicker(String pkg) {
+        return "com.amazon.ftv.profilepicker".equals(pkg);
+    }
+
+    static boolean targetsPicker(Intent intent) {
+        return intent != null && (protectedPicker(intent.getPackage())
+                || intent.getComponent() != null && protectedPicker(intent.getComponent().getPackageName()));
+    }
+
     /**
      * Whether a third-party launcher may open {@code ai}. Fire TV's internal profile picker and any
      * OEM launcher entry guarded by a permission Aura doesn't hold throw {@link SecurityException}
@@ -313,7 +349,7 @@ final class AppRepo {
      */
     static boolean openable(Context c, PackageManager pm, ActivityInfo ai) {
         if (ai == null || ai.packageName == null) return false;
-        if ("com.amazon.ftv.profilepicker".equals(ai.packageName)) return false;
+        if (protectedPicker(ai.packageName)) return false;
         return TextUtils.isEmpty(ai.permission)
                 || pm.checkPermission(ai.permission, c.getPackageName()) == PackageManager.PERMISSION_GRANTED;
     }
@@ -363,20 +399,20 @@ final class AppRepo {
                 if (a.length() > EAGER_SAVED) {
                     for (String tag : order(Prefs.of(c))) {
                         if (!tag.startsWith("folder:") && present.contains(tag)
-                                && !"com.amazon.ftv.profilepicker".equals(tag) && eager.size() < EAGER_SAVED) {
+                                && !protectedPicker(tag) && eager.size() < EAGER_SAVED) {
                             eager.add(tag);
                         }
                     }
                     for (int i = 0; i < a.length() && eager.size() < EAGER_SAVED; i++) {
                         String p = a.getJSONObject(i).optString("pkg");
-                        if (!"com.amazon.ftv.profilepicker".equals(p)) eager.add(p);
+                        if (!protectedPicker(p)) eager.add(p);
                     }
                 }
                 List<App> out = new ArrayList<>();
                 for (int i = 0; i < a.length(); i++) {
                     JSONObject o = a.getJSONObject(i);
                     String pkg = o.getString("pkg");
-                    if ("com.amazon.ftv.profilepicker".equals(pkg)) continue;
+                    if (protectedPicker(pkg)) continue;
                     // Light mode's banners are too soft for the full mode, and a copy from before Light mode
                     // read its own holds bigger ones than it needs: the real list is read, and kept, instead
                     boolean made = o.optBoolean("light");
@@ -425,7 +461,7 @@ final class AppRepo {
     private static String signature(List<App> list) {
         StringBuilder s = new StringBuilder();
         for (App a : list) {
-            s.append(a.pkg).append('|').append(a.label).append('|').append(a.cls).append('|').append(a.src)
+            s.append(a.pkg).append('|').append(a.label).append('|').append(a.cls).append('|').append(a.src).append('|').append(a.category)
                     .append('|').append(a.hasBanner());
             // Light mode's list says so: a copy made for the other mode is made again (the full mode's is as before)
             if (a.light) s.append("|light");

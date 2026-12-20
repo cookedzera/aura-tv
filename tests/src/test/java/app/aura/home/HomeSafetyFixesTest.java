@@ -126,6 +126,19 @@ public class HomeSafetyFixesTest {
     }
 
     @Test
+    public void aRepairOfItsOwnForgetsNothingLearnedHere() {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(android.Manifest.permission.WRITE_SECURE_SETTINGS);
+        Assert.assertTrue(HomeKeys.set(c, true));
+        Prefs.device(c).edit().putBoolean(HomeKeys.NATIVE_VOLUME, true).commit();
+        HomeKeys.set(c, false, true);
+        HomeKeys.set(c, true, true);
+        Assert.assertTrue("held volume still works as it was found to", Prefs.device(c).getBoolean(HomeKeys.NATIVE_VOLUME, false));
+        Assert.assertTrue(HomeKeys.wanted(c));
+        HomeKeys.set(c, false);
+        Assert.assertFalse("switched off by choice: tried afresh next time", Prefs.device(c).getBoolean(HomeKeys.NATIVE_VOLUME, false));
+    }
+
+    @Test
     public void droppedWithAuraForceStoppedItComesBack() {
         shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(android.Manifest.permission.WRITE_SECURE_SETTINGS);
         Settings.Secure.putString(c.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, "com.example.reader/.Reader");

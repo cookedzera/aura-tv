@@ -84,7 +84,9 @@ final class AmbientStage extends FrameLayout implements Backdrop.Listener {
         @Override
         public void run() {
             if (!running || music != null) return;
-            show(choose(++turn), true);
+            String next = choose(++turn);
+            // the photographs alone by turns (the news is on): no dip to black for the scene already there
+            if (!next.equals(currentKind)) show(next, true);
             main.postDelayed(this, SCENE_MS);
         }
     };
@@ -151,8 +153,9 @@ final class AmbientStage extends FrameLayout implements Backdrop.Listener {
         // 4. Frosted top Scene & Aerial Category switcher HUD bar (hidden until DPAD_UP)
         hasAerialRow = Build.VERSION.SDK_INT >= 24;
         if (hasAerialRow) {
-            sceneKeys = Prefs.SAVERS;
-            sceneNames = Prefs.SAVER_NAMES;
+            // every scene but Off, the last: that one is chosen in Settings, not while it plays
+            sceneKeys = java.util.Arrays.copyOf(Prefs.SAVERS, Prefs.SAVERS.length - 1);
+            sceneNames = java.util.Arrays.copyOf(Prefs.SAVER_NAMES, sceneKeys.length);
         } else {
             sceneKeys = new String[]{"auto", "photos", "sayings"};
             sceneNames = new int[]{R.string.saver_auto, R.string.photographs, R.string.saver_sayings};
@@ -173,7 +176,7 @@ final class AmbientStage extends FrameLayout implements Backdrop.Listener {
         sceneRow.setOrientation(LinearLayout.HORIZONTAL);
         sceneRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView sceneLabel = Ui.caps(c, 7.5f, 0xA6FFFFFF, 0.22f);
-        sceneLabel.setText(c.getString(R.string.scenes_up).toUpperCase(java.util.Locale.getDefault()));
+        sceneLabel.setText(c.getString(R.string.scenes_up));
         sceneLabel.setMinWidth(Ui.dp(62));
         sceneRow.addView(sceneLabel, wrapLinear(0, 0));
 
@@ -197,7 +200,7 @@ final class AmbientStage extends FrameLayout implements Backdrop.Listener {
             kindRow.setOrientation(LinearLayout.HORIZONTAL);
             kindRow.setGravity(Gravity.CENTER_VERTICAL);
             TextView kindLabel = Ui.caps(c, 7.5f, 0xA6FFFFFF, 0.22f);
-            kindLabel.setText(c.getString(R.string.saver_aerials).toUpperCase(java.util.Locale.getDefault()));
+            kindLabel.setText(c.getString(R.string.saver_aerials));
             kindLabel.setMinWidth(Ui.dp(62));
             kindRow.addView(kindLabel, wrapLinear(0, 0));
 
@@ -357,6 +360,8 @@ final class AmbientStage extends FrameLayout implements Backdrop.Listener {
         hintPill.setAlpha(0f);
         hintPill.setVisibility(GONE);
         story.animate().cancel();
+        story.stopNews();
+        story.setNewsAllowed(true);
         veil.animate().cancel();
         veil.setAlpha(0f);
         if (wasRunning && backdrop != null) backdrop.saveLiveState();
@@ -770,6 +775,7 @@ final class AmbientStage extends FrameLayout implements Backdrop.Listener {
         main.removeCallbacks(musicPauseExit);
         bindMusicController(mc);
 
+        story.setNewsAllowed(false);
         final MusicStrip mine = new MusicStrip(c);
         music = mine;
         LayoutParams ml = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -823,10 +829,11 @@ final class AmbientStage extends FrameLayout implements Backdrop.Listener {
 
     private void restoreAfterMusic() {
         if (!running || music != null) return;
+        story.setNewsAllowed(true);
         String wanted = choose(turn);
         if (!wanted.equals(currentKind)) {
             show(wanted, true);
-        }
+        } else if (scene == null) story.startNews();
         main.removeCallbacks(rotate);
         if (Prefs.saver(getContext()).equals("auto")) {
             main.postDelayed(rotate, SCENE_MS);
@@ -843,12 +850,17 @@ final class AmbientStage extends FrameLayout implements Backdrop.Listener {
     private String choose(int n) {
         Context c = getContext();
         String mode = Prefs.saver(c);
+        // started by hand while switched off: the photographs
+        if (mode.equals("off")) return "photos";
         if (!mode.equals("auto")) return mode;
+        // quotes would sit where the news is: with it on, Auto leaves them out
+        boolean news = !LockNews.mode(c).isEmpty();
         if (Prefs.aerialSaver(c, mode)) {
+            if (news) return Compat.mod(n, 2) == 0 ? "photos" : "aerials";
             int t = Compat.mod(n, 3);
             return t == 0 ? "photos" : t == 1 ? "aerials" : "aerial_sayings";
         }
-        return Compat.mod(n, 2) == 0 ? "photos" : "sayings";
+        return news || Compat.mod(n, 2) == 0 ? "photos" : "sayings";
     }
 
     /** Moves to {@code kind}; with {@code fade}, through a soft dip to black. */
@@ -885,6 +897,7 @@ final class AmbientStage extends FrameLayout implements Backdrop.Listener {
                 public void shown(Aerials.Video v) {
                     // photographs rest beneath the video (nothing drawn for nothing)
                     photos = false;
+                    story.overVideo(!photos);
                     if (backdrop != null) backdrop.stop();
                     if (scene == null && story != null) {
                         story.set(getContext().getString(R.string.aerial_by_apple), v.label, "", "", 0, true);
@@ -895,6 +908,7 @@ final class AmbientStage extends FrameLayout implements Backdrop.Listener {
                 @Override
                 public void lost() {
                     photos = true;
+                    story.overVideo(!photos);
                     if (running && backdrop != null) {
                         backdrop.start();
                         Backdrop.Wallpaper w = backdrop.wallpaper();
@@ -915,11 +929,13 @@ final class AmbientStage extends FrameLayout implements Backdrop.Listener {
         // quotes carry their own words and clock: Story steps aside completely so captions never collide
         boolean showStory = scene == null;
         story.setVisibility(showStory ? VISIBLE : GONE);
+        story.overVideo(!photos);
         story.setClockShown(showStory || !scene.ownClock());
         story.setClockAllowed(clockAllowed);
         if (!showStory) {
             story.animate().cancel();
             story.setAlpha(0f);
+            story.stopNews();
         }
         if (running) {
             startScene();
@@ -928,6 +944,7 @@ final class AmbientStage extends FrameLayout implements Backdrop.Listener {
                 Backdrop.Wallpaper w = backdrop != null ? backdrop.wallpaper() : null;
                 if (w != null && photos) story.set(w, false);
                 if (story.getAlpha() < 0.99f) story.reveal(300);
+                else story.startNews();
             }
         }
     }

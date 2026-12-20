@@ -126,10 +126,7 @@ final class TopShelf extends FrameLayout {
                 base = (List<Continue.Item>) hit[1];
             }
         }
-        boolean ytClient = "io.gh.reisxd.tizentube.cobalt".equals(pkg)
-                || "com.liskovsoft.smarttubetv".equals(pkg)
-                || "com.liskovsoft.smarttubetv.beta".equals(pkg)
-                || "com.amazon.firetv.youtube".equals(pkg);
+        boolean ytClient = PlayerApps.isYoutube(pkg) && !"com.google.android.youtube.tv".equals(pkg);
         if (base == null) {
             base = new ArrayList<>();
             Taste.View taste = Taste.view(c);
@@ -141,9 +138,9 @@ final class TopShelf extends FrameLayout {
                 // shows it all the same (Stremio's posters can't always be read); it's painted in the app's colour
                 if (match && base.size() < MAX) {
                     if (ytClient && !pkg.equals(it.pkg) && it.intent != null) {
-                        it.intent = new Intent(it.intent);
-                        it.intent.setComponent(null);
-                        it.intent.setPackage(pkg);
+                        Intent rewritten = Continue.retargetYoutube(c, it.intent, pkg);
+                        if (rewritten == null) continue;
+                        it.intent = rewritten;
                         it.pkg = pkg;
                     }
                     if (it.progress > 0f) it.kicker = "▶  " + Words.get(R.string.continue_watching_caps);
@@ -213,9 +210,19 @@ final class TopShelf extends FrameLayout {
                 // Portrait posters or pictureless video cards keep the framed cover card; 16:9 video art uses the wide right-fade painter.
                 live.nowPlaying = song;
                 live.posterCard = !song && (live.art == null || live.art.getHeight() > live.art.getWidth() * 1.2f);
-                live.intent = launchForMedia(c, pkg, mp);
-                out.add(live);
                 String liveRawKey = Continue.key(mp.title);
+                Intent deepMatch = null;
+                // still open, the app comes back exactly where it was paused: a link would load it anew
+                if (!song && mp.controller == null) {
+                    for (Continue.Item it : base) {
+                        if (it.intent != null && !it.appOnly && liveRawKey.equals(Continue.key(it.title))) {
+                            deepMatch = new Intent(it.intent);
+                            break;
+                        }
+                    }
+                }
+                live.intent = deepMatch != null ? deepMatch : launchForMedia(c, pkg, mp);
+                out.add(live);
                 for (Continue.Item it : base) {
                     if (out.size() >= MAX) break;
                     if (!liveRawKey.equals(Continue.key(it.title)) && !containsTitle(out, it.title)) out.add(it);
@@ -258,6 +265,10 @@ final class TopShelf extends FrameLayout {
         }
         String target = mp != null && mp.pkg != null && !"com.google.android.youtube.tvmusic".equals(shelfPkg)
                 ? mp.pkg : shelfPkg;
+        if (mp != null && mp.controller == null && PlayerApps.isYoutube(target) && Continue.isYoutubeVideoId(mp.mediaId)) {
+            Intent yt = Continue.youtubeVideoIntent(c, target, mp.mediaId);
+            if (yt != null) return yt;
+        }
         android.content.pm.PackageManager pm = c.getPackageManager();
         Intent launch = pm.getLeanbackLaunchIntentForPackage(target);
         if (launch == null) launch = pm.getLaunchIntentForPackage(target);
@@ -386,6 +397,7 @@ final class TopShelf extends FrameLayout {
             if (!wasHiding && getAlpha() == 1f && getTranslationY() == 0f) return;
         } else {
             sig = r.sig;
+            for (Card c : cards) c.release();
             row.removeAllViews();
             cards.clear();
             int n = r.items.size();
@@ -441,6 +453,7 @@ final class TopShelf extends FrameLayout {
                     if (!hiding) return;
                     hiding = false;
                     setVisibility(GONE);
+                    for (Card c : cards) c.release();
                     row.removeAllViews();
                     cards.clear();
                     sig = null;

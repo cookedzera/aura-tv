@@ -23,14 +23,22 @@ import java.io.InputStreamReader;
  *       {@code KeyEventManager}, {@code volume_changed} and {@code vol.Events} lets {@link HomeKeys}
  *       step held volume buttons smoothly and clamp stale background {@code setStreamVolume} bounces
  *       (such as Spotify TV echoing old levels during a ramp).</li>
+ *   <li><b>App, Input and Apps buttons left without Google TV's home</b>: the firmware only asks
+ *       that home screen to act on them, so once it's switched off they do nothing. {@code RtkInput}
+ *       (Realtek's key service) and {@code GlobalKeyReceiver} say so, and Aura acts instead.</li>
  * </ul>
  * Needs {@code READ_LOGS}, granted over ADB at setup. One {@code logcat} process filtered in C++
- * to those four tags only, sleeping between them; stopped with the Home button service.
+ * to those six tags only, sleeping between them; stopped with the Home button service. From
+ * Android 13, where reading the log puts a question on the screen each time, the buttons left
+ * without Google TV's home are read over Aura's own ADB link instead, and only where it's off.
  */
 final class ProfileButton {
     private static final String PICKER = "launcherx/.profile.chooser.ProfileChooserActivity";
+    private static final String REFUSED = "LauncherX cannot handle ";
+    private static final Handler main = new Handler(Looper.getMainLooper());
     private static Process proc;
     private static Thread runner;
+    private static Runnable retry;
     private static long lastAt;
     private static boolean grantTried;
     private static volatile long retryMs = 1000;
@@ -50,25 +58,34 @@ final class ProfileButton {
         if (runner != null) return;
         // from Android 13 every read of the log asks the viewer first, in a system window over
         // whatever's on screen: the profile button and held volume keep to what the TV does there
-        if (android.os.Build.VERSION.SDK_INT >= 33) return;
         final Context c = ctx.getApplicationContext();
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            startOverAdb(c);
+            return;
+        }
         if (!granted(c)) {
-            if (!grantTried && Adb.on(c) && !Prefs.device(c).getBoolean(REVOKED, false)) {
+            if (!grantTried && !Prefs.device(c).getBoolean(REVOKED, false)) {
                 grantTried = true;
                 new SafeThread(() -> {
+                    if (!Adb.on(c)) return;
                     Adb.run(c, "pm grant " + c.getPackageName() + " android.permission.READ_LOGS");
                     if (granted(c) && HomeKeys.live) start(c);
                 }, "grant-logs").start();
             }
             return;
         }
-        final Handler main = new Handler(Looper.getMainLooper());
+        if (retry != null) {
+            main.removeCallbacks(retry);
+            retry = null;
+        }
         Thread t = new SafeThread(() -> {
             final Process p;
             try {
                 // -T 1: from now on only; the tag filter keeps every other line out of this process
-                p = new ProcessBuilder("logcat", "-b", "main", "-b", "events", "-v", "brief", "-T", "1",
-                        "ActivityTaskManager:I", "KeyEventManager:D", "volume_changed:I", "vol.Events:I", "*:S")
+                // "START u..." lines are in the system log, the rest in main and events
+                p = new ProcessBuilder("logcat", "-b", "main", "-b", "system", "-b", "events", "-v", "brief", "-T", "1",
+                        "ActivityTaskManager:I", "KeyEventManager:D", "volume_changed:I", "vol.Events:I",
+                        "RtkInput:D", "GlobalKeyReceiver:E", "*:S")
                         .redirectErrorStream(true).start();
             } catch (Exception e) {
                 synchronized (ProfileButton.class) {
@@ -78,6 +95,7 @@ final class ProfileButton {
             }
             synchronized (ProfileButton.class) {
                 if (runner != Thread.currentThread()) {
+                    closeStreams(p);
                     p.destroy();
                     return;
                 }
@@ -91,6 +109,7 @@ final class ProfileButton {
             } catch (Exception ignored) {
                 // stopped, or the log went away: the button just does what the firmware does
             } finally {
+                closeStreams(p);
                 p.destroy();
             }
             boolean ours;
@@ -114,9 +133,17 @@ final class ProfileButton {
                 }
                 final long wait = retryMs;
                 retryMs = Math.min(retryMs * 2, 30_000);
-                main.postDelayed(() -> {
-                    if (HomeKeys.live && granted(c)) start(c);
-                }, wait);
+                synchronized (ProfileButton.class) {
+                    if (retry != null) main.removeCallbacks(retry);
+                    Runnable r = () -> {
+                        synchronized (ProfileButton.class) {
+                            retry = null;
+                        }
+                        if (HomeKeys.live && granted(c)) start(c);
+                    };
+                    retry = r;
+                    main.postDelayed(r, wait);
+                }
             }
         }, "profile-btn");
         runner = t;
@@ -124,8 +151,86 @@ final class ProfileButton {
         t.start();
     }
 
+    /** Only the lines about buttons left without Google TV's home: held volume stays {@link RawKeys}' here. */
+    static final String OVER_ADB = "logcat -b main -b system -v brief -T 1 ActivityTaskManager:I RtkInput:D GlobalKeyReceiver:E '*:S'";
+    private static final long ADB_WAIT_MS = 5_000, ADB_WAIT_MOST_MS = 5 * 60_000;
+    private static Adb.Link link;
+
+    private static void startOverAdb(Context c) {
+        if (!Adb.on(c)) return;
+        Thread t = new SafeThread(() -> {
+            try {
+                readOverAdb(c);
+            } finally {
+                synchronized (ProfileButton.class) {
+                    if (runner == Thread.currentThread()) runner = null;
+                }
+            }
+        }, "profile-btn-adb");
+        runner = t;
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static synchronized boolean current() {
+        return runner == Thread.currentThread();
+    }
+
+    /** One link after another, each tried a little later than the last: debugging may start long after the TV does. */
+    private static void readOverAdb(Context c) {
+        long wait = ADB_WAIT_MS;
+        while (current() && HomeKeys.live && Adb.on(c) && Safety.googleHomeOff(c)) {
+            final Adb.Link l = Adb.listenLink(c);
+            if (l != null) {
+                synchronized (ProfileButton.class) {
+                    if (runner == Thread.currentThread()) link = l;
+                }
+                final long at = SystemClock.elapsedRealtime();
+                try {
+                    if (current()) l.stream(OVER_ADB, line -> {
+                        parseLine(c, main, line);
+                        return true;
+                    });
+                } catch (java.io.IOException | RuntimeException ignored) {
+                    // closed by stop(), or adbd went away
+                } finally {
+                    l.close();
+                    synchronized (ProfileButton.class) {
+                        if (link == l) link = null;
+                    }
+                }
+                if (SystemClock.elapsedRealtime() - at > 60_000) wait = ADB_WAIT_MS;
+            }
+            if (!current()) return;
+            try {
+                Thread.sleep(wait);
+            } catch (InterruptedException e) {
+                return;
+            }
+            wait = Math.min(wait * 2, ADB_WAIT_MOST_MS);
+        }
+    }
+
     static void parseLine(Context c, Handler main, String line) {
         if (line == null) return;
+        if (line.contains("] ap decide result is ")) {
+            int key = parseKeyCode(line, "[key=");
+            if (!HomeKeys.leftToGoogle(key)) return;
+            boolean up = line.contains("[keyAction=0]"), taken = line.trim().endsWith("is 1");
+            main.post(() -> HomeKeys.onFirmwareKey(key, up, taken));
+            return;
+        }
+        int refused = line.indexOf(REFUSED);
+        if (refused >= 0) {
+            String pkg = line.substring(refused + REFUSED.length()).trim();
+            main.post(() -> HomeKeys.onRefusedApp(pkg));
+            return;
+        }
+        // the firmware opened something for the button itself (the Apps button asks a home by name:
+        // anyone's but Aura's opens nothing while Aura is in front)
+        if (line.contains("START u") && (!line.contains("android.intent.action.ALL_APPS") || line.contains("pkg=" + c.getPackageName()))) {
+            main.post(HomeKeys::onFirmwareStart);
+        }
         if (line.contains("START u") && line.contains(PICKER)) {
             long now = SystemClock.uptimeMillis();
             // one press can try twice (Google TV re-asks for the account): one picker
@@ -189,13 +294,30 @@ final class ProfileButton {
         }
     }
 
+    private static void closeStreams(Process p) {
+        if (p == null) return;
+        try { p.getOutputStream().close(); } catch (Exception ignored) { }
+        try { p.getErrorStream().close(); } catch (Exception ignored) { }
+    }
+
     static synchronized void stop() {
+        if (retry != null) {
+            main.removeCallbacks(retry);
+            retry = null;
+        }
         Thread t = runner;
         runner = null;
         Process p = proc;
         proc = null;
+        final Adb.Link l = link;
+        link = null;
+        // closing a TLS link writes to the network: never on the main thread
+        if (l != null) new SafeThread(l::close, "profile-btn-close").start();
         quickFails = 0;
-        if (p != null) p.destroy();
+        if (p != null) {
+            closeStreams(p);
+            p.destroy();
+        }
         if (t != null) t.interrupt();
     }
 

@@ -683,7 +683,7 @@ final class Gallery {
         List<JSONObject> out = new ArrayList<>();
         String[] cats = {"landscapes", "mountains", "lakes", "forests", "coasts"};
         // a random day since 2008: Commons orders a category by when each picture joined it
-        long from = 1_199_145_600_000L + (long) (RND.nextDouble() * (System.currentTimeMillis() - 1_199_145_600_000L));
+        long from = 1_199_145_600_000L + (long) (RND.nextDouble() * Math.max(0L, System.currentTimeMillis() - 1_199_145_600_000L));
         String start = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.ROOT).format(new java.util.Date(from));
         int reqW = is4k(c) ? W_4K : Perf.light(c) ? W : W_HD_KB;
         byte[] body = get("https://commons.wikimedia.org/w/api.php?action=query&format=json&prop=imageinfo"
@@ -1515,12 +1515,12 @@ final class Gallery {
         o.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(data, 0, data.length, o);
         if (o.outWidth <= 0) return null;
-        // a small TV (light mode) works in 16-bit colour here, half the memory while an app may be
-        // playing behind, and keeps each photograph at its own screen's size (never above 1080p);
-        // the home screen shows the photograph in 16-bit on such a TV anyway
-        boolean thrifty = Perf.light(c);
+        // a small TV (light mode, or about 2 GB and less) works in 16-bit colour here, half the memory
+        // while an app may be playing behind: home shows the photograph in 16-bit there anyway. In
+        // light mode each is kept at its own screen's size too (never above 1080p)
+        boolean light = Perf.light(c), thrifty = DailyJob.small(c);
         int fw = W, fh = H;
-        if (thrifty) {
+        if (light) {
             android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
             fw = Math.max(1, Math.min(W, Math.max(dm.widthPixels, dm.heightPixels)));
             fh = Math.max(1, Math.min(H, Math.min(dm.widthPixels, dm.heightPixels)));

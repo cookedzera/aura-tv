@@ -56,6 +56,15 @@ final class Perf {
         return t;
     }
 
+    /** 1 to 1.5 GB in all, where what other apps hold in memory is felt in everything. */
+    static boolean shortOfMemory(Context c) {
+        ActivityManager am = Compat.svc(c, ActivityManager.class);
+        if (am == null) return false;
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        am.getMemoryInfo(mi);
+        return mi.totalMem > 0 && mi.totalMem < (1600L << 20);
+    }
+
     private static boolean readTightRam(Context c) {
         ActivityManager am = Compat.svc(c, ActivityManager.class);
         if (am == null) return false;

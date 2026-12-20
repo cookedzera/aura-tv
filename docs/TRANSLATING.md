@@ -3,7 +3,7 @@
 Aura shows every word in the TV's own language: change the language in Android's settings and
 the home screen is built again in it. A language Aura doesn't have yet falls back to English.
 
-Today Aura speaks **English**, **German**, **Spanish**, **Portuguese** and **Turkish**. Corrections and new
+Aura includes English, German, Spanish, Brazilian Portuguese, Turkish, French, Italian, Hindi and Thai. Corrections and new
 languages are very welcome. You don't need Android Studio or to know Java, only a text editor
 and a GitHub account.
 
@@ -16,6 +16,12 @@ and a GitHub account.
 | `launcher/src/main/res/values-es/strings.xml` | Spanish |
 | `launcher/src/main/res/values-pt/strings.xml` | Portuguese (written as in Brazil) |
 | `launcher/src/main/res/values-tr/strings.xml` | Turkish |
+| `launcher/src/main/res/values-fr/strings.xml` | French |
+| `launcher/src/main/res/values-it/strings.xml` | Italian |
+| `launcher/src/main/res/values-hi/strings.xml` | Hindi |
+| `launcher/src/main/res/values-th/strings.xml` | Thai |
+
+Include the other string files in each folder, including `home_actions.xml` for Home, OK and My Shows.
 
 Each line is one piece of text, with a name that stays in English and the words you translate:
 

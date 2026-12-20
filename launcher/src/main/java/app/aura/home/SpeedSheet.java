@@ -62,7 +62,7 @@ final class SpeedSheet extends FrameLayout {
         col.addView(badge, new LinearLayout.LayoutParams(Ui.dp(52), Ui.dp(52)));
 
         TextView kicker = Ui.caps(c, 7.5f, 0xFFFFC46B, 0.26f);
-        kicker.setText(c.getString(R.string.light_mode).toUpperCase(java.util.Locale.getDefault()));
+        kicker.setText(c.getString(R.string.light_mode));
         LinearLayout.LayoutParams kl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         kl.topMargin = Ui.dp(16);
         col.addView(kicker, kl);
@@ -192,6 +192,11 @@ final class SpeedSheet extends FrameLayout {
         if (code == KeyEvent.KEYCODE_DPAD_LEFT) first.requestFocus();
         else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) second.requestFocus();
         return !Pad.isConfirm(code);
+    }
+
+    /** Home, or something else taking the screen: it goes, changing nothing. */
+    void dismiss() {
+        choose(false);
     }
 
     private void choose(boolean doIt) {

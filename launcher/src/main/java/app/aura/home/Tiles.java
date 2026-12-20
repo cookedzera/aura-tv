@@ -113,38 +113,36 @@ final class Tiles {
     static Painter forStyle(AppRepo.App a, String style) {
         if (a.art != null) return picture(a.art);
         if (style.equals("tvos")) return tvos(a);
-        return style.equals("glass") ? glass(a) : style.equals("vivid") ? vivid(a) : style.equals("midnight") ? midnight(a) : app(a);
+        if (style.equals("aurora")) return AuroraTiles.forApp(a);
+        return style.equals("glass") ? glass(a) : app(a);
+    }
+
+    static Painter forStyle(AppRepo.App a, String style, int span) {
+        if (a.art != null) return picture(a.art);
+        if ("aurora".equals(style)) return AuroraTiles.forApp(a, span);
+        if ("glass".equals(style)) return new AppLogo(a, span, false, true);
+        if ("tvos".equals(style)) return tvos(a);
+        return app(a, span);
     }
 
     static Painter app(AppRepo.App a) {
+        return app(a, HomeGrid.SMALL);
+    }
+
+    private static Painter app(AppRepo.App a, int span) {
         return (c, w, h) -> {
             Drawable b = a.banner();
             if (b != null) banner(c, b, w, h);
-            else icon(c, a.icon(), a.color, w, h);
+            else icon(c, a, span, w, h);
         };
     }
 
-    /** The "All apps" card: warm charcoal, a fine grid glyph and the app count in tracked capitals. */
-    static Painter index(Context ctx, int count) {
-        return (c, w, h) -> {
-            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
-            p.setShader(new LinearGradient(0, 0, w, h, 0xFF34302B, 0xFF151412, Shader.TileMode.CLAMP));
-            c.drawRect(0, 0, w, h, p);
-            p.setShader(new RadialGradient(w * 0.25f, -h * 0.3f, w, 0x26FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
-            c.drawRect(0, 0, w, h, p);
-            Drawable d = ctx.getDrawable(R.drawable.ic_apps).mutate();
-            d.setTint(0xF2FFFFFF);
-            int s = Math.round(h * 0.30f), cy = Math.round(h * 0.40f);
-            d.setBounds((w - s) / 2, cy - s / 2, (w + s) / 2, cy + s / 2);
-            d.draw(c);
-            Paint t = new Paint(Paint.ANTI_ALIAS_FLAG);
-            t.setTypeface(Ui.semibold);
-            t.setTextSize(h * 0.105f);
-            t.setLetterSpacing(0.28f);
-            t.setColor(0xB3FFFFFF);
-            t.setTextAlign(Paint.Align.CENTER);
-            c.drawText(Words.count(R.plurals.n_apps_caps, count), w / 2f, h * 0.80f, t);
-        };
+    /** An app's own colour down a card, for white words and a white mark: a pale one is brought down first. */
+    static Shader brand(int color, int h) {
+        int full = color | 0xFF000000;
+        float light = (0.299f * (full >> 16 & 255) + 0.587f * (full >> 8 & 255) + 0.114f * (full & 255)) / 255f;
+        int base = Ui.mix(full, 0xFF000000, Ui.clamp((light - 0.5f) * 1.3f, 0f, 0.55f));
+        return new LinearGradient(0, 0, 0, h, base, Ui.mix(base, 0xFF000000, 0.28f), Shader.TileMode.CLAMP);
     }
 
     /**
@@ -156,10 +154,6 @@ final class Tiles {
         return branded != null ? branded : (c, w, h) -> mark(c, a, w, h, Build.VERSION.SDK_INT >= 33);
     }
 
-    /**
-     * Vivid: the app's own colour as a rich, saturated gradient, lit from the top left, with its
-     * white mark on it, the way app icons look on iOS. Opaque, painted once: as cheap as a tile gets.
-     */
     /**
      * Apple TV (tvOS): each app keeps its own original banner, finished with tvOS's top-lit
      * dimensional gloss; an app with only an icon is made a banner of its own ({@link #badge}).
@@ -239,24 +233,6 @@ final class Tiles {
     }
 
 
-    static Painter vivid(AppRepo.App a) {
-        return (c, w, h) -> {
-            int base = saturate(a.color, 1.25f, 0.62f);
-            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
-            p.setShader(new LinearGradient(0, 0, w * 0.7f, h, Ui.mix(base, 0xFFFFFFFF, 0.10f), Ui.mix(base, 0xFF000000, 0.45f),
-                    Shader.TileMode.CLAMP));
-            c.drawRect(0, 0, w, h, p);
-            // a soft light from above, like a lamp on a glossy surface
-            p.setShader(new RadialGradient(w * 0.3f, -h * 0.35f, w * 0.85f, 0x3DFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
-            c.drawRect(0, 0, w, h, p);
-            mark(c, a, w, h);
-        };
-    }
-
-    /**
-     * Midnight: near-black, with a faint glow of the app's colour rising from below and its white
-     * mark. Calm in a dark room, and kind to OLED screens.
-     */
     /**
      * A switcher card for an app whose screen can't be pictured (a protected video plays full
      * screen): what's on it instead, laid out as the paused player would show it. The episode's
@@ -323,18 +299,6 @@ final class Tiles {
             d.setBounds(Math.round(l), Math.round(t), Math.round(l) + s, Math.round(t) + s);
             d.draw(c);
             c.restore();
-        };
-    }
-
-    static Painter midnight(AppRepo.App a) {
-        return (c, w, h) -> {
-            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
-            p.setShader(new LinearGradient(0, 0, 0, h, 0xFF15181E, 0xFF07080B, Shader.TileMode.CLAMP));
-            c.drawRect(0, 0, w, h, p);
-            int glow = saturate(a.color, 1.2f, 0.7f);
-            p.setShader(new RadialGradient(w * 0.5f, h * 1.25f, w * 0.75f, Ui.withAlpha(glow, 0x70), Ui.withAlpha(glow, 0), Shader.TileMode.CLAMP));
-            c.drawRect(0, 0, w, h, p);
-            mark(c, a, w, h);
         };
     }
 
@@ -412,9 +376,10 @@ final class Tiles {
         mark(c, a, w, h, false);
     }
 
-    private static void mark(Canvas c, AppRepo.App a, int w, int h, boolean adaptive) {
+    /** True when a mark was drawn or is queued on the existing logo worker. */
+    static boolean mark(Canvas c, AppRepo.App a, int w, int h, boolean adaptive) {
         // a pane not laid out yet (or hidden, as the widgets are in the tvOS style) has nothing to draw into
-        if (w <= 0 || h <= 0) return;
+        if (w <= 0 || h <= 0) return false;
         // lifted at a modest size whatever the pane's, and scaled up to fit it
         int lw = Math.min(w, MARK_PX), lh = Math.max(1, Math.round(h * lw / (float) w));
         float k = w / (float) lw;
@@ -437,7 +402,7 @@ final class Tiles {
             if (then != null) {
                 WAITING.remove();
                 liftLater(key, a, lw, lh, adaptive, then);
-                return;
+                return true;
             }
             logo = lifted(a, lw, lh, adaptive, mayReload);
             synchronized (LOGOS) {
@@ -455,7 +420,7 @@ final class Tiles {
                 c.drawBitmap(logo, (lw - logo.getWidth()) / 2f, (lh - logo.getHeight()) / 2f, new Paint(Paint.FILTER_BITMAP_FLAG));
             }
             c.restore();
-            return;
+            return true;
         }
         Drawable ic = a.icon();
         if (ic != null) {
@@ -475,7 +440,9 @@ final class Tiles {
             c.drawRoundRect(x, y, x + s, y + s, s * 0.24f, s * 0.24f, p);
             p.setShader(null);
             ib.recycle();
+            return true;
         }
+        return false;
     }
 
     /** Lifts {@code key}'s logo on {@link #LIFTER}, once however many wait on it. Main thread. */
@@ -519,8 +486,16 @@ final class Tiles {
                 // A broken package drawable can still have a usable banner.
             }
         }
+        // A square slot accompanies a typeset name. Prefer its icon rather than cropping a TV banner.
+        if (w == h) {
+            Drawable icon = a.icon();
+            if (icon != null) {
+                Bitmap glyph = liftIcon(icon, h);
+                return glyph != null ? withShadow(glyph) : null;
+            }
+        }
         Drawable banner = a.banner();
-        Bitmap lifted = banner != null ? lift(banner, w, h) : null;
+        Bitmap lifted = banner != null ? lift(banner, w, w == h ? Math.round(w * 9 / 16f) : h) : null;
         if (lifted == null) {
             Drawable icon = a.icon();
             if (icon != null) lifted = liftIcon(icon, h);
@@ -548,12 +523,43 @@ final class Tiles {
                 try {
                     copy.setBounds(0, 0, size, size);
                     copy.draw(canvas);
+                    // some apps draw theirs tiny in a wide margin: bring it up to the size of the rest
+                    Rect ink = ink(mark);
+                    if (ink != null) {
+                        float grow = Math.min(2.6f, size * 0.66f / Math.max(ink.width(), ink.height()));
+                        if (grow > 1.08f) {
+                            mark.eraseColor(0);
+                            // magnified, not given larger bounds: layers with fixed insets don't grow with theirs
+                            canvas.save();
+                            canvas.translate(size / 2f - ink.exactCenterX() * grow, size / 2f - ink.exactCenterY() * grow);
+                            canvas.scale(grow, grow);
+                            copy.draw(canvas);
+                            canvas.restore();
+                        }
+                    }
                 } finally {
                     copy.setBounds(bounds);
                 }
             }
             canvas.drawColor(0xFF000000 | MARK, PorterDuff.Mode.SRC_IN);
             return mark;
+        }
+
+        /** Where the mark has been drawn, or null if nowhere. */
+        private static Rect ink(Bitmap mark) {
+            int w = mark.getWidth(), h = mark.getHeight();
+            int[] px = new int[w * h];
+            mark.getPixels(px, 0, w, 0, 0, w, h);
+            int l = w, t = h, r = -1, b = -1;
+            for (int i = 0; i < px.length; i++) {
+                if (px[i] >>> 24 < 24) continue;
+                int x = i % w, y = i / w;
+                l = Math.min(l, x);
+                r = Math.max(r, x);
+                t = Math.min(t, y);
+                b = y;
+            }
+            return r < 0 ? null : new Rect(l, t, r + 1, b + 1);
         }
 
         private static Drawable monochromeLayer(Drawable icon) {
@@ -600,7 +606,7 @@ final class Tiles {
     private static Bitmap lift(Drawable d, int w, int h) {
         if (w < 16 || h < 16) return null;
         Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        banner(new Canvas(b), d, w, h);
+        banner(new Canvas(b), d, w, h, false);
         int[] px = new int[w * h];
         b.getPixels(px, 0, w, 0, 0, w, h);
         // a flat or graded ground changes slowly from one border pixel to the next; a photograph doesn't
@@ -918,11 +924,34 @@ final class Tiles {
     }
 
     private static void banner(Canvas c, Drawable d, int w, int h) {
+        banner(c, d, w, h, true);
+    }
+
+    private static void banner(Canvas c, Drawable d, int w, int h, boolean preserve) {
         c.drawColor(0xFF1E1C1A);
         Drawable copy = d.getConstantState() != null ? d.getConstantState().newDrawable().mutate() : d;
         int iw = copy.getIntrinsicWidth(), ih = copy.getIntrinsicHeight();
         if (iw > 0 && ih > 0) {
-            float s = Math.max(w / (float) iw, h / (float) ih);
+            // Preserve the entire native TV banner on non-standard grid spans. Extend just
+            // its edge colours into the side gutters rather than zooming through the lettering.
+            float sx = w / (float) iw, sy = h / (float) ih;
+            boolean fit = preserve && Math.max(sx, sy) > Math.min(sx, sy) * 1.13f;
+            if (fit && copy instanceof BitmapDrawable) {
+                Bitmap b = ((BitmapDrawable) copy).getBitmap();
+                if (b != null && !b.isRecycled()) {
+                    float scale = Math.min(w / (float) b.getWidth(), h / (float) b.getHeight());
+                    BitmapShader shader = new BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+                    Matrix m = new Matrix();
+                    m.setScale(scale, scale);
+                    m.postTranslate((w - b.getWidth() * scale) / 2f, (h - b.getHeight() * scale) / 2f);
+                    shader.setLocalMatrix(m);
+                    Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+                    paint.setShader(shader);
+                    c.drawRect(0, 0, w, h, paint);
+                    return;
+                }
+            }
+            float s = fit ? Math.min(sx, sy) : Math.max(sx, sy);
             int dw = Math.round(iw * s), dh = Math.round(ih * s);
             copy.setBounds((w - dw) / 2, (h - dh) / 2, (w - dw) / 2 + dw, (h - dh) / 2 + dh);
         } else {
@@ -931,15 +960,17 @@ final class Tiles {
         copy.draw(c);
     }
 
-    private static void icon(Canvas c, Drawable icon, int color, int w, int h) {
+    private static void icon(Canvas c, AppRepo.App app, int span, int w, int h) {
+        int color = app.color;
+        Drawable icon = app.icon();
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
         p.setShader(new LinearGradient(0, 0, w * 0.6f, h, Ui.mix(color, 0xFF000000, 0.35f), Ui.mix(color, 0xFF000000, 0.8f),
                 Shader.TileMode.CLAMP));
         c.drawRect(0, 0, w, h, p);
-        if (icon == null) return;
-        Drawable copy = icon.getConstantState() != null ? icon.getConstantState().newDrawable().mutate() : icon;
-        int s = Math.round(h * 0.58f);
-        copy.setBounds((w - s) / 2, (h - s) / 2, (w + s) / 2, (h + s) / 2);
-        copy.draw(c);
+        if (span != HomeGrid.SMALL || icon == null) {
+            new AppLogo(app, span, icon).paint(c, w, h);
+        } else {
+            AppLogo.drawIcon(c, icon, w, h);
+        }
     }
 }

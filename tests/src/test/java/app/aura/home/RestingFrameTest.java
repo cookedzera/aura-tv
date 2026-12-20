@@ -177,7 +177,16 @@ public class RestingFrameTest {
     }
 
     @Test
-    public void highDriftRestsTenMinutesAfterTheLastKey() throws Exception {
+    public void weakTvCanKeepHighQualityWithoutIdleMotion() {
+        Assert.assertTrue(Backdrop.restDrift(true, false, 3500, false));
+        Assert.assertTrue(Backdrop.restDrift(true, false, 10, true));
+        Assert.assertFalse(Backdrop.restDrift(true, true, 60000, false));
+        Assert.assertFalse(Backdrop.restDrift(false, false, 11999, false));
+        Assert.assertTrue(Backdrop.restDrift(false, false, 12000, false));
+    }
+
+    @Test
+    public void highDriftRestsAfterTheLastKey() throws Exception {
         Activity act = Robolectric.buildActivity(Activity.class).setup().get();
         boolean was = Backdrop.calm;
         Backdrop.calm = false;
@@ -187,9 +196,12 @@ public class RestingFrameTest {
             b.keyed(SystemClock.uptimeMillis());
             b.doFrame(0);
             Assert.assertFalse("it drifts while home is in use", still(b));
-            ShadowSystemClock.advanceBy(Duration.ofMinutes(10).plusSeconds(1));
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(13));
             b.doFrame(0);
-            Assert.assertTrue("it rests ten minutes after the last key", still(b));
+            Assert.assertTrue("it rests after the last key", still(b));
+            b.setPhotoMode(true, true);
+            b.doFrame(0);
+            Assert.assertEquals("automatic photo mode respects GPU limits", Perf.lowEnd(act), still(b));
             b.setPhotoMode(true);
             b.doFrame(0);
             Assert.assertFalse("photo mode keeps it drifting", still(b));

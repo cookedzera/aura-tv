@@ -31,7 +31,7 @@ import java.util.TimeZone;
  * changes, stays a while, and goes, leaving the picture alone. No capitals, no bold, no bars:
  * a soft fade in each of those two corners keeps the type legible over bright skies.
  */
-final class Story extends FrameLayout implements Backdrop.Tick {
+final class Story extends FrameLayout {
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     /** How long a caption stays before it leaves the picture to itself. */
     private static final long CAPTION_MS = 30_000;
@@ -39,6 +39,9 @@ final class Story extends FrameLayout implements Backdrop.Tick {
     private static final java.util.concurrent.ExecutorService LOGO_IO =
             Compat.background("story-logo", android.os.Process.THREAD_PRIORITY_BACKGROUND);
     private final LinearLayout clock, caption;
+    private final LockNews news;
+    /** Music's bar has the news' corner while it plays. */
+    private boolean newsAllowed = true;
     private final TextView time, date, title, about, credit;
     /** A film's own title logo, standing where its name would be. */
     private final ImageView logo;
@@ -57,11 +60,13 @@ final class Story extends FrameLayout implements Backdrop.Tick {
 
     Story(Context c, Backdrop b) {
         super(c);
-        b.addTick(this);
         // a soft fade in the two corners that carry type, the GPU's to paint, instead of shadows on
         // every glyph or a band across the whole picture
         addView(corner(c, 1f, 0f), new LayoutParams(Ui.dp(620), Ui.dp(240), Gravity.TOP | Gravity.END));
         addView(corner(c, 1f, 1f), new LayoutParams(Ui.dp(720), Ui.dp(260), Gravity.BOTTOM | Gravity.END));
+
+        news = new LockNews(c, b);
+        addView(news, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         clock = new LinearLayout(c);
         clock.setOrientation(LinearLayout.VERTICAL);
@@ -169,6 +174,33 @@ final class Story extends FrameLayout implements Backdrop.Tick {
     void setClockAllowed(boolean on) {
         clockAllowed = on;
         syncClockVisibility();
+    }
+
+    /** The latest news, bottom left, where it's switched on ({@link LockNews}); the caption then keeps to its own side. */
+    void startNews() {
+        boolean on = newsAllowed && news.start();
+        if (!newsAllowed) news.stop();
+        // news or a song's bar in the left corner: the caption keeps to the right
+        boolean tight = on || !newsAllowed;
+        title.setMaxWidth(Ui.dp(tight ? 330 : 420));
+        about.setMaxWidth(Ui.dp(tight ? 330 : 460));
+        about.setMaxLines(tight ? 1 : 3);
+        credit.setMaxWidth(Ui.dp(tight ? 330 : 400));
+    }
+
+    /** A film plays where the photographs were. */
+    void overVideo(boolean on) {
+        news.overVideo(on);
+    }
+
+    void stopNews() {
+        news.stop();
+    }
+
+    void setNewsAllowed(boolean on) {
+        if (newsAllowed == on) return;
+        newsAllowed = on;
+        if (!on) startNews();
     }
 
     private void syncFormats(Locale loc, TimeZone tz) {
@@ -396,17 +428,22 @@ final class Story extends FrameLayout implements Backdrop.Tick {
         }
     }
 
+    private boolean quick() {
+        return Ui.light || Ui.reduceMotion || Perf.lowEnd(getContext());
+    }
+
     /** The caption rises a few dp as it appears; a little later, it goes. */
     private void rise() {
         drift(false);
         caption.setTranslationY(Ui.dp(10));
-        caption.animate().alpha(1f).translationY(0f).setDuration(1400).setStartDelay(200).setInterpolator(Ui.EMPHASIZED)
+        caption.animate().alpha(1f).translationY(0f).setDuration(quick() ? 160 : 1400).setStartDelay(quick() ? 0 : 200).setInterpolator(Ui.EMPHASIZED)
                 .withEndAction(null).start();
         postDelayed(quiet, CAPTION_MS);
     }
 
     private void quiet() {
-        caption.animate().alpha(0f).translationY(0f).setDuration(2200).setStartDelay(0).setInterpolator(Ui.SOFT).start();
+        if (caption.getAlpha() == 0f) return;
+        caption.animate().alpha(0f).translationY(0f).setDuration(quick() ? 160 : 2200).setStartDelay(0).setInterpolator(Ui.SOFT).start();
     }
 
     /** Moves both blocks a few dp so no edge of the type sits on the same pixels for long. */
@@ -416,7 +453,7 @@ final class Story extends FrameLayout implements Backdrop.Tick {
         driftY = y;
         // (the caption comes in with a new photograph and has gone again long before a glide: it's just put there)
         caption.setTranslationX(-rnd.nextInt(Ui.dp(24)));
-        if (glide && !Ui.reduceMotion) {
+        if (glide && !quick()) {
             clock.animate().translationX(x).translationY(y).setStartDelay(0).setDuration(2400).setInterpolator(Ui.SOFT).start();
         } else {
             clock.animate().cancel();
@@ -449,9 +486,21 @@ final class Story extends FrameLayout implements Backdrop.Tick {
         caption.animate().cancel();
         if (getVisibility() != VISIBLE) setVisibility(VISIBLE);
         setAlpha(1f);
+        startNews();
         applyPendingIfNeeded();
         removeCallbacks(quiet);
         postDelayed(quiet, CAPTION_MS);
+        // One short crossfade with Home on weak TVs. Avoid two more independent animations
+        // at full refresh rate, while retaining caption timing and OLED clock repositioning.
+        if (quick()) {
+            clock.setAlpha(1f);
+            clock.setTranslationY(driftY);
+            caption.setTranslationY(0f);
+            if (title.getText().length() > 0) caption.setAlpha(1f);
+            setAlpha(0f);
+            animate().alpha(1f).setStartDelay(0).setDuration(Ui.reduceMotion ? 0 : 160).start();
+            return;
+        }
         if (clock.getVisibility() == VISIBLE) {
             float rise = Ui.reduceMotion ? 0f : Ui.dp(12);
             clock.setAlpha(0f);
@@ -474,6 +523,7 @@ final class Story extends FrameLayout implements Backdrop.Tick {
         animate().alpha(0f).setStartDelay(0).setDuration(ms).setInterpolator(Ui.SOFT)
                 .withEndAction(() -> {
                     if (getAlpha() == 0f) {
+                        news.stop();
                         if (Ui.light) setVisibility(INVISIBLE);
                         if (!pendingLogo.isEmpty()) logoDeferred = true;
                         logoGen++;
@@ -491,10 +541,5 @@ final class Story extends FrameLayout implements Backdrop.Tick {
         logoGen++;
         setLogoBitmap(null);
         super.onDetachedFromWindow();
-    }
-
-    /** No progress bar any more: the picture's time on screen needs no ruler. */
-    @Override
-    public void onTick(long now) {
     }
 }

@@ -43,14 +43,14 @@ final class HomeCover {
 
     private HomeCover() { }
 
-    /** Only where Android holds Aura back after Home. */
-    static boolean needed() {
-        return Build.VERSION.SDK_INT <= 28;
+    /** Where Android holds Aura back after Home, and on every Fire TV: Amazon's home shows for a moment on Fire OS 8 too. */
+    static boolean needed(Context c) {
+        return Build.VERSION.SDK_INT <= 28 || Trouble.fireTv(c);
     }
 
     /** From the Home button service, as it asks for Aura's home. Main thread. */
     static void show(AccessibilityService s) {
-        if (!needed() || shown != null) return;
+        if (!needed(s) || shown != null) return;
         // one still fading from the last Home press goes at once: never two covers on screen
         dropFading();
         WindowManager wm = (WindowManager) s.getSystemService(Context.WINDOW_SERVICE);
@@ -130,7 +130,8 @@ final class HomeCover {
             setFocusableInTouchMode(true);
             time.setColor(0xE6FFFFFF);
             time.setTextAlign(Paint.Align.CENTER);
-            time.setTypeface(Ui.thin != null ? Ui.thin : Typeface.create("sans-serif-light", Typeface.NORMAL));
+            Typeface thin = Ui.thin(c);
+            time.setTypeface(thin != null ? thin : Typeface.create("sans-serif-light", Typeface.NORMAL));
             time.setLetterSpacing(-0.035f);
             time.setFontFeatureSettings("tnum");
             time.setShadowLayer(12f, 0f, 2f, 0x66000000);

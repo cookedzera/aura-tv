@@ -6,6 +6,7 @@ import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
@@ -24,18 +25,26 @@ import java.net.URLEncoder;
 import java.util.List;
 import java.util.Scanner;
 
-/**
- * Aura's settings on the same frosted veil as Control Center: the title set large on the left, a
- * list of choices on the right where OK cycles each value. Hidden apps open as a second page in
- * the same list; Back steps out of it, then closes.
- */
-final class SettingsPanel {
+import app.aura.home.SettingsRail.Group;
+
+/** Browse a task on the left, then its controls on the right. Detail pages retain their own Back path. */
+final class SettingsPanel implements SettingsRail.Host {
     interface Host {
         Backdrop backdrop();
 
         List<AppRepo.App> apps();
 
+        default List<String[]> inputs() { return java.util.Collections.emptyList(); }
+
         void applied(String what);
+
+        default void layoutChanged(HomeArrangement.Undo change) {}
+
+        /** What's new in this version, as it's shown after an update. */
+        default void whatsNew() {}
+
+        /** Settings give way to the page every widget is added from. */
+        default void openGallery() {}
 
         /** Light mode about to go off on a small TV: a word of warning first; {@code turnOff} if they go ahead. */
         void warnLightOff(Runnable turnOff);
@@ -60,20 +69,26 @@ final class SettingsPanel {
     }
 
     final FrameLayout panel;
-    final GlassFrame veil;
+    GlassFrame veil;
     private final Activity act;
     /** The request code for the beat glow's sound permission, answered in HomeActivity. */
     static final int BEAT_ASK = 42;
     private static final Object SECTION_TAG = new Object();
     private final Host host;
-    private final LinearLayout head, right, rows;
-    private final ScrollView scroll;
-    private final ScrollRail rail;
-    private final TextView kicker, title, note, help;
-    private final View helpRule;
-    private final SettingsStylePreview stylePreview;
-    private final int headWidth;
-    private final EditText city;
+    private LinearLayout head, right, rows;
+    private ScrollView scroll;
+    private ScrollRail rail;
+    private TextView kicker, title, note, help, heading;
+    private float helpSize;
+    private View helpRule;
+    private SettingsStylePreview stylePreview;
+    private SettingsRail categories;
+    private Group group = Group.HOME;
+    private final String[] lastOption = new String[Group.values().length];
+    private int tileDraft = -1;
+    private String previewOwner;
+    private int headWidth;
+    private EditText city;
     /** The page on show: "" for the main list, else "apps", "widgets", "wallpaper", "drop" or "updates". */
     private String page = "";
     private boolean confirmClear;
@@ -142,27 +157,24 @@ final class SettingsPanel {
             }
         };
         panel.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-        veil = new GlassFrame(a, h.backdrop(), 0, 0.60f);
-        veil.saturation = 0.38f;
+        panel.setVisibility(View.GONE);
+    }
+
+    private void buildContent(Activity a, Host h) {
+        veil = new GlassFrame(a, h.backdrop(), 0, 0.74f);
+        veil.saturation = .55f;
+        veil.addView(new AuraVista(a, false));
         veil.edgeLight = false;
         veil.setFocusable(false);
         panel.addView(veil, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        boolean compact = Ui.isCompact();
-        final int leftMarginDp, headWidthDp, rightWidthDp, rightMarginDp;
-        if (compact) {
-            int avail = Ui.clampW(Ui.screenWdp);
-            int gap = 16;
-            headWidthDp = Math.max(150, Math.min(220, (avail - gap) * 38 / 100));
-            rightWidthDp = Math.max(200, Math.min(424, avail - headWidthDp - gap));
-            leftMarginDp = 16;
-            rightMarginDp = 16;
-        } else {
-            leftMarginDp = 112;
-            headWidthDp = 300;
-            rightWidthDp = 424;
-            rightMarginDp = 78;
-        }
+        int safeW = Ui.screenWdp - Ui.insetLeft - Ui.insetRight;
+        int width = Math.min(960, safeW - (Ui.isCompact() ? 32 : Math.round(.12f * safeW)));
+        int gap = Ui.isCompact() ? 12 : 32;
+        int headWidthDp = (width - gap) / 3;
+        int rightWidthDp = width - gap - headWidthDp;
+        int leftMarginDp = Ui.insetLeft + (safeW - width) / 2;
+        int rightMarginDp = Ui.insetRight + (safeW - width) / 2;
         headWidth = Ui.dp(headWidthDp);
         int textMaxW = Math.max(Ui.dp(130), headWidth - Ui.dp(20));
 
@@ -173,7 +185,17 @@ final class SettingsPanel {
             }
         };
         head.setOrientation(LinearLayout.VERTICAL);
-        // the large icon over the title: the row in focus on the main page, the page's own beyond it
+        // Detail pages use the category column for the breadcrumb and description.
+        head.setGravity(Gravity.TOP);
+        LinearLayout mast = new LinearLayout(a);
+        mast.setGravity(Gravity.CENTER_VERTICAL);
+        mast.addView(new Horizon.Mark(a), Ui.dp(36), Ui.dp(36));
+        TextView brand = Ui.text(a, 30, Ui.semibold, Ui.IVORY);
+        brand.setText(R.string.settings);
+        brand.setPadding(Ui.dp(12), 0, 0, 0);
+        Ui.shrinkToWidth(brand, 18);
+        mast.addView(brand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        head.addView(mast, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(48)));
         hero = new FrameLayout(a);
         heroBg = new android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0, 0});
         heroBg.setCornerRadius(Ui.dpf(13));
@@ -182,19 +204,20 @@ final class SettingsPanel {
         heroGlyph.setColorFilter(0xFFFFFFFF);
         hero.addView(heroGlyph, new FrameLayout.LayoutParams(Ui.dp(25), Ui.dp(25), Gravity.CENTER));
         LinearLayout.LayoutParams hel = new LinearLayout.LayoutParams(Ui.dp(50), Ui.dp(50));
+        hel.topMargin = Ui.dp(22);
         hel.bottomMargin = Ui.dp(14);
         head.addView(hero, hel);
-        kicker = Ui.caps(a, 8, 0x99FFFFFF, 0.3f);
+        kicker = Ui.caps(a, 10, Horizon.accent(), 0.14f);
         kicker.setSingleLine(true);
         kicker.setEllipsize(TextUtils.TruncateAt.END);
         kicker.setMaxWidth(headWidth);
         kicker.setText("AURA");
         head.addView(kicker);
-        title = Ui.text(a, 52, Ui.heavy, 0xFFFFFFFF);
+        title = Ui.text(a, 36, Ui.semibold, 0xFFFFFFFF);
         title.setIncludeFontPadding(true);
         title.setLetterSpacing(-0.04f);
         head.addView(title, lp(0, 4));
-        note = Ui.text(a, 12.5f, Ui.regular, 0xA6FFFFFF);
+        note = Ui.text(a, 14, Ui.regular, 0xD9FFFFFF);
         note.setSingleLine(false);
         // German runs long: a fifth line, and an ellipsis rather than a sentence cut mid-word
         note.setMaxLines(5);
@@ -202,29 +225,29 @@ final class SettingsPanel {
         note.setMaxWidth(textMaxW);
         note.setLineSpacing(Ui.dpf(3), 1f);
         head.addView(note, lp(0, 12));
-        helpRule = Ui.rule(a, 0x22FFFFFF);
-        LinearLayout.LayoutParams hrl = new LinearLayout.LayoutParams(Ui.dp(36), Ui.dp(1));
-        hrl.topMargin = Ui.dp(18);
-        head.addView(helpRule, hrl);
-        // what the row in focus does, in a sentence: tvOS Settings' way of explaining itself
-        help = Ui.text(a, 14, Ui.medium, 0xF2FFFFFF);
-        help.setSingleLine(false);
-        help.setMaxLines(5);
-        help.setEllipsize(TextUtils.TruncateAt.END);
-        help.setMaxWidth(textMaxW);
-        help.setLineSpacing(Ui.dpf(4), 1f);
-        help.setMinLines(2);
-        head.addView(help, lp(0, 14));
-        stylePreview = new SettingsStylePreview(a);
-        stylePreview.setVisibility(View.GONE);
-        head.addView(stylePreview, new LinearLayout.LayoutParams(textMaxW, Ui.dp(100)));
-        FrameLayout.LayoutParams hl = new FrameLayout.LayoutParams(headWidth, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.START | Gravity.CENTER_VERTICAL);
+        FrameLayout.LayoutParams hl = new FrameLayout.LayoutParams(headWidth, ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.START);
         hl.leftMargin = Ui.dp(leftMarginDp);
+        hl.topMargin = Ui.dp(Ui.insetTop + Ui.TEXT_SAFE_Y);
+        hl.bottomMargin = Ui.dp(Ui.insetBottom + Ui.TEXT_SAFE_Y);
         panel.addView(head, hl);
 
         right = new LinearLayout(a);
         right.setOrientation(LinearLayout.VERTICAL);
+        android.graphics.drawable.GradientDrawable pane = new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                new int[]{0xdb252b38, 0xe311141d});
+        pane.setCornerRadius(Ui.dpf(28));
+        pane.setStroke(Ui.hair(), 0x1effffff);
+        right.setBackground(pane);
+        right.setPadding(Ui.dp(6), Ui.dp(10), Ui.dp(6), Ui.dp(10));
+        heading = Ui.text(a, 25, Ui.semibold, Ui.IVORY);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        heading.setLetterSpacing(-.025f);
+        heading.setPadding(Ui.dp(29), 0, Ui.dp(16), 0);
+        heading.setEllipsize(TextUtils.TruncateAt.END);
+        Ui.shrinkToWidth(heading, 16);
+        right.addView(heading, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(44)));
         city = new EditText(a);
         city.setSingleLine(true);
         city.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
@@ -251,9 +274,12 @@ final class SettingsPanel {
             else findCity(city.getText().toString().trim());
             return true;
         });
-        right.addView(city, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(40)));
-        // rows fade in and out by themselves at the list's top and bottom edges: Android's own
-        // fading edge, with rows allowed past the padding, drew a hard line and sliced the row there
+        // as wide as the cards under it
+        LinearLayout.LayoutParams fieldAt = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(40));
+        fieldAt.leftMargin = fieldAt.rightMargin = Ui.dp(14);
+        right.addView(city, fieldAt);
+        // the list melts away at its top and bottom while there is more that way. Its padding there is
+        // the rows' own: Android fades inside the list's, and would slice a row past it
         scroll = new ScrollView(a) {
             @Override
             protected int computeScrollDeltaToGetChildRectOnScreen(android.graphics.Rect r) {
@@ -267,19 +293,17 @@ final class SettingsPanel {
             @Override
             protected void onScrollChanged(int l, int t, int oldl, int oldt) {
                 super.onScrollChanged(l, t, oldl, oldt);
-                fadeEdges();
                 wantThumbs();
                 syncRail();
             }
         };
         scroll.setVerticalScrollBarEnabled(false);
-        scroll.setVerticalFadingEdgeEnabled(false);
+        scroll.setVerticalFadingEdgeEnabled(true);
+        scroll.setFadingEdgeLength(Ui.dp(EDGE));
         scroll.setClipToPadding(false);
-        // room on every side for a focused row to grow into, so it's never clipped
-        scroll.setPadding(Ui.dp(14), Ui.dp(8), Ui.dp(14), Ui.dp(8));
+        scroll.setPadding(Ui.dp(14), 0, Ui.dp(14), 0);
         scroll.setClipChildren(false);
         scroll.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            fadeEdges();
             syncRail();
         });
         rows = new LinearLayout(a) {
@@ -289,11 +313,11 @@ final class SettingsPanel {
             }
         };
         rows.setOrientation(LinearLayout.VERTICAL);
+        rows.setPadding(0, Ui.dp(8), 0, Ui.dp(8));
         rows.setClipChildren(false);
         // rows come, go and hide as pages build, and each time the list is laid out again
         rows.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             regroup();
-            fadeEdges();
             wantThumbs();
             syncRail();
         });
@@ -302,19 +326,33 @@ final class SettingsPanel {
         listBox.setClipChildren(false);
         listBox.addView(scroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         rail = new ScrollRail(a);
-        rail.setVisibility(View.GONE);
-        FrameLayout.LayoutParams srl = new FrameLayout.LayoutParams(Ui.dp(2), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
-        srl.rightMargin = -Ui.dp(10);
+        // kept in the layout: shown from within a layout pass, a view that was GONE would have no size
+        rail.setVisibility(View.INVISIBLE);
+        FrameLayout.LayoutParams srl = new FrameLayout.LayoutParams(Ui.dp(4), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
+        srl.rightMargin = Ui.dp(3);
         srl.topMargin = Ui.dp(10);
         srl.bottomMargin = Ui.dp(10);
         listBox.addView(rail, srl);
         right.addView(listBox, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        helpRule = Ui.rule(a, 0x19FFFFFF);
+        LinearLayout.LayoutParams divider = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.hair());
+        divider.leftMargin = divider.rightMargin = Ui.dp(22);
+        divider.topMargin = Ui.dp(4);
+        right.addView(helpRule, divider);
+        help = Ui.text(a, 13, Ui.medium, 0xDFEDF4FF);
+        helpSize = help.getTextSize();
+        help.setGravity(Gravity.CENTER_VERTICAL);
+        help.setSingleLine(false);
+        help.setMaxLines(3);
+        help.setPadding(Ui.dp(29), Ui.dp(5), Ui.dp(22), 0);
+        help.setEllipsize(TextUtils.TruncateAt.END);
+        help.setLineSpacing(Ui.dpf(2), 1f);
+        right.addView(help, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(Ui.textScale > 1.05f ? 64 : 52)));
         // overscan-safe full height inside 27 dp top/bottom safe margins
         FrameLayout.LayoutParams rl = new FrameLayout.LayoutParams(Ui.dp(rightWidthDp), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END | Gravity.CENTER_VERTICAL);
         rl.rightMargin = Ui.dp(rightMarginDp);
-        int safeY = Ui.dp(Ui.TEXT_SAFE_Y);
-        rl.topMargin = safeY;
-        rl.bottomMargin = safeY;
+        rl.topMargin = hl.topMargin;
+        rl.bottomMargin = hl.bottomMargin;
         panel.addView(right, rl);
         veil.setOnTouchListener(new View.OnTouchListener() {
             private float dx, dy;
@@ -323,7 +361,7 @@ final class SettingsPanel {
             public boolean onTouch(View v, android.view.MotionEvent ev) {
                 if (!isOpen()) return false;
                 float x = ev.getX(), y = ev.getY();
-                if (inside(head, x, y) || inside(right, x, y)) return false;
+                if (inside(head, x, y) || inside(categories, x, y) || inside(right, x, y)) return false;
                 int action = ev.getActionMasked();
                 if (action == android.view.MotionEvent.ACTION_DOWN) {
                     dx = x;
@@ -338,7 +376,6 @@ final class SettingsPanel {
                 return action == android.view.MotionEvent.ACTION_MOVE;
             }
         });
-        panel.setVisibility(View.GONE);
     }
 
     private static boolean inside(View v, float x, float y) {
@@ -351,35 +388,100 @@ final class SettingsPanel {
         else if (!back()) close();
     }
 
-    private boolean handleSettingsKey(android.view.KeyEvent e) {
+    /** The old "home" deep link lands in Home screen options, a normal open on the rail. */
+    private boolean atRoot() {
+        return page.isEmpty() || page.equals("home");
+    }
+
+    private void showCategories() {
+        if (categories == null) {
+            stylePreview = new SettingsStylePreview(act);
+            categories = new SettingsRail(act, stylePreview, this);
+            panel.addView(categories, new FrameLayout.LayoutParams((FrameLayout.LayoutParams) head.getLayoutParams()));
+        }
+        categories.setVisibility(View.VISIBLE);
+        categories.select(group);
+        heading.setText(group.title);
+        showRailHint();
+    }
+
+    private void showRailHint() {
+        categories.guide(group == Group.HOME);
+        help.setText(R.string.settings_enter);
+    }
+
+    @Override public void select(Group next) {
+        if (!atRoot() || !isOpen()) return;
+        cancelTilePreview();
+        if (group != next) {
+            disarm();
+            group = next;
+            scroll.scrollTo(0, 0);
+            build();
+        } else {
+            showRailHint();
+        }
+    }
+
+    @Override public void enter() {
+        if (!focusTag(lastOption[group.ordinal()])) focusFirst();
+    }
+
+    private void focusCategory() {
+        if (confirmRemove) {
+            disarm();
+            build();
+        }
+        categories.focusGroup();
+    }
+
+    private boolean handleSettingsKey(KeyEvent e) {
         if (!isOpen()) return false;
         int code = e.getKeyCode();
-        boolean down = e.getAction() == android.view.KeyEvent.ACTION_DOWN;
+        boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
         if (city.getVisibility() == View.VISIBLE) return false;
-        if (code == android.view.KeyEvent.KEYCODE_DPAD_LEFT || code == android.view.KeyEvent.KEYCODE_DPAD_RIGHT) {
+        if (atRoot() && categories.hasFocus()) return false;
+        if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
             String tag = focusedTag();
             Stepper st = tag != null ? steppers.get(tag) : null;
             if (st != null) {
                 // one step a press: a held arrow would flip the layout, relayout the grid or rewrite
                 // the TV's settings twenty times a second. Only the bedtime clock runs on when held.
-                if (down && (e.getRepeatCount() == 0 || tag.equals("bt_time"))) st.step(code == android.view.KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1);
+                if (down && (e.getRepeatCount() == 0 || tag.equals("bt_time"))) st.step(code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1);
+                return true;
+            }
+            if (atRoot()) {
+                if (down && e.getRepeatCount() == 0 && code == KeyEvent.KEYCODE_DPAD_LEFT) focusCategory();
                 return true;
             }
             return false;
         }
-        if (code == android.view.KeyEvent.KEYCODE_CHANNEL_UP || code == android.view.KeyEvent.KEYCODE_PAGE_UP) {
+        if (atRoot() && (code == KeyEvent.KEYCODE_DPAD_DOWN || code == KeyEvent.KEYCODE_DPAD_UP)) {
+            if (down) {
+                int step = code == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1;
+                // Include off-screen options without letting a column edge send focus across the gap.
+                View current = rows.getFocusedChild();
+                if (current == null) return false;
+                for (int i = rows.indexOfChild(current) + step; i >= 0 && i < rows.getChildCount(); i += step) {
+                    View v = rows.getChildAt(i);
+                    if (v.getVisibility() == View.VISIBLE && v.isFocusable() && v.requestFocus()) break;
+                }
+            }
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_CHANNEL_UP || code == KeyEvent.KEYCODE_PAGE_UP) {
             if (down) jumpRows(-5);
             return true;
         }
-        if (code == android.view.KeyEvent.KEYCODE_CHANNEL_DOWN || code == android.view.KeyEvent.KEYCODE_PAGE_DOWN) {
+        if (code == KeyEvent.KEYCODE_CHANNEL_DOWN || code == KeyEvent.KEYCODE_PAGE_DOWN) {
             if (down) jumpRows(5);
             return true;
         }
-        if (code == android.view.KeyEvent.KEYCODE_BUTTON_L1) {
+        if (code == KeyEvent.KEYCODE_BUTTON_L1) {
             if (down) jumpSection(-1);
             return true;
         }
-        if (code == android.view.KeyEvent.KEYCODE_BUTTON_R1) {
+        if (code == KeyEvent.KEYCODE_BUTTON_R1) {
             if (down) jumpSection(1);
             return true;
         }
@@ -477,6 +579,7 @@ final class SettingsPanel {
 
     private boolean open;
     private String builtPage = "";
+    private Group builtGroup;
 
     boolean isOpen() {
         return open && panel.getVisibility() == View.VISIBLE;
@@ -497,9 +600,13 @@ final class SettingsPanel {
     }
 
     private void openPage(String at, String entryPage) {
+        if (veil == null) buildContent(act, host);
         open = true;
         page = at;
-        entry = entryPage;
+        entry = at.isEmpty() ? null : entryPage;
+        group = Group.HOME;
+        java.util.Arrays.fill(lastOption, null);
+        clearTileDraft();
         dropFrom = null;
         saverFrom = null;
         photosFromWall = false;
@@ -513,33 +620,23 @@ final class SettingsPanel {
         scroll.scrollTo(0, 0);
         panel.animate().cancel();
         veil.animate().cancel();
+        veil.getChildAt(0).invalidate();
         if ("drop".equals(at)) {
             openDrop(null);
         } else {
             build();
         }
-        // the list comes in 24 dp from the right as the title slides in; calm skips horizontal slide
-        boolean low = Ui.light;
-        boolean calm = Ui.calm();
+        // First focus never waits for a delayed column or a staggered row animation.
         panel.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         panel.setVisibility(View.VISIBLE);
-        if (low) {
-            // Light mode: frost arrives opaque on frame 0 as Home stops drawing behind it
-            veil.setAlpha(1f);
-            panel.setAlpha(1f);
-        } else {
-            veil.setAlpha(1f);
-            panel.setAlpha(0f);
-            panel.animate().alpha(1f).setStartDelay(0).setDuration(calm ? 150 : 260).setInterpolator(Ui.SOFT).start();
-        }
-        head.setAlpha(0f);
-        head.setTranslationX(calm ? 0f : -Ui.dp(20));
-        head.animate().alpha(1f).translationX(0f).setStartDelay(calm ? 0 : 40).setDuration(calm ? Ui.LOW_SHEET_IN : 460).setInterpolator(Ui.EMPHASIZED).start();
-        rows.setAlpha(0f);
-        rows.setTranslationX(calm ? 0f : Ui.dp(24));
-        rows.setTranslationY(0f);
-        rows.animate().alpha(1f).translationX(0f).setStartDelay(calm ? 0 : 40).setDuration(calm ? Ui.LOW_SHEET_IN : Ui.DUR_PANEL).setInterpolator(Ui.EMPHASIZED).start();
-        if (!"drop".equals(at)) focusFirst();
+        veil.setAlpha(1f);
+        panel.setAlpha(Ui.calm() ? 1f : 0f);
+        if (!Ui.calm()) panel.animate().alpha(1f).setStartDelay(0).setDuration(150).setInterpolator(Ui.EASE_DECEL).start();
+        rows.animate().cancel();
+        rows.setAlpha(1f);
+        rows.setTranslationX(0f);
+        if (page.isEmpty()) categories.focusGroup();
+        else if (!"drop".equals(at)) focusFirst();
     }
 
     /** The first row that takes focus: section labels don't. */
@@ -586,11 +683,14 @@ final class SettingsPanel {
     /** Redraws the page on show, after something outside changed what it says. */
     void refresh() {
         catsEmpty.clear();
+        if (categories != null) categories.releasePreview();
         if (isOpen()) build();
     }
 
     void close() {
         open = false;
+        clearTileDraft();
+        if (categories != null) categories.releasePreview();
         dropFrom = null;
         saverFrom = null;
         photosFromWall = false;
@@ -620,7 +720,7 @@ final class SettingsPanel {
             newKey = null;
             HomeKeys.stopTeaching();
         }
-        panel.animate().alpha(0f).setStartDelay(0).setDuration(Ui.CLOSE).setInterpolator(Ui.SOFT)
+        panel.animate().alpha(0f).setStartDelay(0).setDuration(Ui.reduceMotion ? 0 : Ui.CLOSE).setInterpolator(Ui.SOFT)
                 .withEndAction(() -> {
                     if (!open) {
                         panel.setVisibility(View.GONE);
@@ -633,6 +733,10 @@ final class SettingsPanel {
 
     /** Back leaves the city field, then the hidden-apps page; returns false when the panel should close. */
     boolean back() {
+        if (tileDraft >= 0) {
+            cancelTilePreview();
+            return true;
+        }
         if (city.getVisibility() == View.VISIBLE) {
             city.setVisibility(View.GONE);
             hideKeyboard();
@@ -641,6 +745,11 @@ final class SettingsPanel {
             return true;
         }
         if (page.equals(entry) && !(page.equals("keys") && (newKey != null || teachingKey))) return false;
+        if (atRoot()) {
+            if (categories.hasFocus()) return false;
+            focusCategory();
+            return true;
+        }
         if (page.equals("photos")) {
             // the photo list sits under From your phone, or straight from Wallpaper
             confirmPhoto = null;
@@ -663,22 +772,6 @@ final class SettingsPanel {
         if (page.equals("screensaver") && "wallpaper".equals(saverFrom)) {
             saverFrom = null;
             go("wallpaper", "wall:saver");
-            return true;
-        }
-        if (page.equals("widgets")) {
-            go("home", "widgets");
-            return true;
-        }
-        if (page.equals("cats")) {
-            go("home", "cats");
-            return true;
-        }
-        if (page.equals("a11y")) {
-            go("home", "a11y");
-            return true;
-        }
-        if (page.equals("actions")) {
-            go("home", "actions");
             return true;
         }
         if (page.equals("bedtime")) {
@@ -718,6 +811,11 @@ final class SettingsPanel {
             go("tv", "adb:pair");
             return true;
         }
+        if (page.equals("news") || page.equals("newscountry")) {
+            if (page.equals("news")) go("widgets", "w:news");
+            else go("news", "n:country");
+            return true;
+        }
         if (page.equals("genres") || page.equals("tmdbphone") || page.equals("tmdbauth")) {
             String was = page;
             if (was.equals("tmdbphone")) stopDrop();
@@ -742,8 +840,6 @@ final class SettingsPanel {
                 focusTag("keys:add");
                 return true;
             }
-            go("home", "keys");
-            return true;
         }
         if (!page.isEmpty()) {
             String was = page;
@@ -777,6 +873,12 @@ final class SettingsPanel {
 
     private void go(String p, String targetTag) {
         if ("wallpaper".equals(page) && !"wallpaper".equals(p)) flushSourcesApply();
+        clearTileDraft();
+        if (p.isEmpty()) {
+            if ("home".equals(entry)) p = "home";
+            if ("role".equals(targetTag) || "tv".equals(targetTag)) group = Group.TV;
+            if (HomeShortcut.KEY.equals(targetTag)) group = Group.REMOTE;
+        } else if (p.equals("home")) group = Group.HOME;
         if ("drop".equals(p)) {
             boolean back = page.equals("photos");
             photosFromWall = false;
@@ -793,13 +895,12 @@ final class SettingsPanel {
         if (p.equals("tv")) tvHomeCache = null;
         if (p.equals("home") || p.equals("cats")) catsEmpty.clear();
         if (p.equals("apps")) inputNames.clear();
-        boolean back = p.isEmpty() || page.equals("photos") && (p.equals("drop") || p.equals("wallpaper"))
-                || (page.equals("widgets") || page.equals("keys") || page.equals("cats")
-                    || page.equals("a11y") || page.equals("actions")) && p.equals("home")
+        boolean back = p.isEmpty() || p.equals("home") || page.equals("photos") && (p.equals("drop") || p.equals("wallpaper"))
                 || page.equals("bedtime") && p.equals("profiles")
                 || page.equals("drop") && (p.equals("actions") || p.equals("bedtime") || p.equals("wallpaper"))
                 || page.equals("screensaver") && p.equals("wallpaper")
                 || page.equals("cat") && p.equals("cats")
+                || page.equals("news") && p.equals("widgets") || page.equals("newscountry") && p.equals("news")
                 || page.equals("sources") && p.equals("wallpaper")
                 || (page.equals("unsplashphone") || page.equals("fanartphone")) && p.equals("sources")
                 || page.equals("debloat") && p.equals("tv")
@@ -809,27 +910,47 @@ final class SettingsPanel {
         build();
         slidePage(back);
         if (targetTag != null && focusTag(targetTag)) return;
+        if (page.isEmpty()) {
+            categories.focusGroup();
+            return;
+        }
         focusFirst();
     }
 
     // ---- pages -------------------------------------------------------------------------------
 
-    /** A page pushed slides 24 dp in from the right, a page left from the left; calm cross-fades without sliding. */
+    /** A short directional cue, interruptible on every key. */
     private void slidePage(boolean back) {
         if (!isOpen()) return;
-        boolean calm = Ui.calm();
-        rows.setAlpha(0f);
-        rows.setTranslationY(0f);
-        rows.setTranslationX(calm ? 0f : Ui.dp(back ? -24 : 24));
-        rows.animate().alpha(1f).translationX(0f).setStartDelay(0).setDuration(calm ? 120 : 200).setInterpolator(Ui.EMPHASIZED).start();
+        rows.animate().cancel();
+        rows.setAlpha(1f);
+        rows.setTranslationX(Ui.calm() ? 0f : Ui.dp(back ? -10 : 10));
+        if (!Ui.calm()) rows.animate().translationX(0f).setStartDelay(0).setDuration(140).setInterpolator(Ui.EASE_DECEL).start();
     }
 
     /** Breadcrumb kicker above the title: "AURA" on root, "SETTINGS  ›  PARENT" on child pages. */
     private String breadcrumb(String p) {
-        if (p == null || p.isEmpty()) return "AURA";
+        if (p == null || p.isEmpty()) return act.getString(R.string.settings);
         String parent = null;
-        if (p.equals("widgets") || p.equals("cats") || p.equals("a11y") || p.equals("actions") || p.equals("keys")) {
+        if (p.equals("widgets") || p.equals("cats") || p.equals("apps") || p.equals("picks")) {
+            parent = act.getString(R.string.settings_apps_widgets);
+        } else if (p.equals("a11y")) {
+            parent = act.getString(R.string.settings_view_speed);
+        } else if (p.equals("actions") || p.equals("keys") || p.equals("companion") || p.equals(HomeShortcut.KEY)
+                || p.equals("drop") && dropFrom == null) {
+            parent = act.getString(R.string.settings_remote_devices);
+        } else if (p.equals("wallpaper")) {
             parent = act.getString(R.string.home_screen);
+        } else if (p.equals("tv") || p.equals("role") || p.equals("shield") || p.equals("screensaver") && saverFrom == null) {
+            parent = act.getString(R.string.settings_tv);
+        } else if (p.equals("backup") || p.equals("trouble") || p.equals("updates")) {
+            parent = act.getString(R.string.settings_about);
+        } else if (p.equals("profiles")) {
+            parent = act.getString(R.string.settings_profile_weather);
+        } else if (p.equals("news")) {
+            parent = act.getString(R.string.widgets);
+        } else if (p.equals("newscountry")) {
+            parent = act.getString(R.string.widget_news);
         } else if (p.equals("cat")) {
             parent = act.getString(R.string.categories);
         } else if (p.equals("sources")) {
@@ -852,16 +973,20 @@ final class SettingsPanel {
             parent = act.getString(R.string.wallpaper);
         } else if (p.equals("screensaver") && "wallpaper".equals(saverFrom)) {
             parent = act.getString(R.string.wallpaper);
-        } else if (p.equals("apps") || p.equals("home") || p.equals("profiles") || p.equals("shield")
-                || p.equals("wallpaper") || p.equals("screensaver") || p.equals("updates") || p.equals("drop")
-                || p.equals("picks") || p.equals("backup") || p.equals("trouble") || p.equals("tv")
-                || p.equals("companion") || p.equals("art")) {
-            return "AURA  ›  " + act.getString(R.string.settings).toUpperCase(java.util.Locale.getDefault());
         } else {
-            return "AURA";
+            return act.getString(R.string.settings);
         }
         java.util.Locale loc = java.util.Locale.getDefault();
-        return act.getString(R.string.settings).toUpperCase(loc) + "  ›  " + parent.toUpperCase(loc);
+        return act.getString(R.string.settings) + "  ›  " + parent;
+    }
+
+    private void detailTitle(int label) {
+        detailTitle(act.getString(label));
+    }
+
+    private void detailTitle(CharSequence text) {
+        heading.setText(text);
+        Ui.fitLines(title, text, headWidth, 2, 25, 16);
     }
 
     /** Hidden inputs' names, asked of the TV once a visit to Hidden apps: each is a call into Android. */
@@ -871,28 +996,34 @@ final class SettingsPanel {
         String keep = focusedTag();
         int keepIndex = rows.indexOfChild(rows.getFocusedChild());
         final int sy = scroll.getScrollY();
-        final boolean samePage = page.equals(builtPage);
+        final boolean samePage = page.equals(builtPage) && (!atRoot() || builtGroup == group);
         builtPage = page;
+        builtGroup = group;
+        if (!samePage || !"tiles".equals(keep) || !Profiles.current(act).equals(previewOwner)) clearTileDraft();
         rows.removeAllViews();
         steppers.clear();
         rowHelp.clear();
         if (!page.equals("photos")) thumbs.clear();
         kicker.setText(breadcrumb(page));
-        note.setMaxLines(page.equals("updates") ? 18 : 5);
+        note.setMaxLines(page.equals("updates") ? 18 : 9);
         // the release notes have the whole column to themselves
         boolean showHelp = !page.equals("updates");
         helpRule.setVisibility(showHelp ? View.VISIBLE : View.GONE);
         help.setVisibility(showHelp ? View.VISIBLE : View.GONE);
-        help.animate().cancel();
-        help.setAlpha(1f);
         help.setText("");
-        helpTarget = "";
-        hero.setVisibility(View.VISIBLE);
-        stylePreview.setVisibility(View.GONE);
-        // a page shows its own icon over its title; the main page's follows the row in focus
-        hero(page);
+        head.setVisibility(atRoot() ? View.GONE : View.VISIBLE);
+        heading.setVisibility(View.VISIBLE);
+        title.setVisibility(View.GONE);
+        if (!atRoot()) heading.setText(group.title);
+        if (atRoot()) {
+            showCategories();
+        } else {
+            if (categories != null) categories.setVisibility(View.GONE);
+            kicker.setTextColor(Horizon.accent());
+            hero(page);
+        }
         if (page.equals("apps")) {
-            Ui.fit(title, act.getString(R.string.apps), headWidth, 52, 30);
+            detailTitle(R.string.hidden_apps);
             note.setText(act.getString(R.string.hidden_apps_leave_your_grid));
             // inputs hidden from home first (hold OK on an input's tile), by their name on this TV
             android.media.tv.TvInputManager tim = (android.media.tv.TvInputManager) act.getSystemService(android.content.Context.TV_INPUT_SERVICE);
@@ -918,17 +1049,14 @@ final class SettingsPanel {
             }
             for (AppRepo.App a : host.apps()) {
                 boolean hidden = hiddenSet.contains(a.pkg);
-                add(a.label, hidden ? act.getString(R.string.hidden) : act.getString(R.string.shown), "app:" + a.pkg, () -> {
+                add(a.label, hidden ? act.getString(R.string.hidden) : act.getString(R.string.shown), "app:" + a.pkg, null, () -> {
                     Prefs.hide(act, a.pkg, !Prefs.hidden(act).contains(a.pkg));
                     host.applied("apps");
                     build();
-                });
+                }, !hidden);
             }
-        } else if (page.equals("home")) {
-            Ui.fit(title, act.getString(R.string.home_screen), headWidth, 52, 30);
-            note.setText(act.getString(R.string.how_your_apps_look_and));
+        } else if (atRoot() && group == Group.HOME) {
             boolean tvos = Prefs.tvos(act);
-            section(act.getString(R.string.look));
             // the two styles: Aura's own (sidebar, widgets, apps) or Apple TV's (apps alone on a dock)
             addCycler(act.getString(R.string.style), act.getString(tvos ? R.string.settings_style_tvos : R.string.settings_style_aura), "layout", dir -> {
                 Prefs.switchLayout(act);
@@ -944,28 +1072,10 @@ final class SettingsPanel {
                         build();
                         focusTag(Prefs.HOME_APPEARANCE);
                     });
-            // the categories are All Apps' tabs: those it really shows, as one with nothing in it isn't one
-            int shown = 0;
-            for (Categories.Cat k : Categories.all(act)) if (!k.hidden && !catEmpty(k)) shown++;
-            add(act.getString(R.string.categories), act.getResources().getQuantityString(R.plurals.n_tabs, shown, shown), "cats", () -> go("cats"));
-            if (tvos) {
-                boolean ds = Prefs.dockSidebar(act);
-                add(act.getString(R.string.sidebar), act.getString(ds ? R.string.shown : R.string.hidden), "dockside", null, () -> {
-                    Prefs.of(act).edit().putBoolean(Prefs.DOCK_SIDEBAR, !Prefs.dockSidebar(act)).apply();
-                    host.applied("layout");
-                    build();
-                    focusTag("dockside");
-                }, ds);
-            }
-            final int si = Math.max(0, java.util.Arrays.asList(Prefs.TILE_STYLES).indexOf(Prefs.tileStyle(act)));
-            addCycler(act.getString(R.string.tiles), act.getString(Prefs.TILE_NAMES[si]), "tiles", dir -> {
-                // OK / Left / Right steps through the styles; the grid changes straight away behind the panel
-                String next = Prefs.TILE_STYLES[Compat.mod(si + dir, Prefs.TILE_STYLES.length)];
-                Prefs.of(act).edit().putString(Prefs.TILE_STYLE, next).apply();
-                host.applied("tiles");
-                build();
-                focusTag("tiles");
-            });
+            steppers.put("tiles", this::previewTiles);
+            add(act.getString(R.string.tiles), tileLabel(), "tiles", this::chooseTiles);
+            add(act.getString(R.string.wallpaper), wallpaperSummary(), "wallpaper", () -> go("wallpaper"));
+            section(act.getString(R.string.apps));
             final int gi = Math.max(0, Prefs.gridCols(act) - 5);
             addCycler(act.getString(R.string.app_size), act.getString(Prefs.GRID_NAMES[gi]), "grid", dir -> {
                 // OK / Left / Right steps through the sizes; the grid is laid out again behind the panel
@@ -975,7 +1085,23 @@ final class SettingsPanel {
                 focusTag("grid");
             });
             // the tvOS home is two rows, the rest in All Apps: only the Aura style's grid goes further
-            if (!tvos) toggle(act.getString(R.string.apps_beyond_two_rows), Prefs.GRID_PAGES, act.getString(R.string.pages_to_the_side), act.getString(R.string.scroll_down), "apps");
+            if (!tvos) {
+                addCycler(act.getString(R.string.apps_beyond_two_rows), act.getString(Prefs.on(act, Prefs.GRID_PAGES)
+                        ? R.string.pages_to_the_side : R.string.scroll_down), Prefs.GRID_PAGES, dir -> {
+                    Prefs.set(act, Prefs.GRID_PAGES, !Prefs.on(act, Prefs.GRID_PAGES));
+                    host.applied("apps");
+                    build();
+                    focusTag(Prefs.GRID_PAGES);
+                });
+            } else {
+                boolean ds = Prefs.dockSidebar(act);
+                add(act.getString(R.string.sidebar), act.getString(ds ? R.string.shown : R.string.hidden), "dockside", null, () -> {
+                    Prefs.of(act).edit().putBoolean(Prefs.DOCK_SIDEBAR, !Prefs.dockSidebar(act)).apply();
+                    host.applied("layout");
+                    build();
+                    focusTag("dockside");
+                }, ds);
+            }
             final int ni = Math.max(0, java.util.Arrays.asList(Prefs.NAME_MODES).indexOf(Prefs.nameMode(act)));
             addCycler(act.getString(R.string.app_names), act.getString(Prefs.NAME_LABELS[ni]), "names", dir -> {
                 String next = Prefs.NAME_MODES[Compat.mod(ni + dir, Prefs.NAME_MODES.length)];
@@ -984,28 +1110,23 @@ final class SettingsPanel {
                 build();
                 focusTag("names");
             });
-            toggle(act.getString(R.string.parallax_icons), Prefs.PARALLAX, act.getString(R.string.on), act.getString(R.string.off), "parallax");
-            toggle(act.getString(R.string.adaptive_tint), Prefs.ADAPTIVE_TINT, act.getString(R.string.on), act.getString(R.string.off), "tint");
-            addNightGlass("night");
-            boolean anyA11y = Prefs.accessibilityPresetOn(act)
-                    || Prefs.on(act, Prefs.LARGE_TEXT)
-                    || Prefs.on(act, Prefs.HIGH_CONTRAST)
-                    || Prefs.on(act, Prefs.REDUCE_MOTION);
-            add(act.getString(R.string.accessibility_section), act.getString(anyA11y ? R.string.on : R.string.off), "a11y", () -> go("a11y"));
-            List<QuickActions.Action> qaList = QuickActions.all(act);
-            boolean gmOn = QuickActions.gameModeOn(act);
-            String qaSummary = gmOn
-                    ? (qaList.isEmpty() ? act.getString(R.string.game_mode_on) : act.getString(R.string.game_mode_on) + " · " + qaList.size())
-                    : (qaList.isEmpty() ? act.getString(R.string.off) : String.valueOf(qaList.size()));
-            add(act.getString(R.string.quick_actions), qaSummary, "actions", () -> go("actions"));
-            section(act.getString(R.string.what_shows));
+        } else if (atRoot() && group == Group.APPS) {
+            boolean tvos = Prefs.tvos(act);
             int totalW = HomeActivity.WIDGET_IDS.length;
             int hiddenW = Prefs.hiddenWidgets(act).size();
             boolean wShown = (!tvos || Prefs.dockWidgets(act)) && hiddenW < totalW;
+            add(act.getString(R.string.widgets), !wShown ? act.getString(R.string.hidden_clean) : hiddenW == 0 ? act.getString(R.string.all_shown) : act.getString(R.string.n_of_m_shown, Math.max(0, totalW - hiddenW), totalW), "widgets", () -> go("widgets"));
+            int shown = 0;
+            for (Categories.Cat k : Categories.all(act)) if (!k.hidden && !catEmpty(k)) shown++;
+            add(act.getString(R.string.categories), act.getResources().getQuantityString(R.plurals.n_tabs, shown, shown), "cats", () -> go("cats"));
+            add(act.getString(R.string.hidden_apps), String.valueOf(Prefs.hidden(act).size()), "hidden", () -> go("apps"));
+            if (!Profiles.kids(act)) add(act.getString(R.string.shows_name), "", "myshows",
+                    () -> act.startActivity(new Intent(act, MyShows.class)));
+            section(act.getString(R.string.what_shows));
             // the plainest home: your apps and the wall, no widgets and no app cards (continue
-            // watching, an app's rows); the two rows below still change each on its own
+            // watching, an app's rows); widgets and the shelf also have individual controls
             boolean only = !wShown && !Prefs.on(act, Prefs.TOP_SHELF);
-            add(act.getString(R.string.only_apps), only ? act.getString(R.string.on_nothing_but_your_apps) : act.getString(R.string.off), "onlyapps", null, () -> {
+            add(act.getString(R.string.only_apps), act.getString(only ? R.string.on : R.string.off), "onlyapps", null, () -> {
                 boolean on = !only;
                 android.content.SharedPreferences.Editor e = Prefs.of(act).edit().putBoolean(Prefs.TOP_SHELF, !on);
                 if (tvos) e.putBoolean(Prefs.DOCK_WIDGETS, !on);
@@ -1020,16 +1141,24 @@ final class SettingsPanel {
                 build();
                 focusTag("onlyapps");
             }, only);
-            add(act.getString(R.string.widgets), !wShown ? act.getString(R.string.hidden_clean) : hiddenW == 0 ? act.getString(R.string.all_shown) : act.getString(R.string.n_of_m_shown, Math.max(0, totalW - hiddenW), totalW), "widgets", () -> go("widgets"));
             // an app's own cards above it when it has focus (JioHotstar's rows, YouTube's videos); off for only apps
-            toggle(tvos ? act.getString(R.string.app_cards) : act.getString(R.string.top_shelf), Prefs.TOP_SHELF, act.getString(R.string.on), act.getString(R.string.hidden_clean), "shelf");
+            toggle(act.getString(R.string.app_cards), Prefs.TOP_SHELF, act.getString(R.string.on), act.getString(R.string.hidden_clean), "shelf");
             // Tonight's pick and Watch: films and series to choose from, not offered in a kids' profile.
             // Watch is a tile among the apps; switched off, nothing of it runs or is kept
             if (!Profiles.kids(act)) {
-                toggle(act.getString(R.string.tonights_pick), Prefs.PICKS, act.getString(R.string.shown), act.getString(R.string.hidden_clean), "picks");
-                toggle(act.getString(R.string.watch), Prefs.WATCH, act.getString(R.string.beta), act.getString(R.string.off), "watch");
+                add(act.getString(R.string.tonights_pick), act.getString(Prefs.on(act, Prefs.PICKS) ? R.string.on : R.string.off), "picks", () -> go("picks"));
+                toggle(act.getString(R.string.watch), Prefs.WATCH, act.getString(R.string.on), act.getString(R.string.off), "watch");
             }
             toggle(act.getString(R.string.live_picture_on_input_tiles), Prefs.INPUT_PREVIEW, act.getString(R.string.on), act.getString(R.string.off), "inputs");
+        } else if (atRoot() && group == Group.DISPLAY) {
+            boolean anyA11y = Prefs.accessibilityPresetOn(act)
+                    || Prefs.on(act, Prefs.LARGE_TEXT)
+                    || Prefs.on(act, Prefs.HIGH_CONTRAST)
+                    || Prefs.on(act, Prefs.REDUCE_MOTION);
+            add(act.getString(R.string.accessibility_section), act.getString(anyA11y ? R.string.on : R.string.off), "a11y", () -> go("a11y"));
+            addNightGlass("night");
+            toggle(act.getString(R.string.parallax_icons), Prefs.PARALLAX, act.getString(R.string.on), act.getString(R.string.off), "parallax");
+            toggle(act.getString(R.string.adaptive_tint), Prefs.ADAPTIVE_TINT, act.getString(R.string.on), act.getString(R.string.off), "tint");
             section(act.getString(R.string.speed));
             // stillness for slow TVs; Auto decides from the TV's memory and chip
             String lm = Perf.mode(act);
@@ -1046,14 +1175,20 @@ final class SettingsPanel {
                 if (next.equals("off") && Perf.lowEnd(act)) host.warnLightOff(set);
                 else set.run();
             });
-            section(act.getString(R.string.remote));
+            steppers.put("anim", dir -> cycleAnim(dir, false));
+            add(act.getString(R.string.animations), animLabel(), "anim", () -> cycleAnim(1, true));
+        } else if (atRoot() && group == Group.REMOTE) {
             // switched by Aura where setup allowed it; elsewhere, Android's own Accessibility screen does it
             // how late the TV hands over remote releases while Aura watches the keys: some firmware adds a lot
             int lag = Prefs.device(act).getInt("keys_lag", 0);
             boolean hkOn = HomeKeys.on(act);
-            add(act.getString(R.string.home_button_in_apps), hkOn ? act.getString(R.string.homekeys_on) + (lag >= 150 ? " · " + act.getString(R.string.remote_ms_late, lag) : "") : act.getString(R.string.off), "homekeys", null, () -> {
+            add(act.getString(R.string.home_button_in_apps), hkOn ? lag >= 150 ? act.getString(R.string.remote_ms_late, lag) : act.getString(R.string.on) : act.getString(R.string.off), "homekeys", null, () -> {
                 if (!HomeKeys.set(act, !HomeKeys.on(act))) {
                     Intent a11yPage = HomeRole.accessibilityPage(act);
+                    if (a11yPage == null && Trouble.fireTv(act)) {
+                        go("tv");
+                        return;
+                    }
                     host.open(a11yPage != null ? a11yPage : new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), panel);
                     return;
                 }
@@ -1071,7 +1206,7 @@ final class SettingsPanel {
             // pictures need the service above, and Android 11
             if (android.os.Build.VERSION.SDK_INT >= 30 && hkOn) {
                 boolean prevOn = Previews.on(act);
-                add(act.getString(R.string.pictures_in_the_switcher), prevOn ? act.getString(R.string.apps_as_you_left_them) : act.getString(R.string.off), "previews", null, () -> {
+                add(act.getString(R.string.pictures_in_the_switcher), act.getString(prevOn ? R.string.on : R.string.off), "previews", null, () -> {
                     Previews.set(act, !Previews.on(act));
                     host.hud(R.drawable.ic_check, Previews.on(act) ? act.getString(R.string.kept_only_on_this_tv) : act.getString(R.string.pictures_deleted));
                     build();
@@ -1079,7 +1214,19 @@ final class SettingsPanel {
                 }, prevOn);
             }
             if (hkOn) {
+                if (HomeKeys.canUseNative(act)) {
+                    boolean nativeKeys = Prefs.device(act).getBoolean(HomeKeys.NATIVE_VOLUME, false);
+                    rowHelp.put("tvkeys", act.getString(R.string.tv_keys_detail));
+                    add(act.getString(R.string.tv_keys), act.getString(nativeKeys ? R.string.on : R.string.off),
+                            "tvkeys", null, () -> {
+                        HomeKeys.setNative(act, !nativeKeys);
+                        build();
+                        focusTag("tvkeys");
+                    }, nativeKeys);
+                }
                 boolean vf = HomeKeys.volumeFixOn(act);
+                if (HomeKeys.volumeTapFirst()) rowHelp.put("volfix", act.getString(R.string.held_volume_fix_tap));
+                else rowHelp.remove("volfix");
                 add(act.getString(R.string.held_volume_fix), vf ? act.getString(R.string.on) : act.getString(R.string.off), "volfix", null, () -> {
                     HomeKeys.setVolumeFix(act, !HomeKeys.volumeFixOn(act));
                     build();
@@ -1088,8 +1235,26 @@ final class SettingsPanel {
                 int n = HomeKeys.keys(act).size();
                 add(act.getString(R.string.remote_buttons), n == 0 ? act.getString(R.string.give_a_button_an_app) : act.getResources().getQuantityString(R.plurals.buttons_with_apps, n, n), "keys", () -> go("keys"));
             }
+            if (!Profiles.kids(act)) add(act.getString(R.string.home_ok_opens),
+                    HomeShortcut.label(act), HomeShortcut.KEY, () -> go(HomeShortcut.KEY));
+            Intent finder = RemoteKeys.finder(act);
+            if (finder != null) {
+                add(act.getString(R.string.find_my_remote), act.getString(R.string.find_my_remote_sub), "find_remote", () -> host.open(finder, panel));
+            }
+            section(act.getString(R.string.settings_connections));
+            int mine = Mine.count(act);
+            add(act.getString(R.string.from_your_phone), mine > 0 ? act.getString(R.string.n_of_m_on_the_tv, mine, Mine.keep(act)) : act.getString(R.string.photos_gifs_apps), "drop", this::openDrop);
+            List<QuickActions.Action> qaList = QuickActions.all(act);
+            boolean gmOn = QuickActions.gameModeOn(act);
+            String qaSummary = gmOn
+                    ? (qaList.isEmpty() ? act.getString(R.string.game_mode_on) : act.getString(R.string.game_mode_on) + " · " + qaList.size())
+                    : (qaList.isEmpty() ? act.getString(R.string.off) : String.valueOf(qaList.size()));
+            add(act.getString(R.string.quick_actions), qaSummary, "actions", () -> go("actions"));
+            toggle(act.getString(R.string.play_from_phones_pcs), Prefs.DLNA, act.getString(R.string.on), act.getString(R.string.off), "dlna");
+            add(act.getString(R.string.aura_companion), act.getString(!AuraLink.available ? R.string.coming_soon
+                    : AuraLink.isEnabled(act) ? R.string.on : R.string.off), "companion", () -> go("companion"));
         } else if (page.equals("profiles")) {
-            Ui.fit(title, act.getString(R.string.profiles), headWidth, 52, 30);
+            detailTitle(R.string.profiles);
             note.setText(act.getString(R.string.everyone_gets_their_own_app));
             String cur = Profiles.current(act);
             for (Profiles.Profile pr : Profiles.all(act)) {
@@ -1147,12 +1312,14 @@ final class SettingsPanel {
                 });
             }
         } else if (page.equals("widgets")) {
-            Ui.fit(title, act.getString(R.string.widgets), headWidth, 52, 30);
-            note.setText(act.getString(R.string.widgets_note_1) + " "
-                    + act.getString(R.string.widgets_note_2));
+            detailTitle(R.string.widgets);
             boolean tvos = Prefs.tvos(act);
+            boolean movable = !tvos && !Ui.isCompact() && !Profiles.kids(act);
+            note.setText(act.getString(movable ? R.string.inline_widget_note : R.string.widgets_note_1));
+            android.content.SharedPreferences layout = Prefs.of(act);
             java.util.Set<String> hidden = Prefs.hiddenWidgets(act);
             boolean anyOn = (!tvos || Prefs.dockWidgets(act)) && hidden.size() < HomeActivity.WIDGET_IDS.length;
+            if (movable) add(act.getString(R.string.gallery_open), "", "w:gallery", host::openGallery);
             add(act.getString(R.string.show_widgets), anyOn ? act.getString(R.string.on) : act.getString(R.string.hidden_clean), "w:all", null, () -> {
                 if (tvos) {
                     boolean turnOn = !anyOn;
@@ -1169,10 +1336,42 @@ final class SettingsPanel {
                 build();
                 focusTag("w:all");
             }, anyOn);
+            if (movable && anyOn) {
+                boolean reset = HomeArrangement.anyHeader(layout) && !Prefs.on(act, Prefs.GRID_PAGES);
+                add(act.getString(reset ? R.string.inline_reset : R.string.inline_all),
+                        "", "w:layout", () -> {
+                    int first = 0;
+                    for (int id : Prefs.widgetOrder(act)) if (!hidden.contains(HomeActivity.WIDGET_IDS[id])) {
+                        first = id;
+                        break;
+                    }
+                    HomeArrangement.Undo undo = HomeArrangement.undo(layout, HomeArrangement.TAG[first], Prefs.GRID_PAGES);
+                    android.content.SharedPreferences.Editor edit = layout.edit();
+                    if (reset) {
+                        for (String key : HomeArrangement.POSITION) edit.remove(key);
+                    } else {
+                        int position = 0;
+                        for (int id : Prefs.widgetOrder(act)) {
+                            if (!hidden.contains(HomeActivity.WIDGET_IDS[id])) {
+                                edit.putInt(HomeArrangement.POSITION[id], position);
+                                position += 2;
+                            }
+                        }
+                        edit.putBoolean(Prefs.GRID_PAGES, false);
+                    }
+                    edit.apply();
+                    host.layoutChanged(undo);
+                    host.applied("widgets");
+                    build();
+                    focusTag("w:layout");
+                });
+            }
             for (int i : Prefs.widgetOrder(act)) {
                 String id = HomeActivity.WIDGET_IDS[i];
                 boolean shown = (!tvos || Prefs.dockWidgets(act)) && !hidden.contains(id);
-                add(act.getString(HomeActivity.WIDGET_NAMES[i]), shown ? act.getString(R.string.shown) : act.getString(R.string.hidden), "w:" + id, null, () -> {
+                boolean inApps = movable && !Prefs.on(act, Prefs.GRID_PAGES) && layout.contains(HomeArrangement.POSITION[i]);
+                add(act.getString(HomeActivity.WIDGET_NAMES[i]), act.getString(!shown ? R.string.hidden :
+                        inApps ? R.string.inline_widget_label : R.string.shown), "w:" + id, null, () -> {
                     if (tvos && !Prefs.dockWidgets(act)) {
                         // Turn on dock widgets with ONLY the selected widget shown, instead of enabling all widgets at once
                         java.util.Set<String> hideOthers = new java.util.HashSet<>();
@@ -1187,10 +1386,43 @@ final class SettingsPanel {
                     focusTag("w:" + id);
                 }, shown);
             }
+            if (movable) {
+                section(act.getString(R.string.daily_widgets_section));
+                for (int d = 0; d < HomeArrangement.DAILY_TAG.length; d++) {
+                    final int dailyId = HomeArrangement.HEADER_COUNT + d;
+                    final String posKey = HomeArrangement.DAILY_POS[d];
+                    final String tag = HomeArrangement.DAILY_TAG[d];
+                    final boolean onHome = layout.contains(posKey);
+                    final int span = HomeArrangement.spanOf(layout, dailyId);
+                    String sizeName = act.getString(span == HomeGrid.LARGE ? R.string.tile_large
+                            : span == HomeGrid.WIDE ? R.string.tile_wide : R.string.tile_small);
+                    final String rowTag = "w:daily:" + d;
+                    add(act.getString(HomeArrangement.DAILY_NAMES[d]),
+                            onHome ? act.getString(R.string.inline_widget_label) + " · " + sizeName : act.getString(R.string.off),
+                            rowTag, null, () -> {
+                                HomeArrangement.Undo undo = new HomeArrangement.Undo(layout, tag, posKey, Prefs.GRID_PAGES);
+                                android.content.SharedPreferences.Editor ed = layout.edit();
+                                if (onHome) {
+                                    ed.remove(posKey);
+                                } else {
+                                    int pos = 0;
+                                    for (String p : HomeArrangement.POSITION) if (layout.contains(p)) pos += 2;
+                                    for (String p : HomeArrangement.DAILY_POS) if (layout.contains(p)) pos++;
+                                    ed.putInt(posKey, pos).putBoolean(Prefs.GRID_PAGES, false);
+                                }
+                                ed.apply();
+                                host.layoutChanged(undo);
+                                host.applied("widgets");
+                                build();
+                                focusTag(rowTag);
+                            }, onHome);
+                }
+                add(act.getString(R.string.news_region), News.name(act), "w:news", () -> go("news"));
+            }
             toggle(act.getString(R.string.stack_pages), Prefs.STACK_AUTO, act.getString(R.string.turn_on_their_own), act.getString(R.string.stay_put), "stack");
             // the stack's extras: today's releases come from the country's schedule, not your account
-            toggle(act.getString(R.string.new_today_on_your_apps), Prefs.STACK_NEW, act.getString(R.string.in_the_stack), act.getString(R.string.left_out), "cards");
-            toggle(act.getString(R.string.suggested_apps), Prefs.STACK_APPS, act.getString(R.string.in_the_stack), act.getString(R.string.left_out), "cards");
+            toggle(act.getString(R.string.new_today_on_your_apps), Prefs.STACK_NEW, act.getString(R.string.on), act.getString(R.string.off), "cards");
+            toggle(act.getString(R.string.suggested_apps), Prefs.STACK_APPS, act.getString(R.string.on), act.getString(R.string.off), "cards");
             // cards turned down from the stack (hold OK on a card): all back at once
             int declined = Taste.declinedCount(act);
             if (declined > 0) add(act.getString(R.string.cards_you_turned_down), act.getString(R.string.n_ok_brings_them_back, declined), "w:forgive", () -> {
@@ -1205,8 +1437,52 @@ final class SettingsPanel {
                 host.applied("widgets");
                 build();
             });
+        } else if (page.equals("news") && !Profiles.kids(act)) {
+            detailTitle(R.string.widget_news);
+            note.setText(R.string.news_page_note);
+            toggle(act.getString(R.string.news_stories), News.AUTO, act.getString(R.string.turn_on_their_own), act.getString(R.string.stay_put), "news");
+            lockNews();
+            final String cc = News.country(act), chosen = Prefs.of(act).getString(News.REGION, "");
+            final boolean here = News.follows(act);
+            add(act.getString(R.string.news_country), News.countryName(cc), "n:country", () -> go("newscountry"));
+            if (cc.equals("IN")) {
+                boolean hi = News.hindi(act);
+                add(act.getString(R.string.news_language), hi ? "हिन्दी" : "English", "n:lang", () -> {
+                    Prefs.of(act).edit().putString(News.LANGUAGE, hi ? "en" : "hi").apply();
+                    newsFrom("n:lang");
+                });
+            }
+            section(act.getString(R.string.news_region));
+            String found = News.found(act);
+            add(act.getString(R.string.news_here), here ? act.getString(R.string.in_use) + (found.isEmpty() ? "" : " · " + News.name(act)) : found, "n:here",
+                    () -> newsFrom("", "", "n:here"));
+            if (cc.length() == 2) add(act.getString(R.string.news_all_of, News.countryName(cc)),
+                    !here && (chosen.isEmpty() || chosen.equals(News.WHOLE)) ? act.getString(R.string.in_use) : "", "n:all",
+                    () -> newsFrom(cc, News.WHOLE, "n:all"));
+            for (NewsFeeds.Region r : NewsFeeds.regions(cc)) {
+                add(News.shown(r), !here && r.is(chosen) ? act.getString(R.string.in_use) : "", "n:" + r.name,
+                        () -> newsFrom(cc, r.name, "n:" + r.name));
+            }
+        } else if (page.equals("newscountry") && !Profiles.kids(act)) {
+            detailTitle(R.string.news_country);
+            note.setText(R.string.news_page_note);
+            final String cc = News.country(act);
+            java.util.List<String> all = new java.util.ArrayList<>(NewsFeeds.countries());
+            java.text.Collator order = java.text.Collator.getInstance();
+            java.util.Collections.sort(all, (a, b) -> order.compare(News.countryName(a), News.countryName(b)));
+            for (String c : all) {
+                add(News.countryName(c), c.equals(cc) ? act.getString(R.string.in_use) : "", "nc:" + c, () -> {
+                    if (!c.equals(cc)) {
+                        // the country the TV is in follows its own state again
+                        boolean home = c.equals(Weather.country(act));
+                        Prefs.of(act).edit().putString(News.COUNTRY, home ? "" : c).putString(News.REGION, home ? "" : News.WHOLE).apply();
+                        host.applied("news");
+                    }
+                    go("news", "n:country");
+                });
+            }
         } else if (page.equals("shield")) {
-            Ui.fit(title, act.getString(R.string.block_ads), headWidth, 52, 30);
+            detailTitle(R.string.block_ads);
             note.setText(act.getString(R.string.ad_and_tracker_servers_get));
             boolean shieldOn = Shield.on(act);
             add(act.getString(R.string.block_ads), shieldNote != null ? shieldNote : shieldOn ? act.getString(R.string.on) : act.getString(R.string.off), "shield:on", null, this::toggleShield, shieldNote != null ? null : shieldOn);
@@ -1220,13 +1496,31 @@ final class SettingsPanel {
             add(act.getString(R.string.find_the_fastest), probing ? act.getString(R.string.measuring) : "", "dns:probe", this::findFastest);
             add(act.getString(R.string.wi_fi_dns_settings), act.getString(R.string.if_this_tv_ignores_private), "dns:wifi",
                     () -> host.open(new Intent(Settings.ACTION_WIFI_SETTINGS), panel));
+        } else if (page.equals(HomeShortcut.KEY) && !Profiles.kids(act)) {
+            detailTitle(R.string.home_ok);
+            note.setText(R.string.home_ok_help);
+            String selected = HomeShortcut.id(act);
+            shortcutOption("", act.getString(R.string.home_ok_reset), selected);
+            shortcutOption("shows:mine", act.getString(R.string.shows_name), selected);
+            List<String[]> inputs = host.inputs();
+            if (!inputs.isEmpty()) section(act.getString(R.string.inputs_2));
+            for (String[] input : inputs) {
+                String label = input[1];
+                if (input.length > 2 && !label.equals(input[2]) && !input[2].isEmpty()) label += " · " + input[2];
+                shortcutOption("input:" + input[0], label, selected);
+            }
+            section(act.getString(R.string.apps));
+            java.util.Set<String> hidden = Prefs.hidden(act);
+            for (AppRepo.App app : host.apps()) {
+                if (!hidden.contains(app.pkg) && !act.getPackageName().equals(app.pkg) && app.launch != null)
+                    shortcutOption(app.pkg, app.label, selected);
+            }
         } else if (page.equals("wallpaper")) {
-            Ui.fit(title, act.getString(R.string.wallpaper), headWidth, 52, 30);
-            note.setText(act.getString(R.string.photographs_that_follow_the_sky));
-            boolean black = Prefs.on(act, Prefs.BLACK);
+            detailTitle(R.string.wallpaper);
+            note.setText(R.string.photographs_that_follow_the_sky);
             section(act.getString(R.string.wall_sec_style));
-            toggle(act.getString(R.string.wallpaper), Prefs.BLACK, act.getString(R.string.pure_black), act.getString(R.string.photographs), "photos");
-            if (!black) {
+            toggle(act.getString(R.string.pure_black), Prefs.BLACK, act.getString(R.string.on), act.getString(R.string.off), "photos");
+            if (!Prefs.on(act, Prefs.BLACK)) {
                 if (Prefs.tvos(act)) {
                     final List<String> wallModes = java.util.Arrays.asList(Prefs.TVOS_WALL_MODES);
                     int wmIdx = Math.max(0, wallModes.indexOf(Prefs.tvosWallMode(act)));
@@ -1245,7 +1539,7 @@ final class SettingsPanel {
                         focusTag(Prefs.TVOS_WALL_MODE);
                     });
                 } else {
-                    toggle(act.getString(R.string.photo_sharpness), Prefs.PHOTO_SHARP, act.getString(R.string.sharp), act.getString(R.string.soft), "sharp");
+                    toggle(act.getString(R.string.photo_sharpness), Prefs.PHOTO_SHARP, act.getString(R.string.on), act.getString(R.string.off), "sharp");
                 }
                 toggle(act.getString(R.string.sky_moments), Prefs.MOMENTS, act.getString(R.string.on), act.getString(R.string.off), "moments");
                 section(act.getString(R.string.wall_sec_sources));
@@ -1287,8 +1581,12 @@ final class SettingsPanel {
                 saverFrom = "wallpaper";
                 go("screensaver");
             });
+        } else if (page.equals("screensaver") && !Prefs.saverEnabled(act)) {
+            detailTitle(R.string.screensaver_section);
+            note.setText(act.getString(R.string.screensaver_note));
+            saverScene("off");
         } else if (page.equals("screensaver")) {
-            Ui.fit(title, act.getString(R.string.screensaver_section), headWidth, 52, 30);
+            detailTitle(R.string.screensaver_section);
             String mode = Prefs.saver(act);
             boolean blackPhotoConflict = Prefs.on(act, Prefs.BLACK) && !mode.startsWith("aerial");
             note.setText(act.getString(blackPhotoConflict ? R.string.saver_black_note : R.string.screensaver_note));
@@ -1299,7 +1597,7 @@ final class SettingsPanel {
             boolean mine = Ambient.chosen(act);
             if (canSet) {
                 add(act.getString(R.string.aura_as_the_screensaver),
-                        mine ? act.getString(R.string.saver_on_tv) : act.getString(R.string.off_another_one_is_chosen),
+                        act.getString(mine ? R.string.on : R.string.off),
                         "saver:use", null, () -> {
                             if (!Ambient.choose(act, !Ambient.chosen(act))) {
                                 host.hud(R.drawable.ic_info, act.getString(R.string.the_tv_didnt_allow_that));
@@ -1309,7 +1607,7 @@ final class SettingsPanel {
                         }, mine);
             } else if (adbOn) {
                 add(act.getString(R.string.aura_as_the_screensaver),
-                        mine ? act.getString(R.string.saver_on_tv) : act.getString(R.string.off_another_one_is_chosen),
+                        act.getString(mine ? R.string.on : R.string.off),
                         "saver:use", null, () -> {
                             if (saverBusy) return;
                             saverBusy = true;
@@ -1395,26 +1693,11 @@ final class SettingsPanel {
                     }
                 });
             }
-            section(act.getString(R.string.saver_scene_sec));
-            final List<String> modes = java.util.Arrays.asList(Prefs.SAVERS);
-            String saverText = act.getString(Prefs.SAVER_NAMES[Math.max(0, modes.indexOf(mode))]);
-            addCycler(act.getString(R.string.screensaver), Prefs.aerialSaver(act, mode) ? act.getString(R.string.with_data, saverText) : saverText, Prefs.SAVER, dir -> {
-                int idx = Math.max(0, modes.indexOf(Prefs.saver(act)));
-                String next = modes.get(Compat.mod(idx + dir, modes.size()));
-                int guard = 0;
-                while (android.os.Build.VERSION.SDK_INT < 24 && next.startsWith("aerial") && guard++ < modes.size()) {
-                    idx = modes.indexOf(next);
-                    next = modes.get(Compat.mod(idx + dir, modes.size()));
-                }
-                Prefs.of(act).edit().putString(Prefs.SAVER, next).apply();
-                if (next.startsWith("aerial")) host.hud(R.drawable.ic_info, act.getString(R.string.aerials_use_data));
-                host.applied("saver");
-                build();
-                focusTag(Prefs.SAVER);
-            });
+            saverScene(mode);
             if (mode.equals("auto") && android.os.Build.VERSION.SDK_INT >= 24) {
                 boolean in = Prefs.on(act, Prefs.AERIALS_AUTO);
-                add(act.getString(R.string.aerials_in_auto), act.getString(R.string.with_data, act.getString(in ? R.string.on : R.string.off)), Prefs.AERIALS_AUTO, null, () -> {
+                rowHelp.put(Prefs.AERIALS_AUTO, act.getString(R.string.aerials_use_data));
+                add(act.getString(R.string.aerials_in_auto), act.getString(in ? R.string.on : R.string.off), Prefs.AERIALS_AUTO, null, () -> {
                     Prefs.set(act, Prefs.AERIALS_AUTO, !Prefs.on(act, Prefs.AERIALS_AUTO));
                     if (Prefs.on(act, Prefs.AERIALS_AUTO)) host.hud(R.drawable.ic_info, act.getString(R.string.aerials_use_data));
                     host.applied("saver");
@@ -1437,6 +1720,7 @@ final class SettingsPanel {
                 });
             }
             toggle(act.getString(R.string.saver_clock_overlay), Prefs.SAVER_CLOCK, act.getString(R.string.on), act.getString(R.string.off), "saver");
+            lockNews();
             if (aerialActive) {
                 toggle(act.getString(R.string.aerials_on_metered), Prefs.AERIALS_METERED, act.getString(R.string.on), act.getString(R.string.skipped_photos_show_instead), "saver");
                 toggle(act.getString(R.string.aerial_slow), Prefs.AERIAL_SLOW, act.getString(R.string.on), act.getString(R.string.off), "saver");
@@ -1444,7 +1728,8 @@ final class SettingsPanel {
             if (android.os.Build.VERSION.SDK_INT >= 24) {
                 section(act.getString(R.string.saver_music_sec));
                 boolean scenesOn = Prefs.on(act, Prefs.SCENES);
-                add(act.getString(R.string.music_scenes), act.getString(R.string.with_data, act.getString(scenesOn ? R.string.music_scenes_on : R.string.off)), Prefs.SCENES, null, () -> {
+                rowHelp.put(Prefs.SCENES, act.getString(R.string.aerials_use_data));
+                add(act.getString(R.string.music_scenes), act.getString(scenesOn ? R.string.on : R.string.off), Prefs.SCENES, null, () -> {
                     Prefs.set(act, Prefs.SCENES, !Prefs.on(act, Prefs.SCENES));
                     if (Prefs.on(act, Prefs.SCENES)) host.hud(R.drawable.ic_info, act.getString(R.string.aerials_use_data));
                     host.applied("saver");
@@ -1470,7 +1755,7 @@ final class SettingsPanel {
                 }
             }
         } else if (page.equals("updates")) {
-            Ui.fit(title, act.getString(R.string.updates), headWidth, 52, 30);
+            detailTitle(R.string.updates);
             String mine = Updater.installed(act);
             switch (updateState) {
                 case "checking":
@@ -1489,7 +1774,9 @@ final class SettingsPanel {
                     note.setText(updateNote);
                     break;
                 default:
-                    note.setText(act.getString(R.string.you_have_the_latest_aura));
+                    // the notes of the version that's on the TV stay here to read after the update too
+                    note.setText(act.getString(R.string.you_have_the_latest_aura)
+                            + (release != null && release.version.equals(mine) && !release.notes.isEmpty() ? "\n\n" + release.notes : ""));
             }
             add(act.getString(R.string.installed), mine, "u:mine", () -> { });
             if (release != null && (updateState.equals("available") || updateState.equals("downloading"))) {
@@ -1497,13 +1784,14 @@ final class SettingsPanel {
                         : String.format(java.util.Locale.ROOT, "%.1f MB", release.size / 1048576f), "u:install", this::installUpdate);
             }
             if (!updateState.equals("checking") && !updateState.equals("downloading")) add(act.getString(R.string.check_again), "", "u:check", this::checkUpdate);
+            if (!updateState.equals("downloading") && !Profiles.kids(act)) add(act.getString(R.string.whats_new), "", "u:new", host::whatsNew);
             // the way round a TV whose installer won't take Aura's own updates (seen on Fire TV)
             final Intent downloader = updateState.equals("error")
                     ? act.getPackageManager().getLaunchIntentForPackage("com.esaba.downloader") : null;
             if (downloader != null) add(act.getString(R.string.open_downloader), act.getString(R.string.type_the_code_4172997), "u:downloader",
                     () -> host.open(downloader.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), panel));
         } else if (page.equals("drop")) {
-            Ui.fit(title, act.getString(R.string.from_your_phone), headWidth, 52, 30);
+            detailTitle(R.string.from_your_phone);
             note.setText(act.getString(R.string.point_your_phones_camera_at));
             LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(200));
             cl.bottomMargin = Ui.dp(8);
@@ -1512,7 +1800,7 @@ final class SettingsPanel {
             if (dropCard == null) dropCard = dropCard(drop != null ? drop.url() : null);
             if (dropCard.getParent() instanceof ViewGroup) ((ViewGroup) dropCard.getParent()).removeView(dropCard);
             rows.addView(dropCard, cl);
-            toggle(act.getString(R.string.show), Prefs.MINE_ONLY, act.getString(R.string.only_your_photos), act.getString(R.string.everything), "photos");
+            toggle(act.getString(R.string.only_your_photos), Prefs.MINE_ONLY, act.getString(R.string.on), act.getString(R.string.off), "photos");
             int n = Mine.count(act), keeps = Mine.keep(act);
             if (n > 0) add(act.getString(R.string.your_photos), act.getString(R.string.n_of_m_on_the_tv, n, keeps), "photos", () -> {
                 confirmPhoto = null;
@@ -1548,7 +1836,7 @@ final class SettingsPanel {
             companionHint.setText(act.getString(R.string.open_companion_web_sub));
             rows.addView(companionHint, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         } else if (page.equals("photos")) {
-            Ui.fit(title, act.getString(R.string.your_photos), headWidth, 52, 30);
+            detailTitle(R.string.your_photos);
             note.setText(act.getString(R.string.everything_sent_from_your_phone));
             org.json.JSONArray list = Mine.list(act);
             for (int i = 0; i < list.length(); i++) {
@@ -1585,7 +1873,7 @@ final class SettingsPanel {
         } else if (page.equals("picks")) {
             buildPicks();
         } else if (page.equals("genres")) {
-            Ui.fit(title, act.getString(R.string.genres), headWidth, 52, 30);
+            detailTitle(R.string.genres);
             note.setText(act.getString(R.string.picks_come_from_any_of));
             java.util.Set<String> g = Picks.genres(act);
             add(act.getString(R.string.any_genre), g.isEmpty() ? act.getString(R.string.on) : "", "g:any", () -> {
@@ -1602,16 +1890,16 @@ final class SettingsPanel {
                 }, on);
             }
         } else if (page.equals("pair")) {
-            Ui.fit(title, act.getString(R.string.wireless_debugging), headWidth, 52, 30);
+            detailTitle(R.string.wireless_debugging);
             note.setText(act.getString(R.string.in_developer_options_switch_on));
             if (keyCard != null) rows.addView(keyCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(200)));
             add(act.getString(R.string.developer_options), "", "pair:dev", () -> host.open(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS), panel));
         } else if (page.equals("backup")) {
-            Ui.fit(title, act.getString(R.string.your_setup), headWidth, 52, 30);
+            detailTitle(R.string.your_setup);
             note.setText(act.getString(R.string.save_your_profiles_app_order));
             if (keyCard != null) rows.addView(keyCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(200)));
         } else if (page.equals("trouble")) {
-            Ui.fit(title, act.getString(R.string.problem_reports), headWidth, 52, 30);
+            detailTitle(R.string.problem_reports);
             boolean any = false;
             for (Trouble.Item i : troubles) any |= i.problem;
             note.setText((any ? "" : act.getString(R.string.nothing_has_gone_wrong) + "\n\n") + act.getString(R.string.when_something_goes_wrong_aura));
@@ -1645,7 +1933,7 @@ final class SettingsPanel {
                 }, "trouble-clear").start();
             });
         } else if (page.equals("art")) {
-            Ui.fit(title, artLabel, headWidth, 52, 30);
+            detailTitle(artLabel);
             note.setText(act.getString(R.string.your_own_picture_for_its));
             if (keyCard != null) rows.addView(keyCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(200)));
             if (Art.has(act, artPkg)) add(act.getString(R.string.use_the_apps_own), "", "art:reset", () -> {
@@ -1655,7 +1943,7 @@ final class SettingsPanel {
                 build();
             });
         } else if (page.equals("sources")) {
-            Ui.fit(title, act.getString(R.string.photo_sources), headWidth, 52, 30);
+            detailTitle(R.string.photo_sources);
             note.setText(act.getString(R.string.where_the_walls_photographs_come));
             toggle("Windows Spotlight", Prefs.SRC_SPOTLIGHT, act.getString(R.string.on), act.getString(R.string.off), "sources");
             toggle("Bing", Prefs.SRC_BING, act.getString(R.string.on), act.getString(R.string.off), "sources");
@@ -1678,24 +1966,45 @@ final class SettingsPanel {
                 add(act.getString(R.string.unsplash_key), act.getString(R.string.saved_send_a_new_one), "src:key", this::openUnsplashDrop);
             }
         } else if (page.equals("unsplashphone")) {
-            Ui.fit(title, act.getString(R.string.unsplash_key), headWidth, 52, 30);
+            detailTitle(R.string.unsplash_key);
             note.setText(act.getString(R.string.scan_the_code_then_paste));
             if (keyCard != null) rows.addView(keyCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(200)));
         } else if (page.equals("fanartphone")) {
-            Ui.fit(title, act.getString(R.string.fanart_key), headWidth, 52, 30);
+            detailTitle(R.string.fanart_key);
             note.setText(act.getString(R.string.scan_the_code_then_paste_fanart));
             if (keyCard != null) rows.addView(keyCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(200)));
         } else if (page.equals("tmdbphone")) {
-            Ui.fit(title, act.getString(R.string.tmdb_key), headWidth, 52, 30);
+            detailTitle(R.string.tmdb_key);
             note.setText(act.getString(R.string.scan_the_code_then_paste_2));
             if (keyCard != null) rows.addView(keyCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(200)));
         } else if (page.equals("tmdbauth")) {
-            Ui.fit(title, act.getString(R.string.tmdb_account), headWidth, 52, 30);
+            detailTitle(R.string.tmdb_account);
             note.setText(act.getString(R.string.scan_the_code_sign_in));
             if (authCard != null) rows.addView(authCard, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(200)));
         } else if (page.equals("cats")) {
-            Ui.fit(title, act.getString(R.string.categories), headWidth, 52, 30);
+            detailTitle(R.string.categories);
             note.setText(act.getString(R.string.categories_note));
+            if (!Prefs.tvos(act) && !Profiles.kids(act)) {
+                String curMode = Prefs.homeTabs(act);
+                int idx = java.util.Arrays.asList(Prefs.HOME_TAB_MODES).indexOf(curMode);
+                if (idx < 0) idx = 0;
+                final int curIdx = idx;
+                Runnable stepTabs = () -> {
+                    int next = (curIdx + 1) % Prefs.HOME_TAB_MODES.length;
+                    Prefs.setHomeTabs(act, Prefs.HOME_TAB_MODES[next]);
+                    host.applied("home_tabs");
+                    build();
+                    focusTag("cat:home_tabs");
+                };
+                add(act.getString(R.string.home_tabs_setting), act.getString(Prefs.HOME_TAB_LABELS[curIdx]), "cat:home_tabs", stepTabs);
+                steppers.put("cat:home_tabs", dir -> {
+                    int next = Compat.mod(curIdx + dir, Prefs.HOME_TAB_MODES.length);
+                    Prefs.setHomeTabs(act, Prefs.HOME_TAB_MODES[next]);
+                    host.applied("home_tabs");
+                    build();
+                    focusTag("cat:home_tabs");
+                });
+            }
             for (Categories.Cat k : Categories.all(act)) {
                 final String id = k.id;
                 add(Categories.name(act, k), k.hidden ? act.getString(R.string.hidden) : catEmpty(k) ? act.getString(R.string.empty_not_shown) : act.getString(Categories.sortName(k.sort)), "cat:" + id, () -> {
@@ -1708,10 +2017,19 @@ final class SettingsPanel {
             buildCategory();
         } else if (page.equals("debloat")) {
             buildDebloat();
+        } else if (page.equals("role") && !Profiles.kids(act)) {
+            buildHomeTest();
         } else if (page.equals("tv")) {
             buildTv();
         } else if (page.equals("a11y")) {
-            Ui.fit(title, act.getString(R.string.accessibility_section), headWidth, 52, 30);
+            // A large text or high contrast change must reach the rail as soon as we go Back.
+            if (categories != null) {
+                categories.releasePreview();
+                panel.removeView(categories);
+                categories = null;
+                stylePreview = null;
+            }
+            detailTitle(R.string.accessibility_section);
             note.setText(act.getString(R.string.accessibility_preset_sub));
             boolean presetOn = Prefs.accessibilityPresetOn(act);
             add(act.getString(R.string.accessibility_preset), act.getString(presetOn ? R.string.on : R.string.off), "a11y_preset", null, () -> {
@@ -1724,7 +2042,7 @@ final class SettingsPanel {
             toggle(act.getString(R.string.high_contrast), Prefs.HIGH_CONTRAST, act.getString(R.string.on), act.getString(R.string.off), "a11y");
             toggle(act.getString(R.string.reduce_motion), Prefs.REDUCE_MOTION, act.getString(R.string.on), act.getString(R.string.off), "a11y");
         } else if (page.equals("actions")) {
-            Ui.fit(title, act.getString(R.string.quick_actions), headWidth, 52, 30);
+            detailTitle(R.string.quick_actions);
             note.setText(act.getString(R.string.quick_actions_sub));
             boolean gm = QuickActions.gameModeOn(act);
             add(act.getString(R.string.game_mode), act.getString(gm ? R.string.on : R.string.off), "gamemode", null, () -> {
@@ -1757,13 +2075,14 @@ final class SettingsPanel {
             }
             add(act.getString(R.string.open_companion_web), "", "companion_actions", () -> go("drop"));
         } else if (page.equals("bedtime")) {
-            Ui.fit(title, act.getString(R.string.bedtime_schedule), headWidth, 52, 30);
+            detailTitle(R.string.bedtime_schedule);
             note.setText(act.getString(R.string.bedtime_schedule_sub));
             Bedtime.Config cfg = Bedtime.load(act);
             add(act.getString(R.string.bedtime_enabled), act.getString(cfg.enabled ? R.string.on : R.string.off), "bt_on", null, () -> {
                 Bedtime.Config c = Bedtime.load(act);
                 c.enabled = !c.enabled;
                 Bedtime.save(act, c);
+                if (c.enabled) Power.offerWarnings(act);
                 host.applied("schedule");
                 build();
                 focusTag("bt_on");
@@ -1833,12 +2152,12 @@ final class SettingsPanel {
         } else if (page.equals("keys")) {
             buildKeys();
         } else if (page.equals("companion") && !AuraLink.available) {
-            Ui.fit(title, act.getString(R.string.aura_companion), headWidth, 52, 30);
+            detailTitle(R.string.aura_companion);
             note.setText(act.getString(R.string.companion_coming_soon));
             // one quiet row, so the page has something to hold focus
             add(act.getString(R.string.aura_companion), act.getString(R.string.coming_soon), "comp:soon", () -> { });
         } else if (page.equals("companion")) {
-            Ui.fit(title, act.getString(R.string.aura_companion), headWidth, 52, 30);
+            detailTitle(R.string.aura_companion);
             note.setText(act.getString(R.string.companion_note));
             boolean on = AuraLink.isEnabled(act);
             add(act.getString(R.string.aura_companion),
@@ -1865,39 +2184,31 @@ final class SettingsPanel {
                 }
             }
             addNightGlass("comp:night");
-        } else {
-            Ui.fit(title, act.getString(R.string.settings), headWidth, 52, 30);
-            Weather.Now w = Weather.now(act);
-            note.setText(act.getString(R.string.changes_apply_at_once_everything));
+        } else if (atRoot() && group == Group.TV) {
             boolean kids = Profiles.kids(act);
             boolean setupDone = !kids && Adb.on(act);
             if (!kids && !setupDone) addSetupCard();
-            // only while Android still sends Home to another launcher: Android asks, or (Google TV,
-            // Fire TV, which keep Home whatever is chosen) the Home button service takes it over
-            if (!HomeRole.held(act)) {
-                boolean taken = HomeKeys.on(act) && HomeKeys.takeover(act);
-                add(act.getString(R.string.home_button), taken ? act.getString(R.string.opens_aura) : act.getString(R.string.opens_name_ok_to_change, HomeRole.other(act)), "role", () -> {
-                    // where only setup can take Home over, straight to the page that does it
-                    if (HomeRole.needsSetup(act) && !HomeKeys.set(act, true) && !HomeRole.byHand(act)) {
-                        go("tv");
-                        return;
-                    }
-                    String m = HomeRole.make(act);
-                    if (m != null) host.hud(m.equals(act.getString(R.string.home_now_opens_aura)) || m.equals(act.getString(R.string.home_already_opens_aura))
-                            ? R.drawable.ic_check : R.drawable.ic_info, m);
-                    build();
-                    focusTag("role");
+            if (!kids) {
+                HomeRole.Route route = HomeRole.route(act);
+                add(act.getString(R.string.home_button), homeStatus(route), "role", () -> {
+                    HomeRole.Route current = HomeRole.route(act);
+                    if (current == HomeRole.Route.EXTERNAL) go("tv");
+                    else if (current == HomeRole.Route.APP && !HomeRole.setupOwnsHome(act) && !HomeKeys.wanted(act)) requestHome();
+                    else go("role");
                 });
             }
-            section(act.getString(R.string.home_screen_2));
-            add(act.getString(R.string.home_screen), act.getString(Prefs.tvos(act) ? R.string.settings_style_tvos : R.string.settings_style_aura), "home", () -> go("home"));
-            add(act.getString(R.string.wallpaper), wallpaperSummary(), "wallpaper", () -> go("wallpaper"));
+            if (setupDone) {
+                add(act.getString(R.string.set_up_on_this_tv),
+                        act.getString(Adb.unguarded(act) ? R.string.connected_open_to_your_wi : R.string.setup_card_done_pill),
+                        "tv", () -> go("tv"));
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 28) add(act.getString(R.string.block_ads), Shield.on(act) ? act.getString(R.string.on_value, Shield.name(act)) : act.getString(R.string.off), "shield", () -> go("shield"));
             add(act.getString(R.string.screensaver_section), screensaverSummary(), "screensaver", () -> go("screensaver"));
+            add(act.getString(R.string.android_settings), "", "android", () -> host.open(new Intent(Settings.ACTION_SETTINGS), panel));
+        } else if (atRoot() && group == Group.PERSONAL) {
             add(act.getString(R.string.profile), Profiles.name(act), "profiles", host::whoIsWatching);
-            add(act.getString(R.string.hidden_apps), String.valueOf(Prefs.hidden(act).size()), "hidden", () -> go("apps"));
-            if (!Profiles.kids(act)) add(act.getString(R.string.tonights_pick), !Prefs.on(act, Prefs.PICKS) ? act.getString(R.string.off) : Picks.tmdb(act) ? picksSummary() : act.getString(R.string.shows_value, Picks.genreSummary(act)),
-                    "picks", () -> go("picks"));
             toggle(act.getString(R.string.weather), Prefs.WEATHER, act.getString(R.string.on), act.getString(R.string.off), "weather");
+            Weather.Now w = Weather.visible(act);
             boolean manual = Prefs.device(act).getBoolean("geo_manual", false);
             String place = w != null && !w.city.isEmpty() ? w.city : act.getString(R.string.not_found_yet);
             add(act.getString(R.string.weather_city), manual ? place : act.getString(R.string.auto_value, place), "city", this::askCity);
@@ -1918,28 +2229,7 @@ final class SettingsPanel {
                 host.applied("weather");
                 build();
             });
-            section(act.getString(R.string.you));
-            int mine = Mine.count(act);
-            add(act.getString(R.string.from_your_phone), mine > 0 ? act.getString(R.string.n_of_m_on_the_tv, mine, Mine.keep(act)) : act.getString(R.string.photos_gifs_apps), "drop", this::openDrop);
-            int peers = AuraLink.pairedCount(act);
-            add(act.getString(R.string.aura_companion), !AuraLink.available ? act.getString(R.string.coming_soon)
-                    : !AuraLink.isEnabled(act) ? act.getString(R.string.off)
-                    : peers > 0 ? act.getString(R.string.companion_paired_code, peers, AuraLink.formattedPairCode(act))
-                    : act.getString(R.string.companion_on_code, AuraLink.formattedPairCode(act)), "companion", () -> go("companion"));
-            toggle(act.getString(R.string.play_from_phones_pcs), Prefs.DLNA, act.getString(R.string.on_dlna), act.getString(R.string.off), "dlna");
-            section(act.getString(R.string.this_tv));
-            if (setupDone) {
-                add(act.getString(R.string.set_up_on_this_tv),
-                        act.getString(Adb.unguarded(act) ? R.string.connected_open_to_your_wi : R.string.setup_card_done_pill),
-                        "tv", () -> go("tv"));
-            }
-            // Private DNS arrived with Android 9: older TVs don't get the row at all
-            if (android.os.Build.VERSION.SDK_INT >= 28) add(act.getString(R.string.block_ads), Shield.on(act) ? act.getString(R.string.on_value, Shield.name(act)) : act.getString(R.string.off), "shield", () -> go("shield"));
-            // OK on the row may take you to set-up; a sideways press never jumps pages
-            steppers.put("anim", dir -> cycleAnim(dir, false));
-            add(act.getString(R.string.animations), animLabel(), "anim", () -> cycleAnim(1, true));
-            add(act.getString(R.string.android_settings), "", "android", () -> host.open(new Intent(Settings.ACTION_SETTINGS), panel));
-            section("AURA");
+        } else if (atRoot() && group == Group.AURA) {
             add(act.getString(R.string.your_setup), act.getString(R.string.save_to_your_phone_or), "backup", this::openBackup);
             int problems = Trouble.count(act);
             add(act.getString(R.string.problem_reports), problems == 0 ? act.getString(R.string.none_lately) : act.getResources().getQuantityString(R.plurals.n_notes_read_on_your_phone, problems, problems),
@@ -1967,7 +2257,15 @@ final class SettingsPanel {
                     }
                 }
             }
+            section(act.getString(R.string.settings_manage));
             add(act.getString(R.string.remove_aura), confirmRemove ? act.getString(R.string.press_ok_again) : act.getString(R.string.puts_the_tv_back_first), "remove", this::removeAura);
+        } else {
+            // Unknown legacy links must remain navigable, including on a Kids profile.
+            page = "";
+            entry = null;
+            group = Group.HOME;
+            build();
+            return;
         }
         if (!samePage) {
             scroll.scrollTo(0, 0);
@@ -1988,6 +2286,14 @@ final class SettingsPanel {
             R.string.night_glass_cinema, R.string.night_glass_late};
 
     /** Night Glass preset cycler: Off -> Evening (25%/4600K) -> Cinema (45%/3600K) -> Late night (65%/2900K). */
+    private void shortcutOption(String id, String label, String selected) {
+        add(label, id.equals(selected) ? "✓" : "", "dest:" + id, () -> {
+            HomeShortcut.set(act, id, label);
+            host.applied(HomeShortcut.KEY);
+            go("", HomeShortcut.KEY);
+        });
+    }
+
     private void addNightGlass(final String tag) {
         int dim = NightGlass.dim(act);
         boolean active = NightGlass.active(act);
@@ -2005,6 +2311,63 @@ final class SettingsPanel {
     private void addCycler(String label, String value, String tag, Stepper stepper) {
         steppers.put(tag, stepper);
         add(label, value, tag, () -> stepper.step(1));
+    }
+
+    private int tileIndex() {
+        if (tileDraft >= 0) return tileDraft;
+        return Math.max(0, java.util.Arrays.asList(Prefs.TILE_STYLES).indexOf(Prefs.tileStyle(act)));
+    }
+
+    private String tileLabel() {
+        int index = tileIndex();
+        return act.getString(Prefs.TILE_NAMES[index]);
+    }
+
+    /** A draft has no effect on the grid, preferences, artwork cache or the switcher. */
+    private void previewTiles(int direction) {
+        tileDraft = Compat.mod(tileIndex() + direction, Prefs.TILE_STYLES.length);
+        previewOwner = Profiles.current(act);
+        showTileChoice();
+    }
+
+    private void showTileChoice() {
+        View tile = rows.findViewWithTag("tiles");
+        if (tile == null) return;
+        TextView value = (TextView) tile.findViewWithTag("value");
+        String label = tileLabel();
+        value.setText(label);
+        tile.setContentDescription(act.getString(R.string.tiles) + ", " + label);
+        if (tile.isFocused()) {
+            categories.preview(tileIndex(), host);
+            help.setText(tileDraft < 0 ? R.string.settings_try_tiles : R.string.settings_apply_tiles);
+        }
+    }
+
+    private void chooseTiles() {
+        if (tileDraft < 0) {
+            previewTiles(1);
+            return;
+        }
+        String style = Prefs.TILE_STYLES[tileDraft];
+        boolean changed = Profiles.current(act).equals(previewOwner) && !style.equals(Prefs.tileStyle(act));
+        clearTileDraft();
+        if (changed) {
+            Prefs.of(act).edit().putString(Prefs.TILE_STYLE, style).apply();
+            host.applied("tiles");
+        }
+        showTileChoice();
+        focusTag("tiles");
+    }
+
+    private void clearTileDraft() {
+        tileDraft = -1;
+        previewOwner = null;
+    }
+
+    private void cancelTilePreview() {
+        if (tileDraft < 0) return;
+        clearTileDraft();
+        showTileChoice();
     }
 
     // ---- tonight's pick -------------------------------------------------------------------------
@@ -2034,17 +2397,9 @@ final class SettingsPanel {
         host.applied("sources");
     }
 
-    /** "Trending this week · films and shows", "Your TMDB watchlist", "Top rated · shows". */
-    private String picksSummary() {
-        String src = Picks.source(act);
-        if (src.equals("watchlist")) return act.getString(R.string.your_tmdb_watchlist);
-        String what = act.getString(Picks.KIND_WORDS[java.util.Arrays.asList(Picks.KINDS).indexOf(Picks.kind(act))]);
-        return act.getString(Picks.SOURCE_NAMES[java.util.Arrays.asList(Picks.SOURCES).indexOf(src)]) + " · " + what;
-    }
-
     /** Where picks come from, what kind, which genres, how good, how new: OK on each changes it. */
     private void buildPicks() {
-        Ui.fit(title, act.getString(R.string.tonights_pick), headWidth, 52, 30);
+        detailTitle(R.string.tonights_pick);
         boolean tmdb = Picks.tmdb(act), on = Prefs.on(act, Prefs.PICKS);
         note.setText(tmdb ? act.getString(R.string.films_and_shows_from_tmdb)
                 : act.getString(R.string.top_rated_shows_from_tvmaze));
@@ -2573,17 +2928,17 @@ final class SettingsPanel {
     private static final String[] KEY_ACTIONS = {
             HomeKeys.ACTION_NIGHT_GLASS, HomeKeys.ACTION_SCREEN_OFF, HomeKeys.ACTION_CC,
             HomeKeys.ACTION_INPUTS, HomeKeys.ACTION_SWITCHER, HomeKeys.ACTION_ALL_APPS,
-            HomeKeys.ACTION_TV_SETTINGS
+            HomeKeys.ACTION_TV_SETTINGS, HomeKeys.ACTION_SKIP, HomeKeys.ACTION_APP_FLIP
     };
     private static final int[] KEY_ACTION_NAMES = {
             R.string.key_action_night_glass, R.string.key_action_screen_off, R.string.key_action_cc,
             R.string.key_action_inputs, R.string.key_action_switcher, R.string.key_action_all_apps,
-            R.string.android_settings
+            R.string.android_settings, R.string.key_action_skip, R.string.key_action_app_flip
     };
 
     /** Remote buttons: press one, pick an Aura action or an app; the list of those given so far, each removable. */
     private void buildKeys() {
-        Ui.fit(title, act.getString(R.string.remote_buttons), headWidth, 52, 30);
+        detailTitle(R.string.remote_buttons);
         if (newKey != null) {
             final String id = HomeKeys.id(newKey[0], newKey[1]);
             note.setText(act.getString(R.string.which_app_should_open, HomeKeys.keyName(id)));
@@ -2688,10 +3043,95 @@ final class SettingsPanel {
         rows.postDelayed(teachTimeout, 30_000);
     }
 
+    private String homeStatus(HomeRole.Route route) {
+        if (HomeRole.needsRetest(act, route)) return act.getString(R.string.home_again);
+        if (HomeRole.confirmed(act, route)) return act.getString(Prefs.device(act).getBoolean(HomeRole.SURVIVED, false)
+                ? R.string.home_survived : R.string.home_confirmed);
+        switch (route) {
+            case DEFAULT: return act.getString(R.string.home_default_test);
+            case REDIRECT: return act.getString(R.string.opens_aura);
+            case STARTING: return act.getString(R.string.home_pending);
+            case EXTERNAL: return act.getString(R.string.app_info);
+            default: return act.getString(R.string.opens_name_ok_to_change, HomeRole.other(act));
+        }
+    }
+
+    private void requestHome() {
+        if (Profiles.kids(act)) return;
+        if (HomeRole.external(act) || (HomeRole.needsSetup(act) && !HomeRole.byHand(act)
+                && !Compat.granted(act, android.Manifest.permission.WRITE_SECURE_SETTINGS))) {
+            go("tv");
+            return;
+        }
+        String message = HomeRole.make(act);
+        if (message != null) host.hud(R.drawable.ic_info, message);
+        if (HomeRole.route(act) == HomeRole.Route.APP && !HomeRole.waiting && message != null) {
+            go("tv");
+            return;
+        }
+        build();
+        focusTag("role");
+    }
+
+    private void buildHomeTest() {
+        HomeRole.Route route = HomeRole.route(act);
+        detailTitle(R.string.home_button);
+        boolean setup = HomeRole.setupOwnsHome(act);
+        if (setup) {
+            section(act.getString(R.string.home_setup_active));
+            add(act.getString(R.string.android_settings), "", "role:settings",
+                    () -> host.open(new Intent(Settings.ACTION_SETTINGS), panel));
+        }
+        if (route == HomeRole.Route.APP || route == HomeRole.Route.EXTERNAL) {
+            note.setText(setup ? act.getString(R.string.home_setup_help) :
+                    HomeKeys.wanted(act) ? act.getString(R.string.home_keys_stopped) : homeStatus(route));
+            add(act.getString(R.string.make_aura_your_home), "", "role:setup", this::requestHome);
+            return;
+        }
+        note.setText(act.getString(HomeRole.needsRetest(act, route) ? R.string.home_retest_help :
+                route.testable() ? R.string.home_test_how : R.string.home_pending_detail));
+        // Opening Settings or returning with Back is inconclusive. Default focus is a harmless recheck.
+        add(act.getString(R.string.home_recheck), homeStatus(route), "role:refresh", this::build);
+        if (route.testable()) {
+            add(act.getString(R.string.home_test_yes), "", "role:yes", () -> {
+                if (HomeRole.confirm(act, route)) go("", "role");
+                else build();
+            });
+            add(act.getString(R.string.home_test_no), "", "role:no", () -> {
+                HomeRole.forgetTest(act);
+                go("tv");
+            });
+        } else {
+            add(act.getString(R.string.set_up_on_this_tv), "", "role:setup", () -> go("tv"));
+        }
+        if (route != HomeRole.Route.DEFAULT) {
+            add(act.getString(R.string.home_restore), HomeRole.other(act), "role:restore", () -> {
+                HomeKeys.setTakeover(act, false);
+                go("", "role");
+            });
+        } else {
+            Intent chooser = new Intent(Settings.ACTION_HOME_SETTINGS);
+            if (HomeRole.real(act, chooser)) {
+                add(act.getString(R.string.android_settings), "", "role:chooser", () -> host.open(chooser, panel));
+            }
+        }
+    }
+
     /** Set up on this TV: connect to the TV's own debugging port, then grant what a PC would. */
     private void buildTv() {
-        Ui.fit(title, act.getString(R.string.set_up_on_this_tv), headWidth, 52, 30);
+        detailTitle(R.string.set_up_on_this_tv);
+        if (HomeRole.external(act)) {
+            note.setText(act.getString(R.string.move_aura_internal));
+            add(act.getString(R.string.app_info), "", "adb:storage", () ->
+                    host.open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            android.net.Uri.parse("package:" + act.getPackageName())), panel));
+            return;
+        }
         note.setText(adbNote());
+        if (act instanceof HomeActivity && !Profiles.kids(act) && !Adb.on(act) && (Trouble.fireTv(act) || adbState.equals(Adb.SHUT))) {
+            add(act.getString(R.string.from_a_computer), act.getString(R.string.home_button),
+                    "adb:pc", () -> ((HomeActivity) act).openComputerSetup());
+        }
         add(act.getString(R.string.connect), adbState.equals("asking") ? act.getString(R.string.waiting_for_you) : Adb.on(act) ? act.getString(R.string.connected) : act.getString(R.string.not_connected_2), "adb:connect", this::adbConnect);
         if (setupNote.isEmpty()) setupNote = Prefs.device(act).getString("setup_note", "");
         if (Adb.on(act)) add(act.getString(R.string.free_up_memory), act.getString(R.string.free_up_memory_sub), "debloat", () -> {
@@ -2699,7 +3139,7 @@ final class SettingsPanel {
             dbFound = null;
             go("debloat");
         });
-        if (Adb.on(act)) add(act.getString(R.string.switch_everything_on), setupNote.isEmpty() ? act.getResources().getQuantityString(R.plurals.n_extras, Adb.setup(act).length, Adb.setup(act).length) : setupNote, "adb:setup", this::adbSetup);
+        if (Adb.on(act) || setupRunning) add(act.getString(R.string.switch_everything_on), setupNote.isEmpty() ? act.getResources().getQuantityString(R.plurals.n_extras, Adb.setup(act).length, Adb.setup(act).length) : setupNote, "adb:setup", this::adbSetup);
         // the TV's own home screen, switched off (never Google TV's or Xiaomi's), or back on: Google TV's
         // in its own words, any other by its name
         Object[] home = tvHomeInfo();
@@ -2716,7 +3156,7 @@ final class SettingsPanel {
             }
         }
         // newer TVs without plain network debugging: wireless debugging, paired with a code typed on the phone
-        if (!Adb.on(act) && Adb.wireless()) add(act.getString(R.string.use_wireless_debugging), act.getString(R.string.pair_with_a_code), "adb:pair", this::openPair);
+        if (!Adb.on(act) && Adb.wireless(act)) add(act.getString(R.string.use_wireless_debugging), act.getString(R.string.pair_with_a_code), "adb:pair", this::openPair);
         // the open door shuts with a setting Aura may change once setup has granted it
         if (Adb.on(act) && Adb.unguarded(act) && Compat.granted(act, android.Manifest.permission.WRITE_SECURE_SETTINGS)) {
             add(act.getString(R.string.turn_network_debugging_off), confirmAdbOff ? act.getString(R.string.press_ok_again) : act.getString(R.string.closes_the_open_door), "adb:off", this::adbOff);
@@ -2727,7 +3167,7 @@ final class SettingsPanel {
         boolean dev = Adb.devOptionsOn(act), fire = Trouble.fireTv(act);
         String want = dev ? Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS : Settings.ACTION_DEVICE_INFO_SETTINGS;
         final String devPage = HomeRole.real(act, new Intent(want)) ? want : Settings.ACTION_SETTINGS;
-        String devSays = !dev ? act.getString(fire ? R.string.off_fire_press_name_7 : R.string.off_about_press_build_7)
+        String devSays = !Adb.devOptionsSeen(act) ? act.getString(fire ? R.string.off_fire_press_name_7 : R.string.off_about_press_build_7)
                 : act.getString(devPage.equals(Settings.ACTION_SETTINGS) ? R.string.android_settings : fire ? R.string.adb_debugging_is_here : R.string.usb_debugging_is_here);
         add(act.getString(R.string.developer_options), devSays, "adb:dev", () -> host.open(new Intent(devPage), panel));
         Intent xray = new Intent().setClassName("com.amazon.ssm", "com.amazon.ssm.ControlPanel");
@@ -2791,7 +3231,7 @@ final class SettingsPanel {
     }
 
     private void buildDebloat() {
-        Ui.fit(title, act.getString(R.string.free_up_memory), headWidth, 52, 30);
+        detailTitle(R.string.free_up_memory);
         note.setText(act.getString(R.string.debloat_note));
         String free = freeStorage();
         if (!free.isEmpty()) rowHelp.put("db:cache", act.getString(R.string.trim_cache_sub, free));
@@ -2919,12 +3359,12 @@ final class SettingsPanel {
     private void buildCategory() {
         Categories.Cat k = Categories.find(Categories.all(act), catId);
         if (k == null) {
-            Ui.fit(title, act.getString(R.string.categories), headWidth, 52, 30);
+            detailTitle(R.string.categories);
             note.setText("");
             return;
         }
         final String id = k.id;
-        Ui.fit(title, Categories.name(act, k), headWidth, 52, 30);
+        detailTitle(Categories.name(act, k));
         note.setText(act.getString(k.id.equals(Categories.ALL) ? R.string.category_all_note
                 : k.auto != null ? R.string.category_auto_note : R.string.category_own_note));
         Runnable changed = () -> {
@@ -2973,9 +3413,17 @@ final class SettingsPanel {
     private void toggle(String label, String key, String onText, String offText, String what) {
         boolean on = Prefs.on(act, key);
         add(label, on ? onText : offText, key, null, () -> {
-            Prefs.set(act, key, !Prefs.on(act, key));
+            boolean next = !Prefs.on(act, key);
+            Prefs.set(act, key, next);
             host.applied(what);
-            build();
+            // Standalone switches don't change the wording or visibility of any other option.
+            if (Prefs.PARALLAX.equals(key) || Prefs.INPUT_PREVIEW.equals(key)) {
+                View option = rows.findViewWithTag(key);
+                if (option == null) return;
+                Switch toggle = (Switch) option.findViewWithTag("switch");
+                toggle.on = next;
+                toggle.invalidate();
+            } else build();
             // rebuilding the app grid (tiles, names) takes focus away: stay on the row you pressed
             focusTag(key);
         }, on);
@@ -3100,20 +3548,53 @@ final class SettingsPanel {
                 return act.getString(R.string.aura_is_connected_to_this);
             case Adb.OPEN_DOOR:
                 return act.getString(R.string.careful_this_tv_let_aura);
+            case Adb.SHUT:
+                return act.getString(selfLinkNone || !(act instanceof HomeActivity) ? R.string.debugging_shut_to_apps : R.string.self_link_first);
             case Adb.OFF:
                 return act.getString(Trouble.fireTv(act) ? R.string.fire_debugging_no_answer : R.string.debugging_is_off_in_developer);
             case Adb.DENIED:
-                return act.getString(R.string.android_didnt_let_aura_in);
+                return act.getString(Trouble.fireTv(act) ? R.string.fire_debugging_closed : R.string.android_didnt_let_aura_in);
             case Adb.FAILED:
-                return act.getString(R.string.couldnt_reach_the_tvs_debugging_2);
+                return act.getString(Trouble.fireTv(act) ? R.string.fire_debugging_no_answer : R.string.couldnt_reach_the_tvs_debugging_2);
             default:
+                // Home already comes to Aura: nothing left for a phone or computer to do
+                if (Trouble.fireTv(act)) return act.getString(HomeRole.route(act) == HomeRole.Route.DEFAULT
+                        || HomeRole.route(act) == HomeRole.Route.REDIRECT ? R.string.help_homekeys : R.string.fire_setup_hint);
                 return (HomeRole.keepsHome(act) && !HomeRole.held(act) ? act.getString(R.string.keeps_the_home_button, HomeRole.otherAtStart(act)) + " " : "")
                         + act.getString(R.string.aura_switches_on_its_extras);
         }
     }
 
+    /** A TV that can't ask for {@link SelfLink}: a phone or computer does it. */
+    private boolean selfLinkNone;
+
+    /** The TV's connection request answered. */
+    void selfLinkAnswered(boolean yes) {
+        if (!isOpen() || !page.equals("tv")) return;
+        if (yes) {
+            adbState = "";
+            adbConnect();
+        } else {
+            build();
+        }
+    }
+
     private void adbConnect() {
         if (adbState.equals("asking") || setupRunning) return;
+        if (adbState.equals(Adb.SHUT) && !selfLinkNone && act instanceof HomeActivity) {
+            try {
+                Intent q = SelfLink.question(act);
+                if (q != null) {
+                    act.startActivityForResult(q, SelfLink.REQUEST);
+                    return;
+                }
+            } catch (RuntimeException e) {
+                // a TV without that screen
+                selfLinkNone = true;
+                selfLinkAnswered(false);
+                return;
+            }
+        }
         adbState = "asking";
         build();
         new SafeThread(() -> {
@@ -3121,6 +3602,12 @@ final class SettingsPanel {
             act.runOnUiThread(() -> {
                 adbState = r;
                 if (act.isDestroyed()) return;
+                if (r.equals(Adb.ONCE)) {
+                    // in for setup only: straight on with it
+                    adbState = "";
+                    adbSetup();
+                    return;
+                }
                 if (r.equals(Adb.OK)) host.hud(R.drawable.ic_check, act.getString(R.string.connected_to_this_tv));
                 else if (r.equals(Adb.OPEN_DOOR)) host.hud(R.drawable.ic_info, act.getString(R.string.connected_but_the_tv_never));
                 if (isOpen() && page.equals("tv")) {
@@ -3561,10 +4048,32 @@ final class SettingsPanel {
         return act.getString(R.string.photographs);
     }
 
+    /** The screensaver's scene, Off last; switched off, the page's only row. */
+    private void saverScene(String mode) {
+        section(act.getString(R.string.saver_scene_sec));
+        final List<String> modes = java.util.Arrays.asList(Prefs.SAVERS);
+        String saverText = act.getString(Prefs.SAVER_NAMES[Math.max(0, modes.indexOf(mode))]);
+        addCycler(act.getString(R.string.screensaver), Prefs.aerialSaver(act, mode) ? act.getString(R.string.with_data, saverText) : saverText, Prefs.SAVER, dir -> {
+            int idx = Math.max(0, modes.indexOf(Prefs.saver(act)));
+            String next = modes.get(Compat.mod(idx + dir, modes.size()));
+            int guard = 0;
+            while (android.os.Build.VERSION.SDK_INT < 24 && next.startsWith("aerial") && guard++ < modes.size()) {
+                idx = modes.indexOf(next);
+                next = modes.get(Compat.mod(idx + dir, modes.size()));
+            }
+            Prefs.of(act).edit().putString(Prefs.SAVER, next).apply();
+            if (next.startsWith("aerial")) host.hud(R.drawable.ic_info, act.getString(R.string.aerials_use_data));
+            host.applied("saver");
+            build();
+            focusTag(Prefs.SAVER);
+        });
+    }
+
     private String screensaverSummary() {
         String mode = Prefs.saver(act);
         int idx = Math.max(0, java.util.Arrays.asList(Prefs.SAVERS).indexOf(mode));
         String modeName = act.getString(Prefs.SAVER_NAMES[idx]);
+        if (mode.equals("off")) return modeName;
         return act.getString(Ambient.chosen(act) ? R.string.saver_status_on : R.string.saver_status_off, modeName);
     }
 
@@ -3671,7 +4180,7 @@ final class SettingsPanel {
             public void onActionsChanged() {
                 touchDropIdle();
                 host.applied("actions");
-                if (isOpen() && (page.equals("actions") || page.equals("home"))) {
+                if (isOpen() && (page.equals("actions") || atRoot() && group == Group.REMOTE)) {
                     build();
                 } else if (dropTitle != null && isOpen() && page.equals("drop")) {
                     dropTitle.setText(act.getString(R.string.quick_actions));
@@ -3730,6 +4239,7 @@ final class SettingsPanel {
 
     /** Settings is going away for good (a profile switch, Aura closing): no phone page stays open. */
     void shutDrop() {
+        if (rows == null) return;
         stopDropNow();
         sourcesPending = false;
         rows.removeCallbacks(sourcesLater);
@@ -3884,31 +4394,9 @@ final class SettingsPanel {
         add(label, value, tag, null, run);
     }
 
-    private static final int EDGE = 36;
+    private static final int EDGE = 34;
 
-    /**
-     * Rows near the list's top or bottom edge fade with how far they still are inside it, and are gone
-     * by the time they'd meet the edge: no hard line, no sliced row. An edge with nothing beyond it
-     * (the list's very top or end) doesn't fade.
-     */
-    private void fadeEdges() {
-        if (scroll == null || rows == null) return;
-        int h = scroll.getHeight(), y = scroll.getScrollY();
-        if (h <= 0) return;
-        int max = Math.max(0, rows.getHeight() + scroll.getPaddingTop() + scroll.getPaddingBottom() - h);
-        float e = Ui.dpf(EDGE);
-        for (int i = 0; i < rows.getChildCount(); i++) {
-            View c = rows.getChildAt(i);
-            float top = rows.getTop() + c.getTop() - y, bottom = top + c.getHeight();
-            float a = 1f;
-            if (y > 0) a = Math.min(a, top / e);
-            if (y < max) a = Math.min(a, (h - bottom) / e);
-            float next = Math.max(0f, Math.min(1f, a));
-            if (c.getAlpha() != next) c.setAlpha(next);
-        }
-    }
-
-    /** Updates the whisper-thin scroll rail only when layout or scroll offset actually changes (0 idle frames). */
+    /** Updates the slider only when layout or scroll offset actually changes (0 idle frames). */
     private void syncRail() {
         if (rail == null || scroll == null || rows == null) return;
         int vh = scroll.getHeight();
@@ -3923,7 +4411,7 @@ final class SettingsPanel {
         rail.update(frac, span, true);
     }
 
-    /** Whisper-thin 2 dp brushed-titanium scroll indicator: hidden when the list fits without scrolling. */
+    /** The slider beside a list longer than its pane: where you are, and that there is more. Hidden when the list fits without scrolling. */
     static final class ScrollRail extends View {
         private final android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         private float frac, span = 1f;
@@ -3935,9 +4423,9 @@ final class SettingsPanel {
 
         void update(float f, float s, boolean show) {
             if (!show) {
-                if (shown || getVisibility() != View.GONE) {
+                if (shown || getVisibility() != View.INVISIBLE) {
                     shown = false;
-                    setVisibility(View.GONE);
+                    setVisibility(View.INVISIBLE);
                 }
                 return;
             }
@@ -3958,11 +4446,11 @@ final class SettingsPanel {
             float w = getWidth(), h = getHeight();
             if (w <= 0f || h <= 0f) return;
             float r = w * 0.5f;
-            p.setColor(0x26FFFFFF);
+            p.setColor(0x1FFFFFFF);
             c.drawRoundRect(0f, 0f, w, h, r, r, p);
             float th = Math.min(h, Math.max(Ui.dpf(24), h * span));
             float ty = (h - th) * frac;
-            p.setColor(0x8CFFFFFF);
+            p.setColor(0xD9FFFFFF);
             c.drawRoundRect(0f, ty, w, ty + th, r, r, p);
         }
     }
@@ -3971,7 +4459,7 @@ final class SettingsPanel {
     private void addSetupCard() {
         final int accent = 0xFF2F7BFF, deep = 0xFF1747C8;
         Pad p = new Pad(act, null, 22, 0f);
-        p.row = true;
+        p.quickFocus();
         p.plainColor = 0x1FFFFFFF;
         p.edgeLight = true;
         p.focusScale = 1.03f;
@@ -4083,12 +4571,11 @@ final class SettingsPanel {
         });
     }
 
-    // ---- the look of the list: rows grouped on cards, an icon to each on the main page --------------
+    // ---- detail page icons and grouped options -------------------------------------------------
 
-    /** The colours of the icon tiles, Apple's system colours as tvOS Settings uses them. */
-    private static final int BLUE = 0xFF2F7BFF, TEAL = 0xFF34AADC, INDIGO = 0xFF5E5CE6, VIOLET = 0xFF8E6CFF, ORANGE = 0xFFFF9F0A,
-            GREEN = 0xFF30D158, PINK = 0xFFFF375F, RED = 0xFFFF453A, GREY = 0xFF8E8E93;
-    /** A row's tag → its glyph and colour; also a page's name → the icon its title shows. */
+    private static final int BLUE = 0xFF2F7BFF, TEAL = 0xFF34AADC, INDIGO = 0xFF5E5CE6,
+            ORANGE = 0xFFFF9F0A, GREEN = 0xFF30D158, GREY = 0xFF8E8E93;
+    /** Detail page name → the glyph and colour beside its title. */
     private static final java.util.Map<String, int[]> ICONS = new java.util.HashMap<>();
 
     static {
@@ -4096,49 +4583,44 @@ final class SettingsPanel {
         icon(GREEN, R.drawable.ic_home, "role");
         icon(BLUE, R.drawable.ic_person, "profiles");
         icon(TEAL, R.drawable.ic_photo, "wallpaper", "sources", "unsplashphone", "fanartphone", "art");
-        icon(VIOLET, R.drawable.ic_sparkle, "screensaver");
+        icon(INDIGO, R.drawable.ic_sparkle, "screensaver");
         icon(INDIGO, R.drawable.ic_phone, "drop", "photos");
         icon(TEAL, R.drawable.ic_phone, "companion");
-        icon(VIOLET, R.drawable.ic_cast, Prefs.DLNA);
-        icon(BLUE, R.drawable.ic_apps, "home");
-        icon(BLUE, R.drawable.ic_box, "widgets");
+        icon(BLUE, R.drawable.ic_widgets, "widgets");
         icon(TEAL, R.drawable.ic_apps, "cats", "cat");
-        icon(GREY, R.drawable.ic_hide, "hidden", "apps");
+        icon(GREY, R.drawable.ic_hide, "apps");
         icon(ORANGE, R.drawable.ic_star, "picks", "genres", "tmdbphone", "tmdbauth");
-        icon(TEAL, R.drawable.ic_w_partly, Prefs.WEATHER);
-        icon(GREEN, R.drawable.ic_place, "city", "auto");
-        icon(ORANGE, R.drawable.ic_w_sun, "wx:unit");
         icon(GREEN, R.drawable.ic_shield, "shield");
-        icon(PINK, R.drawable.ic_sparkle, "anim");
         icon(GREEN, R.drawable.ic_sparkle, "debloat");
         icon(BLUE, R.drawable.ic_wifi, "pair");
         icon(ORANGE, R.drawable.ic_bolt, "actions", "keys");
-        icon(GREY, R.drawable.ic_settings, "android", "");
         icon(INDIGO, R.drawable.ic_box, "backup");
         icon(ORANGE, R.drawable.ic_info, "trouble");
         icon(BLUE, R.drawable.ic_download, "updates");
-        icon(RED, R.drawable.ic_trash, "remove");
         icon(TEAL, R.drawable.ic_tune, "a11y");
-        icon(INDIGO, R.drawable.ic_moon, "bedtime", "night", "comp:night");
+        icon(INDIGO, R.drawable.ic_moon, "bedtime");
     }
 
     private static void icon(int color, int res, String... tags) {
         for (String t : tags) ICONS.put(t, new int[]{res, color});
     }
 
-    private final FrameLayout hero;
-    private final android.graphics.drawable.GradientDrawable heroBg;
-    private final android.widget.ImageView heroGlyph;
+    private FrameLayout hero;
+    private android.graphics.drawable.GradientDrawable heroBg;
+    private android.widget.ImageView heroGlyph;
     private int[] heroShown;
 
     /** The large icon beside the list shows {@code tag}'s; one with none of its own keeps what was there. */
     private void hero(String tag) {
         int[] ic = ICONS.get(tag);
+        hero.setVisibility(ic == null ? View.GONE : View.VISIBLE);
         if (ic == null || ic == heroShown) return;
         boolean first = heroShown == null;
         heroShown = ic;
-        heroBg.setColors(shade(ic[1]));
+        heroBg.setColors(new int[]{Ui.alpha(Horizon.accent(), .24f), 0x12273b4b});
+        heroBg.setStroke(Ui.hair(), Ui.alpha(Horizon.accent(), .26f));
         heroGlyph.setImageResource(ic[0]);
+        heroGlyph.setColorFilter(Horizon.accent());
         if (Ui.calm() || first || !isOpen()) return;
         // HIGH: the new icon settles in from a touch smaller, its glyph fading up
         hero.animate().cancel();
@@ -4165,15 +4647,17 @@ final class SettingsPanel {
      * foot, a hairline between each two. A row in focus lifts off it white, as tvOS Settings does.
      */
     private void regroup() {
-        List<View> shown = new java.util.ArrayList<>();
-        for (int i = 0; i < rows.getChildCount(); i++) if (rows.getChildAt(i).getVisibility() != View.GONE) shown.add(rows.getChildAt(i));
-        for (int k = 0; k < shown.size(); k++) {
-            View c = shown.get(k);
-            if (!onCard(c)) continue;
-            boolean top = k == 0 || !onCard(shown.get(k - 1));
-            boolean bottom = k == shown.size() - 1 || !onCard(shown.get(k + 1));
-            ((Segment) c.getBackground()).set(top, bottom);
+        Segment last = null;
+        boolean first = true;
+        for (int i = 0; i < rows.getChildCount(); i++) {
+            View v = rows.getChildAt(i);
+            if (v.getVisibility() == View.GONE) continue;
+            Segment next = onCard(v) ? (Segment) v.getBackground() : null;
+            if (last != null) last.set(first, next == null);
+            first = last == null;
+            last = next;
         }
+        if (last != null) last.set(first, true);
     }
 
     /** A row's share of its card: rounded where the card begins or ends, a hairline under it otherwise. */
@@ -4181,7 +4665,7 @@ final class SettingsPanel {
         private final android.graphics.Paint fill = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG),
                 hair = new android.graphics.Paint();
         private final android.graphics.RectF box = new android.graphics.RectF();
-        private static final int FILL = 0x1AFFFFFF, HAIR = 0x14FFFFFF;
+        private static final int FILL = 0x0affffff, HAIR = 0x16ffffff;
         private boolean top = true, bottom = true;
 
         Segment() {
@@ -4233,9 +4717,9 @@ final class SettingsPanel {
             }
         }
 
-        /** The row over it is lit by {@code f}, 0 to 1: this piece of the card fades as the row turns white. */
+        /** A row beside its line is lit by {@code f}, 0 to 1: the line goes, the card stays whole under the pill. */
         void lit(float f) {
-            setAlpha(Math.round(255 * (1f - f)));
+            hair.setAlpha(Math.round((HAIR >>> 24) * (1f - f)));
             invalidateSelf();
         }
 
@@ -4258,12 +4742,13 @@ final class SettingsPanel {
     /** On or off, as a switch: green when on. Its off track darkens as the row it's in lights white. */
     static final class Switch extends View {
         private final android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        private final boolean on;
+        private boolean on;
         private float lit;
 
         Switch(android.content.Context c, boolean on) {
             super(c);
             this.on = on;
+            setTag("switch");
         }
 
         void lit(float f) {
@@ -4274,16 +4759,16 @@ final class SettingsPanel {
         @Override
         protected void onDraw(android.graphics.Canvas c) {
             float w = getWidth(), h = getHeight(), r = h / 2f;
-            p.setColor(on ? GREEN : Ui.mix(0x3DFFFFFF, 0x2915171B, lit));
+            p.setColor(on ? Ui.mix(Horizon.accent(), 0xff28485b, lit) : Ui.mix(0x42ffffff, 0x4115171B, lit));
             c.drawRoundRect(0, 0, w, h, r, r, p);
-            p.setColor(0xFFFFFFFF);
-            float k = r - Ui.dpf(2);
+            p.setColor(on ? Ui.mix(AuraVista.INK, 0xffffffff, lit) : 0xffffffff);
+            float k = r - Ui.dpf(2.6f);
             c.drawCircle(on ? w - r : r, r, k, p);
         }
     }
 
     private static final java.util.Set<String> NAV_TAGS = new java.util.HashSet<>(java.util.Arrays.asList(
-            "home", "wallpaper", "screensaver", "shield", "apps", "hidden", "cats", "widgets", "a11y", "actions",
+            HomeShortcut.KEY, "myshows", "role", "wallpaper", "screensaver", "shield", "apps", "hidden", "cats", "widgets", "a11y", "actions",
             "bedtime", "profiles", "companion", "drop", "backup", "trouble", "updates", "debloat",
             "tv", "keys", "sources", "picks", "genres", "pk:genres", "pk:phone", "android",
             "pair:dev", "dns:wifi", "adb:pair", "adb:dev", "adb:xray", "photos", "src:unsplash",
@@ -4305,47 +4790,77 @@ final class SettingsPanel {
         add(label, value, tag, thumb, run, null);
     }
 
+    /** Short binary presets fit side by side; longer choices get arrows around their current value. */
+    private void preset(LinearLayout row, Pad pad, String current, int textId) {
+        String text = act.getString(textId);
+        boolean selected = text.equals(current);
+        TextView option = Ui.text(act, 12.5f, Ui.semibold, Ui.IVORY);
+        option.setText(text);
+        option.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        option.setPadding(Ui.dp(10), Ui.dp(5), Ui.dp(10), Ui.dp(5));
+        if (selected) {
+            android.graphics.drawable.GradientDrawable fill = new android.graphics.drawable.GradientDrawable();
+            fill.setColor(Ui.mix(0xff152037, Horizon.accent(), .20f));
+            fill.setCornerRadius(Ui.dpf(13));
+            option.setTextColor(0xfff6faff);
+            option.setBackground(fill);
+        } else pad.tint(option, .73f);
+        option.setOnClickListener(v -> {
+            if (!selected) pad.performClick();
+        });
+        option.setFocusable(false);
+        row.addView(option);
+    }
+
+    private void stepArrow(LinearLayout row, Pad pad, String tag, int direction) {
+        android.widget.ImageView arrow = pad.tint(ControlCenter.icon(act, R.drawable.ic_chevron), .78f);
+        arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        if (direction < 0) arrow.setScaleX(-1f);
+        arrow.setPadding(Ui.dp(5), 0, Ui.dp(5), 0);
+        arrow.setOnClickListener(v -> {
+            Stepper stepper = steppers.get(tag);
+            if (stepper != null) {
+                pad.requestFocusFromTouch();
+                stepper.step(direction);
+            }
+        });
+        arrow.setFocusable(false);
+        row.addView(arrow, new LinearLayout.LayoutParams(Ui.dp(26), ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    /** What a switch already says by itself. */
+    private static final int[] SAID = {R.string.on, R.string.off, R.string.shown, R.string.hidden, R.string.hidden_clean};
+
     /** {@code sw}, when not null: the row is a switch, on or off. */
     private void add(String label, String value, String tag, android.graphics.Bitmap thumb, Runnable run, Boolean sw) {
         String val = value != null ? value : "";
-        Pad p = new Pad(act, null, 16, 0f) {
+        final Switch switchView = sw != null ? new Switch(act, sw) : null;
+        Pad p = new Pad(act, null, 12, 0f) {
             @Override
             public void onInitializeAccessibilityNodeInfo(android.view.accessibility.AccessibilityNodeInfo info) {
                 super.onInitializeAccessibilityNodeInfo(info);
-                if (sw == null) return;
+                if (switchView == null) return;
                 info.setClassName(android.widget.Switch.class.getName());
                 info.setCheckable(true);
-                info.setChecked(sw);
+                info.setChecked(switchView.on);
             }
         };
-        p.row = true;
-        // at rest the card behind it shows through; focused, it lights white over it
+        // at rest the card behind it shows through; focused, a white pill lights inside the card, its
+        // corners running with the card's own (16 less the 4 it stands in)
+        p.inset(4);
+        p.quickFocus();
         p.plainColor = 0;
-        p.edgeLight = false;
-        p.focusScale = 1.015f;
+        p.edgeLight = Ui.highContrast;
+        p.focusScale = 1f;
         p.setTag(tag);
         final Segment card = new Segment();
         p.setBackground(card);
         LinearLayout r = new LinearLayout(act);
         r.setGravity(Gravity.CENTER_VERTICAL);
         boolean picture = thumb != null || tag.startsWith("p:");
-        int[] ic = page.isEmpty() && !picture ? ICONS.get(tag) : null;
-        r.setPadding(Ui.dp(picture ? 6 : ic != null ? 9 : 16), 0, Ui.dp(16), 0);
-        if (ic != null) {
-            // its icon on a small tile of its own colour, as on the main list of tvOS Settings
-            FrameLayout tile = new FrameLayout(act);
-            android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable(
-                    android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM, shade(ic[1]));
-            bg.setCornerRadius(Ui.dpf(7));
-            tile.setBackground(bg);
-            android.widget.ImageView g = new android.widget.ImageView(act);
-            g.setImageResource(ic[0]);
-            g.setColorFilter(0xFFFFFFFF);
-            tile.addView(g, new FrameLayout.LayoutParams(Ui.dp(15), Ui.dp(15), Gravity.CENTER));
-            LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(Ui.dp(24), Ui.dp(24));
-            tl.rightMargin = Ui.dp(11);
-            r.addView(tile, tl);
-        }
+        boolean step = steppers.containsKey(tag);
+        boolean presets = !Ui.isCompact() && ("layout".equals(tag) || Prefs.HOME_APPEARANCE.equals(tag));
+        r.setPadding(Ui.dp(picture ? 6 : 16), 0, Ui.dp(step && !presets ? 8 : 16), 0);
         if (picture) {
             android.widget.ImageView iv = new android.widget.ImageView(act);
             iv.setTag("thumb");
@@ -4363,81 +4878,70 @@ final class SettingsPanel {
             tl.rightMargin = Ui.dp(12);
             r.addView(iv, tl);
         }
-        TextView name = p.tint(Ui.text(act, 13.5f, Ui.semibold, 0xFFFFFFFF), 1f);
+        TextView name = p.tint(Ui.text(act, 15, Ui.medium, 0xFFFFFFFF), 1f);
         name.setText(label);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        name.setPadding(0, 0, Ui.dp(6), 0);
         Ui.shrinkToWidth(name, 11f);
         r.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         // a switch says On or Off by itself: the word only stays when it says more ("On · DLNA")
-        boolean plain = sw != null && (val.equals(act.getString(R.string.on)) || val.equals(act.getString(R.string.off)));
+        boolean plain = false;
+        if (sw != null) for (int word : SAID) plain |= val.equals(act.getString(word));
         final boolean armed = isArmedConfirm(val);
         final TextView armedValue;
-        if (!val.isEmpty() && !plain) {
+        if (step && !presets) stepArrow(r, p, tag, -1);
+        if (presets) {
+            boolean layout = "layout".equals(tag);
+            preset(r, p, val, layout ? R.string.settings_style_aura : R.string.home_appearance_dark);
+            preset(r, p, val, layout ? R.string.settings_style_tvos : R.string.home_appearance_light);
+            armedValue = null;
+        } else if (!val.isEmpty() && !plain) {
             TextView v;
             if (armed) {
                 v = Ui.text(act, 12, Ui.semibold, 0xFFFF5E57);
                 armedValue = v;
             } else {
-                v = p.tint(Ui.text(act, 12, Ui.medium, 0xFFFFFFFF), 0.7f);
+                v = p.tint(Ui.text(act, 13, Ui.medium, 0xFFFFFFFF), 0.79f);
                 armedValue = null;
             }
             Ui.tabular(v);
+            v.setTag("value");
             v.setText(val);
             v.setEllipsize(TextUtils.TruncateAt.END);
-            v.setMaxWidth(Ui.dp(sw != null ? 130 : 185));
+            v.setMaxWidth(Math.min(Ui.dp(sw != null ? 142 : 208), right.getLayoutParams().width * 2 / 5));
             Ui.shrinkToWidth(v, 10f);
             r.addView(v);
         } else {
             armedValue = null;
         }
-        final Switch switchView;
-        if (sw != null) {
-            switchView = new Switch(act, sw);
+        if (switchView != null) {
             switchView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            LinearLayout.LayoutParams swl = new LinearLayout.LayoutParams(Ui.dp(30), Ui.dp(18));
+            LinearLayout.LayoutParams swl = new LinearLayout.LayoutParams(Ui.dp(36), Ui.dp(21));
             swl.leftMargin = Ui.dp(10);
             r.addView(switchView, swl);
-        } else {
-            switchView = null;
-            if (isNavTag(tag)) {
-                android.widget.ImageView chev = p.tint(ControlCenter.icon(act, R.drawable.ic_chevron), 0.45f);
-                LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(Ui.dp(14), Ui.dp(14));
-                cl.leftMargin = Ui.dp(6);
-                r.addView(chev, cl);
-            }
+        } else if (!step && isNavTag(tag)) {
+            android.widget.ImageView chev = p.tint(ControlCenter.icon(act, R.drawable.ic_chevron), 0.8f);
+            LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(Ui.dp(16), Ui.dp(16));
+            cl.leftMargin = Ui.dp(9);
+            r.addView(chev, cl);
         }
-        final LinearLayout arrows;
-        if (steppers.containsKey(tag)) {
-            // Left and Right change the value: Aura's own chevron both ways, shown while the row has focus
-            arrows = new LinearLayout(act);
-            arrows.setGravity(Gravity.CENTER_VERTICAL);
-            arrows.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-            arrows.setVisibility(View.INVISIBLE);
-            for (int k = 0; k < 2; k++) {
-                android.widget.ImageView chev = p.tint(ControlCenter.icon(act, R.drawable.ic_chevron), 0.55f);
-                if (k == 0) chev.setScaleX(-1f);
-                arrows.addView(chev, new LinearLayout.LayoutParams(Ui.dp(12), Ui.dp(12)));
-            }
-            LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            al.setMarginStart(Ui.dp(6));
-            r.addView(arrows, al);
-            p.setContentDescription(val.isEmpty() ? label : label + ", " + val);
-        } else {
-            arrows = null;
-        }
-        // lit, the row is a white pill a little larger than its place on the card: its piece of the
-        // card goes as it lights, and armed destructive text shifts from coral to high-contrast crimson
+        if (step && !presets) stepArrow(r, p, tag, 1);
+        if (step) p.setContentDescription(val.isEmpty() ? label : label + ", " + val);
+        // lit, the lines over and under it go, and armed destructive text shifts from coral to crimson
         p.fillListener = f -> {
             card.lit(f);
+            int at = rows.indexOfChild(p);
+            View over = at > 0 ? rows.getChildAt(at - 1) : null;
+            if (onCard(over) && !over.isFocused()) ((Segment) over.getBackground()).lit(f);
             if (switchView != null) switchView.lit(f);
             if (armedValue != null) armedValue.setTextColor(Ui.mix(0xFFFF5E57, 0xFFC92A2A, f));
         };
         p.addView(r, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         p.onClick = run;
         p.setOnFocusChangeListener((v, has) -> {
-            if (arrows != null) arrows.setVisibility(has ? View.VISIBLE : View.INVISIBLE);
             if (has) explain(tag);
         });
-        LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(Ui.textScale > 1.05f ? 42 : 38));
+        LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(Ui.textScale > 1.05f ? 52 : 43));
         // on a card with the row above it, it sits right under it; the first of a card leaves a gap
         View above = rows.getChildCount() > 0 ? rows.getChildAt(rows.getChildCount() - 1) : null;
         l.topMargin = onCard(above) ? 0 : Ui.dp(4);
@@ -4446,44 +4950,37 @@ final class SettingsPanel {
 
     /** A quiet label over a group of rows; never focused, so the remote moves straight past it. */
     private void section(String name) {
-        TextView t = Ui.caps(act, 8, 0xA6FFFFFF, 0.28f);
+        TextView t = Ui.text(act, 12, Ui.semibold, Horizon.accent());
         t.setTag(SECTION_TAG);
         t.setText(name);
         t.setPadding(Ui.dp(16), 0, 0, 0);
         LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        l.topMargin = Ui.dp(rows.getChildCount() == 0 ? 2 : 18);
-        l.bottomMargin = Ui.dp(3);
+        l.topMargin = Ui.dp(rows.getChildCount() == 0 ? 2 : 11);
+        l.bottomMargin = Ui.dp(4);
         rows.addView(t, l);
     }
 
     /** The focused row's sentence and, on Style, the current layout preview. */
     private void explain(String tag) {
-        if (page.isEmpty()) hero(tag);
-        boolean preview = page.equals("home") && tag.equals("layout");
-        hero.setVisibility(preview ? View.GONE : View.VISIBLE);
-        stylePreview.setVisibility(preview ? View.VISIBLE : View.GONE);
-        if (preview) stylePreview.show(Prefs.tvos(act));
-        Integer id = HELP.get(tag);
-        String text = preview ? act.getString(R.string.settings_style_remote_hint)
-                : rowHelp.containsKey(tag) ? rowHelp.get(tag) : id == null ? "" : act.getString(id);
-        // against the sentence on its way in, not the one fading out: back on the same row mid-fade, it stays
-        if (text.equals(helpTarget)) return;
-        helpTarget = text;
-        help.animate().cancel();
-        // calm swaps the sentence at once: a fade on every step of a held Down costs frames on LOW
-        if (Ui.calm()) {
-            help.setAlpha(1f);
-            help.setText(text);
-            return;
+        if (atRoot()) {
+            lastOption[group.ordinal()] = tag;
+            if ("tiles".equals(tag)) {
+                showTileChoice();
+                return;
+            }
+            cancelTilePreview();
+            categories.guide("layout".equals(tag));
         }
-        help.animate().alpha(0f).setDuration(90).setStartDelay(0).withEndAction(() -> {
+        Integer id = HELP.get(tag);
+        String text = "layout".equals(tag) ? act.getString(R.string.settings_style_remote_hint)
+                : rowHelp.containsKey(tag) ? rowHelp.get(tag) : id == null ? "" : act.getString(id);
+        if (text.isEmpty()) text = act.getString(R.string.settings_controls);
+        if (!TextUtils.equals(text, help.getText())) {
+            // two lines at its own size; a longer one is set a little smaller, so three still fit
+            help.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, helpSize * (text.length() > 138 ? .87f : 1f));
             help.setText(text);
-            help.animate().alpha(1f).setDuration(180).setStartDelay(0).setInterpolator(Ui.SOFT).start();
-        }).start();
+        }
     }
-
-    /** The sentence {@link #help} shows, or is fading to. */
-    private String helpTarget;
 
     private static final java.util.Map<String, Integer> HELP = new java.util.HashMap<>();
     /** Sentences for rows made on the fly (each app on Free up memory), by tag. */
@@ -4495,8 +4992,9 @@ final class SettingsPanel {
         HELP.put("profiles", R.string.help_profiles);
         HELP.put("wallpaper", R.string.help_wallpaper);
         HELP.put("drop", R.string.help_drop);
-        HELP.put("home", R.string.help_home);
         HELP.put("hidden", R.string.help_hidden);
+        HELP.put(HomeShortcut.KEY, R.string.help_home_ok);
+        HELP.put("myshows", R.string.help_my_shows);
         HELP.put("picks", R.string.help_picks);
         HELP.put(Prefs.WEATHER, R.string.help_weather);
         HELP.put("city", R.string.help_city);
@@ -4512,10 +5010,8 @@ final class SettingsPanel {
         HELP.put("updates", R.string.help_updates);
         HELP.put("remove", R.string.help_remove);
         // Home screen
-        HELP.put("layout", R.string.help_layout);
         HELP.put(Prefs.HOME_APPEARANCE, R.string.help_home_appearance);
         HELP.put("dockside", R.string.help_dockside);
-        HELP.put("tiles", R.string.help_tiles);
         HELP.put("grid", R.string.help_grid);
         HELP.put(Prefs.GRID_PAGES, R.string.help_grid_pages);
         HELP.put("names", R.string.help_names);
@@ -4573,6 +5069,8 @@ final class SettingsPanel {
         HELP.put(Prefs.SCENE_KIND, R.string.help_saver_kind);
         HELP.put(Prefs.AERIALS_METERED, R.string.help_saver_metered);
         HELP.put(Prefs.SAVER_CLOCK, R.string.help_saver_clock);
+        HELP.put(LockNews.MODE, R.string.help_lock_news);
+        HELP.put("w:gallery", R.string.help_gallery);
         HELP.put(Prefs.SCENES, R.string.help_saver_music);
         HELP.put(Prefs.BEAT, R.string.help_saver_beat);
         HELP.put("saver:use", R.string.help_saver_use);
@@ -4665,6 +5163,31 @@ final class SettingsPanel {
         city.setVisibility(View.VISIBLE);
         city.requestFocus();
         keyboardFor(city);
+    }
+
+    /** Where the News widget reads from now on; both empty: wherever this TV is. */
+    /** News over photo mode and the screensaver: off, from the widget's place, or from its whole country. */
+    private void lockNews() {
+        if (Profiles.kids(act)) return;
+        String mode = LockNews.mode(act);
+        addCycler(act.getString(R.string.lock_news), mode.isEmpty() ? act.getString(R.string.off) : News.name(act, mode.equals(LockNews.COUNTRY)), LockNews.MODE, dir -> {
+            java.util.List<String> modes = java.util.Arrays.asList(LockNews.modes(act));
+            int at = Math.max(0, modes.indexOf(LockNews.mode(act)));
+            Prefs.of(act).edit().putString(LockNews.MODE, modes.get(Compat.mod(at + dir, modes.size()))).apply();
+            build();
+            focusTag(LockNews.MODE);
+        });
+    }
+
+    private void newsFrom(String country, String region, String tag) {
+        Prefs.of(act).edit().putString(News.COUNTRY, country).putString(News.REGION, region).apply();
+        newsFrom(tag);
+    }
+
+    private void newsFrom(String tag) {
+        host.applied("news");
+        build();
+        focusTag(tag);
     }
 
     /** Open-Meteo's free geocoder (no key) turns the name into coordinates. */

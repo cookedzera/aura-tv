@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Sees which app is in front and the Home key; on Android 11+, may take one picture of the
+<!-- Sees which app is in front and the Home key; looks for a Skip button on screen only when quick
+     controls are opened or the remote's Skip button is pressed (see SkipButton); on Android 11+, may take one picture of the
      screen as Home is pressed inside an app, for the switcher's card (see Previews). -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagRequestFilterKeyEvents"
     android:canRequestFilterKeyEvents="true"
-    android:canRetrieveWindowContent="false"
+    android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:description="@string/home_keys_about"
     android:notificationTimeout="0" />

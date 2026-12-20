@@ -1,0 +1,2 @@
+# shell scripts run on Linux and Macs, where a Windows line end breaks them
+*.sh text eol=lf

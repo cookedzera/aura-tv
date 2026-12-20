@@ -42,7 +42,7 @@ final class Profiles {
     private Profiles() { }
 
     private static SharedPreferences store(Context c) {
-        return c.getSharedPreferences("aura_profiles", Context.MODE_PRIVATE);
+        return Prefs.app(c).getSharedPreferences("aura_profiles", Context.MODE_PRIVATE);
     }
 
     /** Read afresh next time (a backup was just restored). */
@@ -147,7 +147,13 @@ final class Profiles {
     static Profile add(Context c, String name) {
         List<Profile> list = all(c);
         if (list.size() >= MAX) return null;
-        Profile p = new Profile(Long.toString(System.currentTimeMillis(), 36), name, COLORS[list.size() % COLORS.length]);
+        // two made in the same millisecond must not share one id
+        long id = System.currentTimeMillis();
+        for (int i = 0; i < list.size(); i++) if (list.get(i).id.equals(Long.toString(id, 36))) {
+            id++;
+            i = -1;
+        }
+        Profile p = new Profile(Long.toString(id, 36), name, COLORS[list.size() % COLORS.length]);
         list.add(p);
         save(c, list);
         return p;
@@ -209,6 +215,7 @@ final class Profiles {
         // its Most used counts go with it (see Categories.usage)
         c.getSharedPreferences("aura_" + id + "_launches", Context.MODE_PRIVATE).edit().clear().apply();
         Watch.dropProfile(c, id);
+        Watched.dropProfile(c, id);
         if (id.equals(current(c))) use(c, MAIN);
     }
 }

@@ -119,15 +119,15 @@ final class Find extends FrameLayout {
     private static final int MAX = 5, W = 148, H = 84;
 
     private final Host host;
-    private final EditText field;
-    private final Pad clearBtn;
-    private final HorizontalScrollView recentScroll, moreScroll;
-    private final LinearLayout recentRow, moreRow;
+    private EditText field;
+    private Pad clearBtn;
+    private HorizontalScrollView recentScroll, moreScroll;
+    private LinearLayout recentRow, moreRow;
     private LinearLayout results;
-    private final TextView recentLabel, label, moreLabel, everywhere;
-    private final View everywhereRow;
+    private TextView recentLabel, label, moreLabel, everywhere;
+    private View everywhereRow;
     private List<AppRepo.App> cachedApps = Collections.emptyList();
-    private String[] cachedFolded = new String[0];
+    private SearchName[] cachedFolded = new SearchName[0];
     private boolean shown;
     /** The best app match on show, for OK on the keyboard. */
     private AppRepo.App first;
@@ -140,6 +140,9 @@ final class Find extends FrameLayout {
         setVisibility(GONE);
         setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
         setClipChildren(false);
+    }
+
+    private void buildContent(Context c, Host h) {
         GlassFrame veil = new GlassFrame(c, h.backdrop(), 0, 0.62f);
         veil.edgeLight = false;
         veil.setOnClickListener(v -> host.dismiss());
@@ -344,6 +347,7 @@ final class Find extends FrameLayout {
 
     /** Text sent from the phone while Find is open: replaces what's in the pill. */
     void type(String typed) {
+        if (!shown) return;
         field.setText(typed);
         field.setSelection(field.length());
     }
@@ -355,6 +359,7 @@ final class Find extends FrameLayout {
 
     /** Opens with {@code typed} already in the field (a letter pressed on the home screen), the keyboard up. */
     void open(String typed) {
+        if (field == null) buildContent(getContext(), host);
         shown = false;
         cacheApps();
         field.setText(typed);
@@ -405,7 +410,7 @@ final class Find extends FrameLayout {
             moreRow.removeAllViews();
             moreScroll.setVisibility(GONE);
             cachedApps = Collections.emptyList();
-            cachedFolded = new String[0];
+            cachedFolded = new SearchName[0];
         }).start();
     }
 
@@ -413,15 +418,15 @@ final class Find extends FrameLayout {
         List<AppRepo.App> list = host.apps();
         if (list == null || list.isEmpty()) {
             cachedApps = Collections.emptyList();
-            cachedFolded = new String[0];
+            cachedFolded = new SearchName[0];
             return;
         }
         int n = list.size();
         cachedApps = new ArrayList<>(list);
-        cachedFolded = new String[n];
+        cachedFolded = new SearchName[n];
         for (int i = 0; i < n; i++) {
             AppRepo.App a = cachedApps.get(i);
-            cachedFolded[i] = a != null ? fold(a.label) : "";
+            cachedFolded[i] = new SearchName(a != null ? fold(a.label) : "");
         }
     }
 
@@ -490,7 +495,7 @@ final class Find extends FrameLayout {
             for (int i = 0; i < cachedApps.size(); i++) {
                 AppRepo.App a = cachedApps.get(i);
                 if (a == null) continue;
-                int s = score(cachedFolded[i], query);
+                int s = cachedFolded[i].match(query);
                 if (s >= 0) scored.add(new Object[]{s, a});
             }
             Collections.sort(scored, (x, y) -> (int) x[0] != (int) y[0] ? (int) x[0] - (int) y[0]
@@ -688,7 +693,8 @@ final class Find extends FrameLayout {
         for (String extra : extras) {
             if (extra == null || extra.isEmpty()) continue;
             int s = score(fold(extra), query);
-            if (s >= 0) {
+            // Loose subsequences of long keyword lists are noise ("atlas" matched settings).
+            if (s >= 0 && s < 4) {
                 int ranked = s == 0 ? 1 : s;
                 if (best < 0 || ranked < best) best = ranked;
             }
@@ -815,21 +821,35 @@ final class Find extends FrameLayout {
     static int score(String name, String q) {
         if (name == null || q == null || q.isEmpty()) return -1;
         if (name.startsWith(q)) return 0;
-        String[] words = name.split("[^\\p{L}\\p{N}]+");
-        StringBuilder initials = new StringBuilder();
-        boolean word = false;
-        for (String w : words) {
-            if (w.isEmpty()) continue;
-            if (w.startsWith(q)) word = true;
-            initials.append(w.charAt(0));
-        }
-        if (word) return 1;
-        if (q.length() >= 2 && initials.toString().startsWith(q)) return 2;
-        if (name.contains(q)) return 3;
-        if (q.length() >= 2 && q.length() <= 5 && shorthand(name, q)) return 4;
-        if (q.length() >= 2 && isSubsequence(name, q)) return 4;
-        return -1;
+        return new SearchName(name).match(q);
     }
+
+    private static final class SearchName {
+        final String label, initials;
+        final String[] words;
+
+        SearchName(String label) {
+            this.label = label;
+            words = BOUNDARIES.split(label);
+            StringBuilder letters = new StringBuilder();
+            for (String word : words) if (!word.isEmpty()) letters.append(word.charAt(0));
+            initials = letters.toString();
+        }
+
+        int match(String q) {
+            if (q == null || q.isEmpty()) return -1;
+            if (label.startsWith(q)) return 0;
+            for (String word : words) if (word.startsWith(q)) return 1;
+            if (q.length() >= 2 && initials.startsWith(q)) return 2;
+            if (label.contains(q)) return 3;
+            if (q.length() >= 2 && q.length() <= 5 && shorthand(label, q)) return 4;
+            if (q.length() >= 2 && isSubsequence(label, q)) return 4;
+            return -1;
+        }
+    }
+
+    private static final java.util.regex.Pattern BOUNDARIES =
+            java.util.regex.Pattern.compile("[^\\p{L}\\p{N}]+");
 
     /** Every character of {@code q} appears in order inside {@code name}, starting at the start of a word. */
     private static boolean shorthand(String name, String q) {

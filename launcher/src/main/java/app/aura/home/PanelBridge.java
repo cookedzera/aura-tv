@@ -33,7 +33,7 @@ public class PanelBridge extends Activity {
             boolean inputs = "com.amazon.tv.action.NAVIGATE_TO_INPUTS".equals(act);
             boolean toggle = "android.app.action.TOGGLE_NOTIFICATION_HANDLER_PANEL".equals(act);
             if (LivePanel.isShowing() || (HomeKeys.live && !HomeActivity.inFront)) {
-                if (LivePanel.show(this, inputs, toggle)) {
+                if (inputs ? LivePanel.show(this, true, toggle) : HomeKeys.controls(this, toggle)) {
                     finish();
                     overridePendingTransition(0, 0);
                     return;

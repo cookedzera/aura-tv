@@ -240,6 +240,11 @@ public class WorldClassUpdateTest {
         LivePanel panel2 = ac2.get();
         run(400);
         Assert.assertTrue(LivePanel.isShowing());
+        long seen = field(panel2, "seenAt");
+        Assert.assertTrue("the panel knows when it could first be seen", seen > 0);
+        panel2.onNewIntent(new Intent(c, LivePanel.class).putExtra("toggle", true).putExtra("pressed", seen - 40));
+        run(400);
+        Assert.assertTrue("pressed again before anything showed: it stays", LivePanel.isShowing());
         panel2.onNewIntent(new Intent(c, LivePanel.class).putExtra("toggle", true));
         run(400);
         Assert.assertFalse("Toggle intent dismisses LivePanel cleanly", LivePanel.isShowing());
@@ -337,10 +342,11 @@ public class WorldClassUpdateTest {
         Assert.assertTrue("Haier 0xc006b physical input scan code is caught",
                 (Boolean) handleKey.invoke(hk, haierInputDown));
         Assert.assertTrue((Boolean) handleKey.invoke(hk, haierInputUp));
-        Intent next = Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedActivity();
-        Assert.assertNotNull("Physical input button launches LivePanel over foreground app", next);
-        Assert.assertEquals(LivePanel.class.getName(), next.getComponent().getClassName());
-        Assert.assertTrue(next.getBooleanExtra("inputs", false));
+        Assert.assertTrue("the inputs come up over the app", QuickLayer.isShowing());
+        Assert.assertEquals(CalmHorizon.DRAWER_INPUTS, QuickLayer.currentHorizon().currentDrawer());
+        Assert.assertNull("and nothing starts that would pause it",
+                Shadows.shadowOf(RuntimeEnvironment.getApplication()).getNextStartedActivity());
+        QuickLayer.drop();
     }
 
     @Test

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recents_clear_all">Borrar todo</string>
+    <string name="recents_browse">"◀ ▶ Explorar  ·  OK Abrir"</string>
+    <string name="recents_close">"▲ Cerrar app  ·  ▼ Borrar todo"</string>
+    <string name="recents_remove">"▲ Quitar de recientes  ·  ▼ Borrar todo"</string>
+    <string name="recents_clear_hint">"▲ Volver a las apps  ·  OK Borrar todo"</string>
+</resources>

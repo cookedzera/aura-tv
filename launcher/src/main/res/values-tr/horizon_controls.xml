@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="horizon_no_inputs">Kullanılabilir giriş yok</string>
+    <string name="horizon_at_end">Oynatma bittiğinde</string>
+    <string name="horizon_cancel">İptal et · Kalan süre: %1$s</string>
+    <string name="horizon_end_lost">Bitiş süresi bilinmiyor · Zamanlayıcı değişmedi</string>
+    <string name="settings_apps_widgets">Uygulamalar ve widget’lar</string>
+    <string name="settings_profile_weather">Profil ve hava durumu</string>
+    <string name="settings_remote_devices">Kumanda ve cihazlar</string>
+    <string name="settings_view_speed">Ekran ve hız</string>
+    <string name="settings_tv">Bu TV</string>
+    <string name="settings_about">Aura hakkında</string>
+    <string name="settings_enter">↑ ↓ Göz at   ·   OK Seçenekler</string>
+    <string name="settings_controls">← → Değiştir   ·   OK Seç   ·   Geri Dön</string>
+    <string name="settings_try_tiles">← → Stili önizle   ·   OK Sonraki stil</string>
+    <string name="settings_apply_tiles">← → Önizleme   ·   OK Uygula   ·   Geri İptal</string>
+    <string name="settings_manage">Yönetim</string>
+    <string name="settings_connections">Telefon ve cihazlar</string>
+    <string name="kodi_subtitles">Altyazılar</string>
+    <string name="kodi_audio">Ses</string>
+</resources>

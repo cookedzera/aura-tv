@@ -73,12 +73,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private FocusLayer focusLayer;
     /** The app grid: columns, then the tile and row measures that follow from them (see {@link #sizeGrid}). */
     private int COLS = 5, TILE_W = 148, TILE_H = 84, ROW_H = 122;
-    private static final int PAGE_X = 104, WIDGET_Y = 98, WIDGET_H = 142, GRID_Y = 310, FOCUS_LINE = 210;
+    private static final int PAGE_X = 104, WIDGET_Y = 88, WIDGET_H = 146, GRID_Y = 310, FOCUS_LINE = 210;
     /** Each widget's natural width; the ones you keep share the row in these proportions. */
-    private static final int[] WIDGET_W = {240, 460, 200, 280};
+    private static final int[] WIDGET_W = {240, 460, 200, 230};
     private static final int WIDGET_ROW = 816, WIDGET_GAP = 18;
-    /** The music card: small, like tvOS's own, at the top right of the widget row's place. */
-    private static final int LISTEN_W = 392, LISTEN_H = 100;
     static final String[] WIDGET_IDS = {"sky", "stack", "today", "hub"};
     static final int[] WIDGET_NAMES = {R.string.widget_sky, R.string.smart_stack, R.string.today, R.string.widget_hub};
     private static final int SIDE = 0, WIDGETS = 1, GRID = 2, SHELF = 3, TOP = 4, TABS = 5;
@@ -111,12 +109,6 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private Scrim scrim;
     private Splash splash;
     private GlassFrame sidebar, status, hud;
-    private Pad miniPill;
-    private ImageView miniPillIcon;
-    private TextView miniPillText;
-    private int miniPillIconRes;
-    private ImageView miniPillArt;
-    private android.graphics.Bitmap miniPillArtShown;
     private boolean batchMode;
     private final java.util.LinkedHashSet<String> batchSelected = new java.util.LinkedHashSet<>();
     private BatchBar homeBatchBar;
@@ -145,6 +137,18 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private GradientDrawable stProfileBg;
     private View stProfileRule;
     private Widget skyW, fyW, tdW, hubW;
+    private final Cell[] inlineWidgets = new Cell[4];
+    private final Cell[] dailyWidgets = new Cell[HomeArrangement.DAILY_TAG.length];
+    private String btDeviceName = "";
+    private int btDeviceBattery = -1;
+    private long btPolledAt;
+    private boolean compactHeader;
+    private HomeArrangement.Undo layoutUndo;
+    private Cell swapFrom;
+    private boolean stackReady;
+    private boolean todayReady, todayKnown;
+    private int sunProgress = -1;
+    private int profileGeneration;
     /** The tvOS style: apps alone on a frosted dock low on the screen; the sidebar hidden, or sliding in when wanted. */
     private boolean dock, sideHidden, sideIn = true;
     private boolean lightHomeGlass;
@@ -162,8 +166,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     /** The round buttons top right in the tvOS style, left to right: Find, All Apps, Settings, Control Center. */
     private final List<Pad> tops = new ArrayList<>();
     private WeatherSheet weatherSheet;
+    /** The News widget: its stories, and the page it opens. */
+    private NewsDesk headlines;
+    private NewsSheet newsSheet;
     private WatchScreen watch;
-    private WhatsNew news;
     /** Who's watching: the remote's profile button, and Settings' Profile row. */
     private ProfilePicker who;
     private View beforeWho;
@@ -173,7 +179,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private Meter memory;
     private LinearLayout greeting;
     private Story story;
-    private TextView hello, dateLine, gridLabel, stTime, hudText;
+    private TextView hello, dateLine, stTime, hudText;
     private TextView skyKicker, skyTitle, skyRise, skySet, tdValue, tdSub, tdMem, tdData;
     private LinearLayout tdDataRow;
     private ImageView stWifi, stBt, stVpn, stWx, hudIcon;
@@ -185,21 +191,21 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     /** The widgets on show, left to right; {@code allWidgets} keeps them in their natural order. */
     private final List<Widget> widgets = new ArrayList<>();
     private final Widget[] allWidgets = new Widget[4];
-    private final float[] widgetX = new float[4], widgetW = new float[4];
+    private final float[] widgetX = new float[5], widgetW = new float[5];
+    private boolean auroraTiles;
     private final List<Cell> cells = new ArrayList<>();
     private final int[] widgetGlow = {0xFFFFC98A, 0xFF8AA0C0, DAY_GLOW, 0xFFFFC98A};
     private List<AppRepo.App> apps = new ArrayList<>();
     private final Map<String, AppRepo.App> appsByPkg = new HashMap<>();
     private List<AppRepo.App> appsIndexed;
     private int appsIndexedSize = -1;
-    private MediaWatch.Playing playing;
     private TextView tdKicker;
     private int zone = GRID, contentZone = GRID, sideAt, widgetAt, gridAt, lastCol = -1, lastHour = -1;
     private float scrollTarget;
     private ValueAnimator wiggle;
     private boolean ccOpen, racked, photo, introPending, editing, held, dashboard = true, greetingShown = true;
     private volatile boolean resumed;
-    private boolean wallReady, appsReady, splashFinishing, openAppsWhenReady;
+    private boolean wallReady, appsReady, splashFinishing, revealQueued, openAppsWhenReady;
     /** An app changed while home was behind another (light mode): the list is read again on return. */
     private boolean appsDirty;
     /** The stack's cards on show since home was last opened, for {@link Taste}. */
@@ -238,37 +244,34 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     };
 
     private final Runnable rack = () -> setRacked(true);
-    private final Runnable goPhoto = () -> setPhoto(true);
+    private final Runnable goPhoto = () -> {
+        if (Prefs.saverEnabled(this)) setPhoto(true, true);
+    };
     private final Runnable hideHud = this::hideHud;
     private final Runnable warmCc = new Runnable() {
         @Override
         public void run() {
-            // under the boot screen it waits: its readings are system calls on the main thread,
-            // and just after a restart they'd land in the middle of the sunrise
-            if (splash != null) {
-                handler.postDelayed(this, 1500);
-                return;
-            }
-            // nor while you're using the remote, nor in the first seconds of home after the TV
-            // started: each reading is a call into Android, which is slow to answer then, and
-            // together they held the arrows for seconds as home arrived
+            if (!resumed || ccOpen || isDestroyed()) return;
             long now = SystemClock.uptimeMillis();
-            if (now - keyAt < 2500 || Compat.justBooted() && now - homeAt < 8000) {
+            if (splash != null || now - keyAt < 2500 || now - homeAt < 1500) {
                 handler.postDelayed(this, 1500);
                 return;
             }
-            if (!ccOpen && resumed && !held) cc.refresh();
+            if (held || overlayOpen() || photo || quietScreen) return;
+            // A freshly booted TV can be slow to answer service queries for several
+            // seconds. Prepare the controls separately, so Menu needn't build them
+            // during that interval. Actual readings can wait until boot settles.
+            ControlCenter board = controlCenter();
+            if (Compat.justBooted() && now - homeAt < 8000) {
+                handler.postDelayed(this, 8000 - (now - homeAt));
+            } else board.refresh();
         }
     };
-    /**
-     * Once Control Center's frost is opaque, everything beneath it stops drawing: the photograph
-     * (two full-screen passes), the light, the shading and the home screen. The frost samples the
-     * photograph's blurred copy directly, so it keeps drifting.
-     */
+    /** Only full-screen surfaces can stop drawing Home. Horizon leaves it visible and still. */
     private final Runnable hideHome = this::hideHomeViews;
 
     private void hideHomeViews() {
-        if (ccOpen || settings.isOpen()) for (View v : behindCc()) v.setVisibility(View.INVISIBLE);
+        if (settings.isOpen()) for (View v : behindCc()) v.setVisibility(View.INVISIBLE);
     }
 
     private boolean tvosCinema() {
@@ -316,7 +319,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 clockFmt = null;
             }
             if (Intent.ACTION_TIME_CHANGED.equals(act) || Intent.ACTION_TIMEZONE_CHANGED.equals(act)) {
-                Bedtime.reschedule(c);
+                final Context app = c.getApplicationContext();
+                worker.execute(() -> Bedtime.reschedule(app));
             }
             tick();
         }
@@ -342,8 +346,9 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             HomeKeys.packagesChanged();
             // on a small TV an app updating itself behind a video (the store does it in the
             // evening) no longer rebuilds the whole app list under the video: it waits for home
+            handler.removeCallbacks(packageRefresh);
             if (Perf.light(c) && !resumed) appsDirty = true;
-            else reloadApps();
+            else handler.postDelayed(packageRefresh, 300);
             // an app installed or updated: asked for its home-screen rows, as Google TV's home would
             String act = i.getAction();
             String pkg = i.getData() != null ? i.getData().getSchemeSpecificPart() : null;
@@ -372,7 +377,13 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     @Override
     public void onConfigurationChanged(android.content.res.Configuration c) {
         super.onConfigurationChanged(c);
+        // the one change that can't be handled in place: Aura's own density no longer fits this screen
+        if (Ui.fitDpi(getApplicationContext()) != fitted) {
+            recreate();
+            return;
+        }
         Ui.init(this);
+        wxIcon = skyIcon = 0;
         // the TV's language changed: home is built again, every word in the new one (and laid
         // out the new way round). Size and density are handled in place, as the manifest asks:
         // rebuilding home for those threw away every card and painted them all again
@@ -381,11 +392,48 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     }
 
     @Override
+    protected void attachBaseContext(Context base) {
+        fitted = Ui.fitDpi(base);
+        super.attachBaseContext(Ui.fit(base));
+    }
+
+    private int fitted;
+
+    /** The single live HomeActivity instance in this process, to prevent Android 10+ duplicate Home tasks. */
+    private static java.lang.ref.WeakReference<HomeActivity> liveHome;
+    private boolean forwarded;
+
+    private static boolean isHomeIntent(Intent i) {
+        if (i == null || !Intent.ACTION_MAIN.equals(i.getAction())) return false;
+        return i.hasCategory(Intent.CATEGORY_HOME)
+                || i.hasCategory("android.intent.category.COMMON_HOME")
+                || i.hasCategory("com.heytap.tv.launcher.category.MODERN_HOME")
+                || i.hasCategory(HomeRole.FIRE_HOME);
+    }
+
+    @Override
     protected void onCreate(Bundle state) {
         createdAt = SystemClock.uptimeMillis();
         android.content.res.Configuration cfg = getResources().getConfiguration();
         builtIn = configLocale(cfg);
         super.onCreate(state);
+        HomeActivity prev = liveHome != null ? liveHome.get() : null;
+        if (prev != null && prev != this && !prev.isFinishing() && !prev.isDestroyed()) {
+            Intent in = getIntent();
+            if (!isHomeIntent(in) && !fromSaverSettings(in) && HomeRole.held(this)) {
+                Intent fwd = intentFor(this);
+                if (in != null && in.getExtras() != null) fwd.putExtras(in.getExtras());
+                forwarded = true;
+                try {
+                    startActivity(fwd);
+                } catch (RuntimeException ignored) {
+                }
+                finish();
+                return;
+            }
+            prev.finish();
+        }
+        liveHome = new java.lang.ref.WeakReference<>(this);
         if (Build.VERSION.SDK_INT >= 29) registerActivityLifecycleCallbacks(beforeStop);
         // crashing again and again: back quieter, or Home handed back to the TV's own home screen
         Safety.watch(this);
@@ -404,6 +452,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         NightGlass.attachWindow(root);
         AuraLink.uiBridge = companionBridge;
         setContentView(root);
+        Compat.keyboardForText(getWindow(), root);
         applyLightViews();
         if (safe != null) {
             handler.postDelayed(() -> {
@@ -419,7 +468,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         introPending = state == null && !warm;
         backdrop.setIntro(introPending);
         if (!warm) {
-            // first launch since boot: hold a loading screen until photos and apps are truly ready
+            // Cover startup until the first app layout. Photos can arrive independently.
             warm = true;
             splash = new Splash(this);
             // long after the TV started, this is Aura back after Android closed it for memory
@@ -436,15 +485,15 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         } else {
             backdrop.setDefocus(homeDefocus(), 0);
         }
+        // Let the main thread construct the window before disk reads compete
+        // for its CPU on two-core TVs. Cached artwork is validated after reveal.
+        reloadApps();
         restoreFocus(state);
         if (cache != null) {
             apps = cache;
             rebuildAppsIndex();
             populate();
-        } else {
-            showSavedApps();
         }
-        reloadApps();
         Intent launch = getIntent();
         if (splash == null && launch != null && (launch.hasExtra("aura_settings")
                 || fromSaverSettings(launch) || launch.getBooleanExtra("aura_photo", false)
@@ -454,13 +503,20 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 if (!isDestroyed()) onNewIntent(launch);
             });
         }
-        // a fresh Picture of the Day every day, imported in the background
-        worker.execute(() -> Daily.schedule(getApplicationContext()));
-        // Android's own record of how Aura's last runs ended (Android 11+), for Problem reports
-        worker.execute(() -> Trouble.exits(getApplicationContext()));
-        // Pre-warm Apple Aerials list & MediaCodecList HEVC probe off-thread after startup settles.
+        // a fresh Picture of the Day every day, and Android's own record of how Aura's last runs ended
+        // (Android 11+, for Problem reports): neither is waited for, so never ahead of the widgets
         handler.postDelayed(() -> {
-            if (!isDestroyed()) worker.execute(() -> Aerials.warm(getApplicationContext()));
+            if (isDestroyed()) return;
+            worker.execute(() -> Daily.schedule(getApplicationContext()));
+            worker.execute(() -> Trouble.exits(getApplicationContext()));
+        }, 12_000);
+        // Pre-warm Apple Aerials list & MediaCodecList HEVC probe off-thread only when an Aerial mode is active.
+        handler.postDelayed(() -> {
+            if (!isDestroyed() && (Prefs.tvosLiveAerial(this)
+                    || Prefs.aerialSaver(this, Prefs.saver(this))
+                    || Prefs.on(this, Prefs.SCENES))) {
+                worker.execute(() -> Aerials.warm(getApplicationContext()));
+            }
         }, 3000);
         IntentFilter pf = new IntentFilter();
         pf.addAction(Intent.ACTION_PACKAGE_ADDED);
@@ -474,7 +530,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         Ambient.makeRoom = makeRoom;
         Ambient.homeComing = homeComing;
         Bedtime.listener = bedtimeListener;
-        Bedtime.reschedule(this);
+        worker.execute(() -> Bedtime.reschedule(getApplicationContext()));
     }
 
     /**
@@ -626,9 +682,11 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     @Override
     protected void onStart() {
         super.onStart();
+        if (forwarded) return;
         handler.removeCallbacks(bgShed);
         handler.removeCallbacks(collect);
         roomMade = false;
+        shedDone = false;
         // what was let go behind the app comes back behind the screen: Top Shelf's cards and the
         // tiles on screen at once, the rows and columns past them once the remote rests
         started = true;
@@ -685,6 +743,16 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == WifiApproval.REQUEST) {
+            if (cc != null) cc.wifiResult(result, data);
+            return;
+        }
+        if (request == SelfLink.REQUEST) {
+            boolean yes = result == RESULT_OK;
+            if (welcome != null) welcome.selfLinkAnswered(yes);
+            else if (settings != null) settings.selfLinkAnswered(yes);
+            return;
+        }
         if (request != HomeRole.REQUEST) return;
         if (HomeRole.held(this)) {
             hud(R.drawable.ic_check, getString(R.string.home_now_opens_aura));
@@ -774,8 +842,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     @Override
     protected void onResume() {
         super.onResume();
+        if (forwarded) return;
         resumed = true;
         inFront = true;
+        flushGridChanges();
         handler.removeCallbacks(bgShed);
         HomeKeys.onHomeResumed(true);
         // still stepped back for an app that never hid home (one drawn over it, or one that didn't come)
@@ -793,16 +863,19 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             invalidateGlass(root);
         }
         // the profile button's listener, once setup has allowed it (it costs nothing when already on)
+        Renderer.standby(false);
         ProfileButton.start(this);
         MediaWatch.ensureWatching(this);
         MediaWatch.onChange = listen;
         updateListening();
+        StayClosed.soon(this);
         // a sleep timer that couldn't switch the TV off left the sound faded: it comes back now
         Power.recover(this);
         // an app's "Install?" from Android that couldn't come up while Aura was behind another app
         Updater.confirmPending(this);
         // back from switching the Home button service on in Android's settings
         if (HomeRole.waiting) handler.postDelayed(homeCheck, 800);
+        if (welcome != null) welcome.resumeSetup();
         // the photograph moves only while home is in front (it stops in onPause), and not under All Apps;
         // returning from an app, defer by one frame so RenderThread finishes resuming its surface first
         boolean switcherBusy = switcher != null && (switcher.isOpen() || switcher.isClosing() || switcher.isLaunching());
@@ -842,9 +915,13 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             Continue.clearCache();
         }
         if (leftApp && (Perf.light(this) || Perf.tightRam(this))) handler.postDelayed(afterApp, 1200);
-        else refreshWidgets(true);
+        else if (appsReady && awayAt > 0) refreshWidgets(true);
+        // On initial launch populate() already refreshes the widgets with the app list.
         leftApp = false;
         refreshStatus();
+        refreshDaily(HomeArrangement.DAILY_DATE);
+        pollBluetooth();
+        checkNews();
         handler.removeCallbacks(glintTick);
         glints = 0;
         if (!Backdrop.calm) handler.postDelayed(glintTick, 4000);
@@ -857,7 +934,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         // have Control Center's toggles and readings current before it's next opened, so opening
         // it does no system lookups on its first frame
         handler.removeCallbacks(warmCc);
-        handler.postDelayed(warmCc, 1500);
+        if (!ccOpen) handler.postDelayed(warmCc, 1500);
         // Home button in apps switched on but not running (Aura crashed since): bring it back
         handler.removeCallbacks(healKeys);
         handler.postDelayed(healKeys, 4000);
@@ -865,8 +942,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         checkFocusSoon(1500);
         // what's new, once, to someone who has just updated: when home itself is up and at rest
         handler.removeCallbacks(showNews);
-        if (news == null && WhatsNew.due(this)) handler.postDelayed(showNews, 1800);
-        if (Prefs.on(this, Prefs.STACK_AUTO) && fyW.getVisibility() == View.VISIBLE) stack.start();
+        if (welcome == null && WhatsNew.due(this)) handler.postDelayed(showNews, 1800);
+        if (Prefs.on(this, Prefs.STACK_AUTO) && stackOnHome()) stack.start();
         askForListings();
         showUpdate();
         // a picture held in memory for a switcher that didn't open is let go
@@ -875,7 +952,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         // the switcher opens from this the moment Home is pressed again; back from an app, the list
         // is read straight away, since the app just left goes first and Home twice comes quickly
         handler.removeCallbacks(warmRecentsSoon);
-        if (!switcherBusy) handler.postDelayed(warmRecentsSoon, awayAt > recentAt ? 60 : 700);
+        if (!switcherBusy) handler.postDelayed(warmRecentsSoon, awayAt > recentAt ? 350 : 700);
     }
 
     /**
@@ -885,17 +962,17 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private void askForListings() {
         String perm = "android.permission.READ_TV_LISTINGS";
         // Continue Watching needs Android 8; the on-screen question, Android 6
-        if (Build.VERSION.SDK_INT < 26 || splash != null || Compat.granted(this, perm)) return;
+        if (Build.VERSION.SDK_INT < 26 || splash != null || welcome != null || Compat.granted(this, perm)) return;
+        long asked = prefs.getLong("listings_asked", 0), now = System.currentTimeMillis();
+        if (now - asked < 7L * 86_400_000) return;
         try {
             getPackageManager().getPermissionInfo(perm, 0);
         } catch (Exception e) {
             return;
         }
-        long asked = prefs.getLong("listings_asked", 0), now = System.currentTimeMillis();
-        if (now - asked < 7L * 86_400_000) return;
         prefs.edit().putLong("listings_asked", now).apply();
         handler.postDelayed(() -> {
-            if (resumed && !ccOpen && !settings.isOpen()) requestPermissions(new String[]{perm}, 41);
+            if (resumed && welcome == null && !ccOpen && !settings.isOpen()) requestPermissions(new String[]{perm}, 41);
         }, 1500);
     }
 
@@ -923,13 +1000,18 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     @Override
     protected void onPause() {
         super.onPause();
+        if (forwarded) return;
         resumed = false;
         updateDockHint();
         inFront = false;
         HomeKeys.onHomeResumed(false);
+        StayClosed.cancel();
         handler.removeCallbacks(focusCheck);
         handler.removeCallbacks(focusBack);
         handler.removeCallbacks(showNews);
+        handler.removeCallbacks(newsTurn);
+        newsTurning = false;
+        handler.removeCallbacks(warmCc);
         focusBack.run();
         if (quietScreen) wakeQuietScreen();
         if (saverPreview != null) closeSaverPreview();
@@ -941,10 +1023,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             worker.execute(() -> Taste.shown(app, seenNow));
         }
         if (MediaWatch.onChange == listen) MediaWatch.onChange = null;
-        handler.removeCallbacks(listenTick);
+        if (welcome != null) welcome.pauseSetup();
         photoMusic(false);
         awayAt = SystemClock.uptimeMillis();
-        openWhenWarm = false;
+        cancelRecents();
         stack.stop();
         stopPreview();
         handler.removeCallbacks(rack);
@@ -956,7 +1038,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         releaseTvosAerial();
         handler.removeCallbacks(shelfLoad);
         shelfWanted = null;
-        if (editing) stopEdit();
+        if (editing) cancelEdit();
         if (batchMode) endHomeBatch();
         if (menu.isOpen()) closeMenu(null);
     }
@@ -967,7 +1049,23 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private final Runnable afterApp = this::widgetsAfterApp;
 
     private void widgetsAfterApp() {
-        if (started && !isDestroyed()) refreshWidgets(true);
+        if (!started || isDestroyed()) return;
+        if (waitForRest(afterApp, filledAt)) return;
+        refreshWidgets(true);
+    }
+
+    private static final long REST_MS = 700, REST_MOST_MS = 6_000;
+
+    /**
+     * Background reading just after home comes up waits while the remote is in use, {@link #REST_MOST_MS}
+     * from {@code since} at most: it took the first presses' frames on a small TV. True when put off.
+     */
+    private boolean waitForRest(Runnable again, long since) {
+        long now = SystemClock.uptimeMillis(), wait = lastKeyAt + REST_MS - now;
+        if (lastKeyAt == 0 || wait <= 0 || wait > REST_MS || now - since > REST_MOST_MS) return false;
+        handler.removeCallbacks(again);
+        handler.postDelayed(again, wait);
+        return true;
     }
 
     /**
@@ -983,6 +1081,9 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (allApps != null) allApps.trim();
         trimWatch(TRIM_MEMORY_BACKGROUND);
         Continue.trim();
+        MediaWatch.trimArt();
+        Ui.trim();
+        for (int i = 0; i < cells.size(); i++) cells.get(i).card.dropRestBaked();
         shed();
     }
 
@@ -1029,6 +1130,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     @Override
     protected void onStop() {
         super.onStop();
+        if (forwarded) return;
         leftApp = true;
         started = false;
         openWhenWarm = false;
@@ -1044,6 +1146,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             // so home is back the moment it ends rather than painting itself again from the start
         } else if (Perf.light(this)) {
             shed();
+            handler.postDelayed(bgShed, 8_000L);
         } else if (Perf.tightRam(this)) {
             // a TV short of memory lets go of home's caches a few seconds into the app; one with room
             // keeps them, so home comes back at once
@@ -1070,6 +1173,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
+        if (forwarded) return;
         if (gridAt < cells.size()) {
             out.putString("aura_focus_key", cells.get(gridAt).key());
             out.putInt("aura_focus_at", gridAt);
@@ -1081,6 +1185,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private int focusIndex = -1;
     /** The tile last written by keepFocus in this process. */
     private static String keptFocus;
+    // Device preferences can be queued behind unrelated settings writes. They must
+    // never hold up the recent-app history or a double press of Home.
+    private static final ExecutorService focusWrites =
+            Compat.background("focus-save", android.os.Process.THREAD_PRIORITY_BACKGROUND);
 
     /**
      * Back on the tile you left after Android built home again: from the saved state, else (home
@@ -1101,20 +1209,30 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     /** The tile in focus as home goes behind an app, written only when it's another one. */
     private void keepFocus() {
-        if (gridAt >= cells.size()) return;
+        if (gridAt < 0 || gridAt >= cells.size()) return;
         String key = cells.get(gridAt).key();
         if ((gridAt + "|" + key).equals(keptFocus)) return;
         keptFocus = gridAt + "|" + key;
-        Prefs.device(this).edit().putString("focus_key", key).putInt("focus_at", gridAt)
-                .putLong("focus_time", System.currentTimeMillis()).apply();
+        final int at = gridAt;
+        final Context app = getApplicationContext();
+        focusWrites.execute(() -> Prefs.device(app).edit().putString("focus_key", key).putInt("focus_at", at)
+                .putLong("focus_time", System.currentTimeMillis()).commit());
     }
 
     @Override
     protected void onDestroy() {
+        // an older copy going as a newer one is on screen says nothing for it
+        boolean theHome = liveHome == null || liveHome.get() == this;
+        if (theHome) liveHome = null;
+        if (forwarded) {
+            super.onDestroy();
+            return;
+        }
         // nothing posted earlier runs on a torn-down home: several hand work to the workers below,
         // which refuse it once shut (a crash), and the rest touch views that are gone
+        if (headlines != null) headlines.close();
         handler.removeCallbacksAndMessages(null);
-        HomeKeys.onHomeResumed(false);
+        if (theHome) HomeKeys.onHomeResumed(false);
         try {
             getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         } catch (RuntimeException ignored) {
@@ -1122,6 +1240,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (saverPreview != null) {
             saverPreview.stop();
             root.removeView(saverPreview);
+            saverPreview.release();
             saverPreview = null;
         }
         releaseTvosAerial();
@@ -1140,9 +1259,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (Ambient.makeRoom == makeRoom) Ambient.makeRoom = null;
         if (Ambient.homeComing == homeComing) Ambient.homeComing = null;
         if (Bedtime.listener == bedtimeListener) Bedtime.listener = null;
-        cc.release();
+        if (cc != null) cc.release();
         backdrop.release();
         worker.shutdown();
+        cancelRecents();
         recentWorker.shutdown();
         shelfWorker.shutdown();
         tilePainter.shutdown();
@@ -1154,9 +1274,17 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     }
 
     @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        onTrimMemory(started ? TRIM_MEMORY_RUNNING_CRITICAL : TRIM_MEMORY_COMPLETE);
+    }
+
+    @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        backdrop.trim(level);
+        if (forwarded || backdrop == null) return;
+        // Home on screen keeps its photograph, also while a panel over it has it standing still
+        if (!started || level >= TRIM_MEMORY_UI_HIDDEN) backdrop.trim(level);
         // UI_HIDDEN only says an app is now in front, which is every app opened: dropping the kept
         // pictures and the ready-made recent-app cards there meant Home twice inside that app built
         // eight cards at the press (the stutter they're made ahead of time to avoid), and home
@@ -1172,6 +1300,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 backdrop.trim(TRIM_MEMORY_MODERATE);
                 Previews.dropFresh();
                 Continue.trim();
+                MediaWatch.trimArt();
+                Ui.trim();
                 if (allApps != null) allApps.trim();
                 shed();
                 trimWatch(level);
@@ -1179,14 +1309,19 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             return;
         }
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            handler.removeCallbacks(warmCc);
             trimWatch(level);
             Previews.trim();
             Tiles.trim();
             dropExtras();
             Continue.trim();
+            MediaWatch.trimArt();
+            Ui.trim();
+            for (int i = 0; i < cells.size(); i++) cells.get(i).card.dropRestBaked();
             clearCellPool();
             if (allApps != null) allApps.trim();
             if (!switcher.isOpen()) {
+                if (!openWhenWarm) cancelRecents();
                 faces.clear();
                 keptFaces = Collections.emptyMap();
                 keptStamps = Collections.emptyMap();
@@ -1195,7 +1330,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 switcher.trim();
                 switcher.forget();
             }
-            if (level >= TRIM_MEMORY_BACKGROUND && !started) shed();
+            if ((level >= TRIM_MEMORY_BACKGROUND || level == TRIM_MEMORY_RUNNING_CRITICAL) && !started) shed();
         }
     }
 
@@ -1288,9 +1423,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (intent.hasExtra("aura_now_playing")) {
             lastHomeAt = 0;
             if (welcome != null) return;
-            minimisedPkg = null;
             openNowPlaying();
-            updateListening();
             return;
         }
         if (intent.getBooleanExtra("aura_photo", false)) {
@@ -1375,7 +1508,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             if (!Profiles.kids(this)) handler.postDelayed(this::openWelcome, 500);
             return;
         }
-        if (welcome != null) return;
+        if (welcome != null) {
+            welcome.homePressed();
+            return;
+        }
         // the launch screen is already handing over to an app: let it arrive
         if (switcher.isLaunching()) return;
         // Home twice in quick succession opens the app switcher, as the TV button does on Apple TV
@@ -1392,19 +1528,22 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             openSwitcher();
             return;
         }
+        flushGridChanges();
         if (!hasWindowFocus()) {
+            // Only a deliberate Home gets the pinned action. Ordinary Back keeps the tile.
+            if (!overlayOpen() && !ccOpen) focusShortcut();
             // back from an app with Home: keep your place on the tile you left from
             if (ccOpen) closeCc(false);
             return;
         }
-        if (editing) stopEdit();
+        if (editing) cancelEdit();
         if (batchMode) endHomeBatch();
         // Home means home: whatever is open closes (Settings, a folder, the hold-OK menu, Now
         // Playing, finding an app, a name or PIN being typed, Who's watching)
         closeOverlays();
         if (settings.isOpen()) closeSettings();
         if (ccOpen) closeCc(true);
-        else focusGrid(0);
+        else if (!focusShortcut()) focusGrid(0);
         wake();
     }
 
@@ -1472,6 +1611,14 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             closeWeather();
             return true;
         }
+        if (newsSheet != null && newsSheet.isOpen()) {
+            newsSheet.back();
+            return true;
+        }
+        if (gallery != null && gallery.isOpen()) {
+            closeGallery();
+            return true;
+        }
         if (switcher != null && (switcher.isClosing() || switcher.isLaunching())) {
             return true;
         }
@@ -1479,6 +1626,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             closeSwitcher(true);
             return true;
         }
+        if (menu != null && menu.isOpen() && menu.back()) return true;
         if (menu != null && menu.isOpen() && folderPanel != null && folderPanel.isOpen()) {
             menu.hide();
             return true;
@@ -1493,10 +1641,6 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             closeFolder();
             return true;
         }
-        if (news != null) {
-            closeNews();
-            return true;
-        }
         if (watchOpen()) {
             if (!watch.back()) closeWatch();
             return true;
@@ -1507,7 +1651,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             return true;
         }
         if (editing) {
-            stopEdit();
+            backFromEdit();
             return true;
         }
         if (ccOpen) {
@@ -1526,13 +1670,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             returnToContent();
             return true;
         }
-        if (rows && zone == GRID && gridAt < rowIdx.length && rowIdx[gridAt] > 0) {
-            // on category rows: back up to the first row, at the same place on screen
-            focusGrid(rowTarget(0, colIdx[gridAt] - rowInfo.get(rowIdx[gridAt]).first));
-            return true;
-        }
-        if (!rows && zone == GRID && gridAt >= COLS) {
-            focusGrid(gridAt % COLS);
+        if (zone == GRID && (mixed != null ? rowOf(gridAt) > 0 : gridAt >= COLS)) {
+            focusGrid(mixed == null ? gridAt % COLS : firstRow(mixed.lane(gridAt)));
             return true;
         }
         if (dock && zone == GRID && rowOf(gridAt) == 0) {
@@ -1540,14 +1679,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             return true;
         }
         if (zone == TOP || zone == SHELF || dock && zone == WIDGETS) {
-            // the top buttons, Top Shelf, and the dock's widgets: Back returns to the apps below,
-            // to the first row at the same place on screen (on category rows the first row is
-            // not every fifth tile)
-            if (rows && gridAt < rowIdx.length && rowIdx[gridAt] > 0) {
-                focusGrid(rowTarget(0, colIdx[gridAt] - rowInfo.get(rowIdx[gridAt]).first));
-            } else {
-                focusGrid(rows ? gridAt : gridAt % COLS);
-            }
+            // the top buttons, Top Shelf, and the dock's widgets: Back returns to the first row
+            focusGrid(mixed != null ? firstRow(mixed.lane(gridAt)) : gridAt % COLS);
             return true;
         }
         // at the root Back does nothing: where the TV keeps the Home role and Aura is held on top
@@ -1629,13 +1762,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         buildForYou();
         buildToday();
         buildHub();
-        buildListening();
         layoutWidgets(false);
         // Top Shelf sits exactly where the widgets are, and takes their place while it shows
         shelf = new TopShelf(this);
         page.addView(shelf, frame(Ui.dp(WIDGET_ROW), Ui.dp(WIDGET_H), Gravity.TOP | Gravity.START, Ui.dp(PAGE_X), Ui.dp(WIDGET_Y), 0, 0));
-        gridLabel = Ui.caps(this, 7.5f, 0xB3FFFFFF, 0.26f);
-        page.addView(gridLabel, frame(WRAP, WRAP, Gravity.TOP | Gravity.START, Ui.dp(PAGE_X), Ui.dp(GRID_Y - 28), 0, 0));
         // Aura's sticky header scrim & soft bottom horizon feather (tiles scroll beneath the docked categories)
         stickyTopScrim = new Shade(this, new int[]{0xCC07090E, 0x8007090E, 0x0007090E});
         stickyTopScrim.setAlpha(0f);
@@ -1647,7 +1777,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         homeTabBar = flat(this);
         homeTabBar.setClipChildren(false);
         homeTabBar.setClipToPadding(false);
-        homeTabs = new TabStrip(this, 10.5f, 13, 6, true, new TabStrip.Listener() {
+        homeTabs = new TabStrip(this, 11.5f, 14, 6, true, new TabStrip.Listener() {
             @Override
             public void pick(int k) {
                 pickHomeTab(k);
@@ -1672,7 +1802,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         // the page dots sit at the foot of the screen, under the dock, centred on it
         pageDots = new PageDots(this);
         pageDots.setVisibility(View.GONE);
-        home.addView(pageDots, frame(Ui.dp(WIDGET_ROW), Ui.dp(10), Gravity.BOTTOM | Gravity.START, Ui.dp(PAGE_X), 0, 0, Ui.dp(4)));
+        home.addView(pageDots, frame(Ui.dp(WIDGET_ROW), Ui.dp(10), Gravity.BOTTOM | Gravity.START, Ui.dp(PAGE_X), 0, 0, Ui.dp(1)));
         buildSidebar();
         buildStatus();
 
@@ -1682,11 +1812,12 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         story.setAlpha(0f);
         if (Ui.light) story.setVisibility(View.INVISIBLE);
         root.addView(story, match());
-        cc = new ControlCenter(this, this);
-        root.addView(cc.panel, match());
+
         buildTopCc();
         applyLayout();
         settings = new SettingsPanel(this, new SettingsPanel.Host() {
+            @Override public List<String[]> inputs() { return cachedInputs; }
+
             @Override
             public Backdrop backdrop() {
                 return backdrop;
@@ -1700,6 +1831,22 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             @Override
             public void applied(String what) {
                 applySetting(what);
+            }
+
+            @Override
+            public void layoutChanged(HomeArrangement.Undo change) {
+                rememberLayout(change);
+            }
+
+            @Override
+            public void whatsNew() {
+                openNews();
+            }
+
+            @Override
+            public void openGallery() {
+                closeSettings();
+                HomeActivity.this.openGallery(null);
             }
 
             @Override
@@ -1731,6 +1878,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 if (switcher.isOpen()) closeSwitcher();
                 if (nowPlaying.isOpen()) closeNowPlaying();
                 if (weatherSheet.isOpen()) closeWeather();
+                closeHeadlines();
+                closeGallery();
                 if (folderPanel.isOpen()) closeFolder();
                 if (allApps.isOpen()) closeAllApps();
                 closeWatch();
@@ -1765,7 +1914,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                         if (ccOpen) closeCc(false);
                         if (settings.isOpen()) closeSettings();
                         closeOverlays();
-                        if (editing) stopEdit();
+                        if (editing) cancelEdit();
                         if (batchMode) endHomeBatch();
                         wake();
                         return true;
@@ -1896,7 +2045,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             public void hold(AppRepo.App a, Card from) {
                 swallow(heldConfirm);
                 List<AppMenu.Item> items = new ArrayList<>();
-                items.add(new AppMenu.Item(R.drawable.ic_apps, getString(R.string.take_out_of_folder), () -> {
+                items.add(new AppMenu.Item(R.drawable.ic_folder, getString(R.string.take_out_of_folder), () -> {
                     menu.hide();
                     Folders.remove(HomeActivity.this, a.pkg);
                     String id = folderPanel.openId;
@@ -2012,7 +2161,6 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 if (a.pkg.equals(switcherOver)) switcherOver = null;
                 // closed: not brought back to the front as the app last seen
                 if (a.pkg.equals(HomeKeys.lastApp)) HomeKeys.lastApp = null;
-                closedAt.put(a.pkg, SystemClock.uptimeMillis());
                 faces.remove(a.pkg);
                 if (!keptFaces.isEmpty() && keptFaces.containsKey(a.pkg)) {
                     Map<String, Tiles.Painter> kf = new HashMap<>(keptFaces);
@@ -2029,11 +2177,12 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 final Context app = getApplicationContext();
                 // on a thread of its own, as Close all is: a TV debugging link slow to answer held
                 // home's one worker (widgets, the stack, artwork) for as long as it took
+                cancelRecents();
+                Habits.noteClosed(app, a.pkg);
                 new SafeThread(() -> {
-                    Habits.close(app, a.pkg);
                     // set up on this TV: a real Force stop. Otherwise Android stops it only if it counts
                     // it as in the background, and one playing music carries on
-                    if (Adb.forceStop(app, a.pkg)) return;
+                    if (Adb.forceStop(app, a.pkg) || Build.VERSION.SDK_INT >= 34) return;
                     ActivityManager am = Compat.svc(app, ActivityManager.class);
                     if (am != null) am.killBackgroundProcesses(a.pkg);
                 }, "close-app").start();
@@ -2057,9 +2206,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                     Previews.forget(app, pkg);
                     if (recentCache != null) recentCache.remove(pkg);
                 }
+                cancelRecents();
+                Habits.noteClosed(app, pkgs);
                 new SafeThread(() -> {
-                    for (String pkg : pkgs) Habits.close(app, pkg);
-                    if (Adb.forceStop(app, pkgs)) return;
+                    if (Adb.forceStop(app, pkgs) || Build.VERSION.SDK_INT >= 34) return;
                     ActivityManager am = Compat.svc(app, ActivityManager.class);
                     if (am != null) for (String pkg : pkgs) am.killBackgroundProcesses(pkg);
                 }, "close-all").start();
@@ -2068,7 +2218,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             @Override
             public void cleared(int count) {
                 closeSwitcher();
-                hud(R.drawable.ic_check, count == 1 ? getString(R.string.closed) : getString(R.string.closed_n_apps, count));
+                hud(R.drawable.ic_check, Build.VERSION.SDK_INT >= 34 ? getString(R.string.removed_recents)
+                        : count == 1 ? getString(R.string.closed) : getString(R.string.closed_n_apps, count));
             }
         });
         root.addView(switcher, match());
@@ -2083,6 +2234,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             hud(R.drawable.ic_w_sun, getString(R.string.weather));
         };
         root.addView(weatherSheet, match());
+        newsSheet = new NewsSheet(this, this::closeHeadlines);
+        root.addView(newsSheet, match());
         who = new ProfilePicker(this, backdrop, new ProfilePicker.Host() {
             @Override
             public void guarded(Runnable then) {
@@ -2169,7 +2322,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                     closeFind();
                     launch(a.launch, from, a.label);
                 }));
-                items.add(new AppMenu.Item(R.drawable.ic_apps, getString(R.string.add_to_folder), () -> {
+                items.add(new AppMenu.Item(R.drawable.ic_folder, getString(R.string.add_to_folder), () -> {
                     menu.hide();
                     closeFind();
                     chooseFolder(a.pkg, a.label, from);
@@ -2331,7 +2484,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 if (item == null) return;
                 View anchor = from != null ? from : findPanel;
                 if (item.intent != null) {
-                    HomeActivity.this.open(item.intent, anchor);
+                    launch(new Intent(item.intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), anchor, item.title, null, item.pkg);
                 } else if (item.pkg != null) {
                     AppRepo.App owner = find(item.pkg);
                     if (owner != null && owner.launch != null) launch(owner.launch, anchor, owner.label);
@@ -2354,8 +2507,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         // LOW draws no dim layer behind a menu: the tiles step back instead, all but the one it's for
         menu.behind = on -> {
             for (int k = 0; k < cells.size(); k++) {
-                float a = rowAlpha(k);
-                cells.get(k).setAlpha(on && k != gridAt ? a * Ui.LOW_MENU_ROWS : a);
+                cells.get(k).setAlpha(on && k != gridAt ? Ui.LOW_MENU_ROWS : 1f);
             }
         };
         root.addView(menu, match());
@@ -2388,16 +2540,16 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 return false;
             }
         };
-        greeting.setOrientation(LinearLayout.VERTICAL);
-        hello = Ui.text(this, 26, Ui.lightFace, 0xFFF7F4EE);
+        greeting.setOrientation(LinearLayout.HORIZONTAL);
+        greeting.setGravity(Gravity.CENTER_VERTICAL);
+        hello = Ui.text(this, 21, Ui.semibold, 0xFFF7F4EE);
+        hello.setMaxWidth(Ui.dp(Ui.isCompact() ? 202 : 390));
+        hello.setEllipsize(android.text.TextUtils.TruncateAt.END);
         hello.setIncludeFontPadding(true);
-        hello.setLetterSpacing(-0.02f);
+        hello.setLetterSpacing(-0.025f);
         Ui.lift(hello, 10);
         greeting.addView(hello, lp(WRAP, WRAP, 0, 0));
-        dateLine = Ui.text(this, 13, Ui.regular, 0xD9F5F2EB);
-        Ui.lift(dateLine, 6);
-        greeting.addView(dateLine, lp(WRAP, WRAP, 0, 2));
-        page.addView(greeting, frame(WRAP, WRAP, Gravity.TOP | Gravity.START, Ui.dp(PAGE_X), Ui.dp(20), 0, 0));
+        page.addView(greeting, frame(WRAP, Ui.dp(40), Gravity.TOP | Gravity.START, Ui.dp(PAGE_X), Ui.dp(28), 0, 0));
     }
 
     /** The sky outside: the light now, the next sunrise or sunset, and the sun on its arc. */
@@ -2447,26 +2599,25 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private void buildForYou() {
         fyW = new Widget(this, backdrop);
         stack = new SmartStack(this, 26);
+        stack.inlineVisible = () -> {
+            Cell tile = inlineWidgets[1];
+            if (tile == null || !resumed || !stackReady || editing || batchMode || ccOpen || overlayOpen()
+                    || tile.card.isFocused() || !tile.isShown()) return false;
+            int at = cells.indexOf(tile);
+            return at >= 0 && rowsAway(at) == 0;
+        };
         stack.listener = s -> {
             widgetGlow[1] = s.color;
+            if (auroraTiles) fyW.aurora(s.color);
             if (getCurrentFocus() == fyW) bloom.setColor(s.color, 700);
             // on show during this visit: counted once, when you leave (see Taste)
             if (resumed && s.key != null && fyW.isShown()) shownThisVisit.add(s.key);
+            if (stackReady) refreshInline(1);
         };
         fyW.addView(stack, match());
         fyW.onClick = () -> {
             SmartStack.Slide s = stack.current();
-            if (s != null && s.action != null) {
-                s.action.run();
-                return;
-            }
-            if (s != null && s.intent != null) {
-                launch(s.intent, fyW, s.label);
-                final String key = s.key;
-                final Context app = getApplicationContext();
-                worker.execute(() -> Taste.opened(app, key));
-                shownThisVisit.remove(key);
-            }
+            if (s != null) openSlide(s, inlineWidgets[1] != null ? inlineWidgets[1].card : fyW);
         };
         placeWidget(fyW, 1);
     }
@@ -2474,7 +2625,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     /** Your day: time spent in apps, the one you spent it in, and how much memory is free. */
     private void buildToday() {
         tdW = new Widget(this, backdrop);
-        LinearLayout d = column(18, 18, 18, 16);
+        LinearLayout d = column(18, 18, 18, 14);
         tdKicker = Ui.caps(this, 7.5f, 0xB3FFFFFF, 0.24f);
         tdKicker.setText(getString(R.string.today_2));
         tdKicker.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -2483,7 +2634,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         Ui.tabular(tdValue);
         tdValue.setIncludeFontPadding(true);
         tdValue.setLetterSpacing(-0.03f);
-        d.addView(tdValue, lp(WRAP, WRAP, 0, 4));
+        d.addView(tdValue, lp(WRAP, WRAP, 0, 0));
         tdSub = Ui.text(this, 10.5f, Ui.regular, 0xB3FFFFFF);
         tdSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
         Ui.shrinkToWidth(tdSub, 8.5f);
@@ -2513,795 +2664,152 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         d.addView(m, lp(MATCH, WRAP, 0, 6));
         memory = new Meter(this);
         d.addView(memory, lp(MATCH, Ui.dp(4), 0, 6));
-        tdDay = d;
         tdW.addView(d, match());
-        buildTodayMusic();
-        tdW.onClick = () -> {
-            if (playing == null) {
-                openCc(false);
-                return;
-            }
-            if (minimised(playing)) {
-                // the small player: back to the big card, focus on it
-                minimisedPkg = null;
-                expandPkg = playing.pkg;
-                updateListening();
-                return;
-            }
-            if (playing.controller == null) {
-                AppRepo.App owner = find(playing.pkg);
-                if (owner != null && owner.launch != null) launch(owner.launch, tdW, owner.label);
-                else openCc(false);
-                return;
-            }
-            if (!playing.playing) {
-                // paused: the button says Resume, and OK does just that
-                try {
-                    playing.controller.getTransportControls().play();
-                    hud(R.drawable.ic_play, getString(R.string.playing_value, playing.title));
-                    handler.postDelayed(() -> refreshWidgets(false), 250);
-                    return;
-                } catch (RuntimeException e) {
-                    // the app let its player go: its own big view instead
-                }
-            }
-            // what's playing, large: artwork, progress, previous / play-pause / next
-            openNowPlaying();
-        };
+        tdW.onClick = () -> openCc(false);
         placeWidget(tdW, 2);
-    }
-
-    private LinearLayout tdDay, tdMusic, tdChip;
-    private ImageView tdArt, tdChipIcon;
-    private TextView tdmKicker, tdmTitle, tdmBy, tdChipText;
-    private Meter tdProgress;
-
-    /**
-     * The same card while music waits (paused, or the last thing you listened to): the cover with
-     * the title beside it, who it's by (and in which app), how far in, and a frosted Resume button,
-     * in the type of the other cards. Laid out for the card's height, so nothing is cut off at the bottom.
-     */
-    private void buildTodayMusic() {
-        tdMusic = column(18, 16, 18, 14);
-        LinearLayout top = new LinearLayout(this);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        tdArt = new ImageView(this);
-        tdArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        GradientDrawable clip = new GradientDrawable();
-        clip.setCornerRadius(Ui.dpf(9));
-        clip.setColor(0x1FFFFFFF);
-        tdArt.setBackground(clip);
-        tdArt.setClipToOutline(true);
-        tdArt.setElevation(Ui.dpf(6));
-        top.addView(tdArt, new LinearLayout.LayoutParams(Ui.dp(46), Ui.dp(46)));
-        LinearLayout words = new LinearLayout(this);
-        words.setOrientation(LinearLayout.VERTICAL);
-        // the same small spaced capitals as the card's TODAY
-        tdmKicker = Ui.caps(this, 7.5f, 0xB3FFFFFF, 0.24f);
-        tdmKicker.setSingleLine(true);
-        Ui.shrinkToWidth(tdmKicker, 6f);
-        words.addView(tdmKicker, lp(MATCH, WRAP, 0, 0));
-        tdmTitle = Ui.text(this, 13.5f, Ui.medium, 0xFFF7F4EE);
-        tdmTitle.setSingleLine(false);
-        tdmTitle.setMaxLines(2);
-        tdmTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        tdmTitle.setLetterSpacing(-0.015f);
-        tdmTitle.setLineSpacing(0, 0.9f);
-        words.addView(tdmTitle, lp(MATCH, WRAP, 0, 3));
-        LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(0, WRAP, 1f);
-        wl.leftMargin = Ui.dp(12);
-        top.addView(words, wl);
-        tdMusic.addView(top, lp(MATCH, WRAP, 0, 0));
-        tdmBy = Ui.text(this, 10.5f, Ui.regular, 0xB3FFFFFF);
-        tdmBy.setSingleLine(true);
-        Ui.shrinkToWidth(tdmBy, 7.5f);
-        tdMusic.addView(tdmBy, lp(MATCH, WRAP, 0, 6));
-        tdMusic.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1f));
-        tdProgress = new Meter(this);
-        // the button and how far in, side by side on one line: a frosted pill, as tvOS draws its
-        // buttons on glass, and a hairline beside it
-        LinearLayout foot = new LinearLayout(this);
-        foot.setGravity(Gravity.CENTER_VERTICAL);
-        tdChip = new LinearLayout(this);
-        tdChip.setGravity(Gravity.CENTER_VERTICAL);
-        tdChip.setPadding(Ui.dp(10), 0, Ui.dp(12), 0);
-        GradientDrawable pill = new GradientDrawable();
-        pill.setCornerRadius(Ui.dpf(12));
-        pill.setColor(0x29FFFFFF);
-        pill.setStroke(Ui.dp(1), 0x1FFFFFFF);
-        tdChip.setBackground(pill);
-        tdChipIcon = new ImageView(this);
-        tdChipIcon.setImageResource(R.drawable.ic_play);
-        tdChipIcon.setColorFilter(0xF2FFFFFF);
-        tdChip.addView(tdChipIcon, new LinearLayout.LayoutParams(Ui.dp(10), Ui.dp(10)));
-        tdChipText = Ui.text(this, 10f, Ui.semibold, 0xF2FFFFFF);
-        tdChipText.setSingleLine(true);
-        Ui.shrinkToWidth(tdChipText, 8f);
-        LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(WRAP, WRAP);
-        cl.leftMargin = Ui.dp(6);
-        tdChip.addView(tdChipText, cl);
-        foot.addView(tdChip, new LinearLayout.LayoutParams(WRAP, Ui.dp(24)));
-        LinearLayout.LayoutParams pl = new LinearLayout.LayoutParams(0, Ui.dp(4), 1f);
-        pl.leftMargin = Ui.dp(12);
-        pl.rightMargin = Ui.dp(2);
-        foot.addView(tdProgress, pl);
-        tdMusic.addView(foot, lp(MATCH, Ui.dp(24), 0, 0));
-        tdMusic.setVisibility(View.GONE);
-        tdW.addView(tdMusic, match());
-    }
-
-    /** The card dressed for {@code p}, or back to your day without it. */
-    private void showTodayMusic(MediaWatch.Playing p, AppRepo.App owner) {
-        if (p == null) {
-            tdMusic.setVisibility(View.GONE);
-            tdDay.setVisibility(View.VISIBLE);
-            tdArt.setImageDrawable(null);
-            return;
-        }
-        tdDay.setVisibility(View.GONE);
-        tdMusic.setVisibility(View.VISIBLE);
-        boolean live = p.controller != null;
-        String app = owner != null ? owner.label : null;
-        tdmKicker.setText(live ? (p.playing ? getString(R.string.now_playing_caps) : getString(R.string.paused)) : getString(R.string.last_played));
-        // the text column beside the cover: two lines, sized against the card's planned width immediately
-        int cardW = widgetPx(tdW, 2);
-        int col = Math.max(Ui.dp(56), cardW - Ui.dp(18 + 18 + 46 + 12));
-        Ui.fitLines(tdmTitle, Ui.songTitle(p.title), col, 2, 13.5f, 9.5f);
-        boolean by = p.by != null && !p.by.trim().isEmpty() && !p.by.equalsIgnoreCase(p.title);
-        tdmBy.setText(by && app != null ? p.by + "  ·  " + app : by ? p.by : app != null ? app : "");
-        if (p.art != null && !p.art.isRecycled()) {
-            tdArt.setImageBitmap(p.art);
-            tdArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            tdArt.setPadding(0, 0, 0, 0);
-        } else if (owner != null && owner.icon() != null) {
-            // the app's icon whole, edge to edge like an icon on iOS (small in a grey box, it looked lost)
-            tdArt.setImageDrawable(owner.icon());
-            tdArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            tdArt.setPadding(0, 0, 0, 0);
-        } else {
-            tdArt.setImageResource(R.drawable.ic_play);
-            tdArt.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-            tdArt.setPadding(Ui.dp(14), Ui.dp(14), Ui.dp(14), Ui.dp(14));
-        }
-        tdProgress.setVisibility(p.progress > 0.005f ? View.VISIBLE : View.INVISIBLE);
-        tdProgress.set(Math.max(0f, Math.min(1f, p.progress)));
-        boolean pausable = live && p.playing, small = minimised(p);
-        tdChipIcon.setImageResource(small ? R.drawable.ic_expand : pausable ? R.drawable.ic_pause : R.drawable.ic_play);
-        tdChipText.setText(small ? getString(R.string.expand) : pausable ? getString(R.string.playing) : live ? getString(R.string.resume) : getString(R.string.continue_word));
     }
 
     // ---- quick hub (living room companion) -----------------------------------------------------
 
-    private LinearLayout hubRoom, hubMusic, hubChips;
-    private TextView hubKicker, hubTitle, hubSub, hubmKicker, hubmTitle, hubmBy, hubChipText;
-    private ImageView hubArt, hubChipIcon;
-    private Meter hubProgress;
-    private boolean hubMusicShown;
-    /** What the Quick Hub's room card last showed: the same again is left as it is. */
-    private String hubKey;
+    /** The two cards beside the stack: the second is the first's companion, on show whenever both have something to say. */
+    private Widget moreW;
+    private final SmartStack[] beside = new SmartStack[2];
+    private final int[] besideGlow = {DAY_GLOW, DAY_GLOW};
+    /** How many of them have a card: both have a place until Home's first answer is in. */
+    private int besideOn = 2;
+    /** Apps in the order they were last open, with when: they fill a place nothing to watch has taken. */
+    private volatile java.util.LinkedHashMap<String, Long> lately;
 
     /**
-     * Quick Hub: calm, permission-free living-room companion card beside Smart Stack. Surfaces live
-     * room modes (Night Glass, Game Mode, Sleep timer, Bluetooth audio, Quick Actions) with quiet
-     * status chips, and morphs cleanly into a roomy music-resume card when Today is hidden.
+     * Recent: what comes after the stack's own card, each on a card of its own, so what you're partway
+     * through or last opened is one press away instead of waiting its turn in the stack.
      */
     private void buildHub() {
         hubW = new Widget(this, backdrop);
-        hubRoom = column(18, 16, 18, 14);
-        hubKicker = Ui.caps(this, 7.5f, widgetGlow[3], 0.24f);
-        hubKicker.setSingleLine(true);
-        Ui.shrinkToWidth(hubKicker, 6f);
-        hubRoom.addView(hubKicker, lp(MATCH, WRAP, 0, 0));
-        hubTitle = Ui.text(this, 19.5f, Ui.semibold, 0xFFF7F4EE);
-        hubTitle.setIncludeFontPadding(true);
-        hubTitle.setLetterSpacing(-0.02f);
-        hubRoom.addView(hubTitle, lp(MATCH, WRAP, 0, 5));
-        hubSub = Ui.text(this, 11f, Ui.regular, 0xB3FFFFFF);
-        hubSub.setSingleLine(true);
-        Ui.shrinkToWidth(hubSub, 8.5f);
-        hubRoom.addView(hubSub, lp(MATCH, WRAP, 0, 3));
-        hubRoom.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1f));
-        hubChips = new LinearLayout(this);
-        hubChips.setOrientation(LinearLayout.HORIZONTAL);
-        hubChips.setGravity(Gravity.CENTER_VERTICAL);
-        hubRoom.addView(hubChips, lp(MATCH, Ui.dp(24), 0, 0));
-        hubW.addView(hubRoom, match());
-
-        // Roomy music resume view shown on Quick Hub when Today is hidden and music is paused/remembered
-        hubMusic = column(18, 16, 18, 14);
-        LinearLayout top = new LinearLayout(this);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        hubArt = new ImageView(this);
-        hubArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        GradientDrawable clip = new GradientDrawable();
-        clip.setCornerRadius(Ui.dpf(9));
-        clip.setColor(0x1FFFFFFF);
-        hubArt.setBackground(clip);
-        hubArt.setClipToOutline(true);
-        hubArt.setElevation(Ui.dpf(6));
-        top.addView(hubArt, new LinearLayout.LayoutParams(Ui.dp(46), Ui.dp(46)));
-        LinearLayout words = new LinearLayout(this);
-        words.setOrientation(LinearLayout.VERTICAL);
-        hubmKicker = Ui.caps(this, 7.5f, 0xB3FFFFFF, 0.24f);
-        hubmKicker.setSingleLine(true);
-        Ui.shrinkToWidth(hubmKicker, 6f);
-        words.addView(hubmKicker, lp(MATCH, WRAP, 0, 0));
-        hubmTitle = Ui.text(this, 14f, Ui.medium, 0xFFF7F4EE);
-        hubmTitle.setSingleLine(false);
-        hubmTitle.setMaxLines(2);
-        hubmTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        hubmTitle.setLetterSpacing(-0.015f);
-        hubmTitle.setLineSpacing(0, 0.9f);
-        words.addView(hubmTitle, lp(MATCH, WRAP, 0, 3));
-        LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(0, WRAP, 1f);
-        wl.leftMargin = Ui.dp(12);
-        top.addView(words, wl);
-        hubMusic.addView(top, lp(MATCH, WRAP, 0, 0));
-        hubmBy = Ui.text(this, 10.5f, Ui.regular, 0xB3FFFFFF);
-        hubmBy.setSingleLine(true);
-        Ui.shrinkToWidth(hubmBy, 7.5f);
-        hubMusic.addView(hubmBy, lp(MATCH, WRAP, 0, 6));
-        hubMusic.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1f));
-        hubProgress = new Meter(this);
-        LinearLayout foot = new LinearLayout(this);
-        foot.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout chip = new LinearLayout(this);
-        chip.setGravity(Gravity.CENTER_VERTICAL);
-        chip.setPadding(Ui.dp(10), 0, Ui.dp(12), 0);
-        GradientDrawable pill = new GradientDrawable();
-        pill.setCornerRadius(Ui.dpf(12));
-        pill.setColor(0x29FFFFFF);
-        pill.setStroke(Ui.dp(1), 0x1FFFFFFF);
-        chip.setBackground(pill);
-        hubChipIcon = new ImageView(this);
-        hubChipIcon.setImageResource(R.drawable.ic_play);
-        hubChipIcon.setColorFilter(0xF2FFFFFF);
-        chip.addView(hubChipIcon, new LinearLayout.LayoutParams(Ui.dp(10), Ui.dp(10)));
-        hubChipText = Ui.text(this, 10f, Ui.semibold, 0xF2FFFFFF);
-        hubChipText.setSingleLine(true);
-        Ui.shrinkToWidth(hubChipText, 8f);
-        LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(WRAP, WRAP);
-        cl.leftMargin = Ui.dp(6);
-        chip.addView(hubChipText, cl);
-        foot.addView(chip, new LinearLayout.LayoutParams(WRAP, Ui.dp(24)));
-        LinearLayout.LayoutParams pl = new LinearLayout.LayoutParams(0, Ui.dp(4), 1f);
-        pl.leftMargin = Ui.dp(12);
-        pl.rightMargin = Ui.dp(2);
-        foot.addView(hubProgress, pl);
-        hubMusic.addView(foot, lp(MATCH, Ui.dp(24), 0, 0));
-        hubMusic.setVisibility(View.GONE);
-        hubW.addView(hubMusic, match());
-
-        hubW.onClick = () -> {
-            if (hubMusicShown && playing != null) {
-                if (playing.controller == null) {
-                    AppRepo.App owner = find(playing.pkg);
-                    if (owner != null && owner.launch != null) launch(owner.launch, hubW, owner.label);
-                    else openCc(false);
-                    return;
-                }
-                if (!playing.playing) {
-                    try {
-                        playing.controller.getTransportControls().play();
-                        hud(R.drawable.ic_play, getString(R.string.playing_value, playing.title));
-                        handler.postDelayed(() -> refreshWidgets(false), 250);
-                        return;
-                    } catch (RuntimeException ignored) {
-                    }
-                }
-                openNowPlaying();
-                return;
-            }
-            if (!Profiles.kids(this) && (!QuickActions.all(this).isEmpty() || QuickActions.gameModeOn(this))) {
-                openQuickActionsSheet();
-            } else {
-                openCc(false);
-            }
-        };
-        placeWidget(hubW, 3);
-    }
-
-    private LinearLayout makeHubChip(int iconRes, String label, int tint) {
-        LinearLayout p = new LinearLayout(this);
-        p.setGravity(Gravity.CENTER_VERTICAL);
-        p.setPadding(Ui.dp(9), 0, Ui.dp(10), 0);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(Ui.dpf(12));
-        bg.setColor(0x22FFFFFF);
-        bg.setStroke(Ui.hair(), 0x29FFFFFF);
-        p.setBackground(bg);
-        ImageView iv = new ImageView(this);
-        iv.setImageResource(iconRes);
-        iv.setColorFilter(tint);
-        p.addView(iv, new LinearLayout.LayoutParams(Ui.dp(11), Ui.dp(11)));
-        TextView tv = Ui.text(this, 9.5f, Ui.semibold, 0xE6FFFFFF);
-        tv.setText(label);
-        tv.setSingleLine(true);
-        Ui.shrinkToWidth(tv, 7.5f);
-        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(WRAP, WRAP);
-        tl.leftMargin = Ui.dp(5);
-        p.addView(tv, tl);
-        return p;
-    }
-
-    private void showHubMusic(MediaWatch.Playing p, AppRepo.App owner) {
-        hubMusicShown = true;
-        hubKey = null;
-        hubRoom.setVisibility(View.GONE);
-        hubMusic.setVisibility(View.VISIBLE);
-        boolean live = p.controller != null;
-        String app = owner != null ? owner.label : null;
-        hubmKicker.setText(live ? (p.playing ? getString(R.string.now_playing_caps) : getString(R.string.paused)) : getString(R.string.last_played));
-        int col = Math.max(Ui.dp(64), widgetPx(hubW, 3) - Ui.dp(18 + 18 + 46 + 12));
-        Ui.fitLines(hubmTitle, Ui.songTitle(p.title), col, 2, 14f, 10f);
-        boolean by = p.by != null && !p.by.trim().isEmpty() && !p.by.equalsIgnoreCase(p.title);
-        hubmBy.setText(by && app != null ? p.by + "  ·  " + app : by ? p.by : app != null ? app : "");
-        if (p.art != null && !p.art.isRecycled()) {
-            hubArt.setImageBitmap(p.art);
-            hubArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            hubArt.setPadding(0, 0, 0, 0);
-        } else if (owner != null && owner.icon() != null) {
-            hubArt.setImageDrawable(owner.icon());
-            hubArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            hubArt.setPadding(0, 0, 0, 0);
-        } else {
-            hubArt.setImageResource(R.drawable.ic_play);
-            hubArt.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-            hubArt.setPadding(Ui.dp(14), Ui.dp(14), Ui.dp(14), Ui.dp(14));
+        moreW = new Widget(this, backdrop);
+        for (int i = 0; i < 2; i++) {
+            final Widget w = i == 0 ? hubW : moreW;
+            final int at = i;
+            SmartStack s = beside[i] = new SmartStack(this, 26, true);
+            s.listener = c -> {
+                besideGlow[at] = c.color;
+                if (at == 0) widgetGlow[3] = c.color;
+                if (auroraTiles) w.aurora(c.color);
+                if (resumed && c.key != null && w.isShown()) shownThisVisit.add(c.key);
+            };
+            w.addView(s, match());
+            w.onClick = () -> {
+                SmartStack.Slide c = s.current();
+                if (c == null) {
+                    // a kids' profile has no All Apps, here as elsewhere
+                    if (!Profiles.kids(this)) openAllApps();
+                } else openSlide(c, at == 0 && inlineWidgets[3] != null ? inlineWidgets[3].card : w);
+            };
         }
-        hubProgress.setVisibility(p.progress > 0.005f ? View.VISIBLE : View.INVISIBLE);
-        hubProgress.set(Math.max(0f, Math.min(1f, p.progress)));
-        boolean pausable = live && p.playing;
-        hubChipIcon.setImageResource(pausable ? R.drawable.ic_pause : R.drawable.ic_play);
-        hubChipText.setText(pausable ? getString(R.string.playing) : live ? getString(R.string.resume) : getString(R.string.continue_word));
-        widgetGlow[3] = owner != null ? owner.color : 0xFFFFC98A;
+        placeWidget(hubW, 3);
+        page.addView(moreW, frame(Ui.dp(WIDGET_W[3]), Ui.dp(WIDGET_H), Gravity.TOP | Gravity.START,
+                Ui.dp(PAGE_X), Ui.dp(WIDGET_Y), 0, 0));
+        moreW.setVisibility(View.GONE);
+        moreW.onLongClick = () -> openWidgetMenu(moreW);
     }
 
-    private void applyHub(String btAudioName, int hdmiCount, int actionCount, String firstAction, boolean shieldOn) {
-        if (hubW == null) return;
-        // Morph into a roomy music-resume card when Today is hidden and paused/remembered music exists
-        if (playing != null && !minimised(playing) && tdW.getVisibility() != View.VISIBLE) {
-            showHubMusic(playing, find(playing.pkg));
+    /** Which of the widgets this is; the companion card belongs to Recent. */
+    private int idOf(Widget w) {
+        if (w == moreW) return 3;
+        for (int i = 0; i < allWidgets.length; i++) if (allWidgets[i] == w) return i;
+        return -1;
+    }
+
+    /** The card on show on a widget that shows cards, or null. */
+    private SmartStack.Slide cardOn(Widget w) {
+        SmartStack s = w == fyW ? stack : w == hubW ? beside[0] : w == moreW ? beside[1] : null;
+        return s == null ? null : s.current();
+    }
+
+    private void openSlide(SmartStack.Slide s, View from) {
+        if (s.action != null) {
+            s.action.run();
             return;
         }
-        hubMusicShown = false;
-        hubMusic.setVisibility(View.GONE);
-        hubRoom.setVisibility(View.VISIBLE);
-        hubArt.setImageDrawable(null);
+        if (s.intent == null) return;
+        launch(s.intent, from, s.label, null, s.programmePackage);
+        final String key = s.key;
+        final Context app = getApplicationContext();
+        worker.execute(() -> Taste.opened(app, key));
+        shownThisVisit.remove(key);
+    }
 
-        boolean kids = Profiles.kids(this);
-        long sleepLeft = Power.sleepLeftMs(this);
-        boolean gameOn = !kids && QuickActions.gameModeOn(this);
-        boolean nightOn = NightGlass.active(this);
-
-        int accent;
-        String kicker, title, sub;
-        if (sleepLeft > 0) {
-            accent = 0xFFFFC98A;
-            kicker = getString(R.string.sleep_timer).toUpperCase(Locale.getDefault());
-            title = sleepMenuLabel();
-            sub = getString(R.string.hub_sleep_sub);
-        } else if (gameOn) {
-            accent = 0xFF34C77B;
-            kicker = getString(R.string.game_mode).toUpperCase(Locale.getDefault());
-            title = getString(R.string.game_mode_on);
-            sub = getString(R.string.hub_game_mode_sub);
-        } else if (nightOn) {
-            accent = 0xFFFFB26B;
-            kicker = getString(R.string.night_glass).toUpperCase(Locale.getDefault());
-            int k = NightGlass.kelvin(this);
-            title = getString(R.string.hub_night_glass_title, k + "K");
-            sub = getString(R.string.hub_night_glass_sub, NightGlass.dim(this));
-        } else if (btAudioName != null && !btAudioName.isEmpty()) {
-            accent = 0xFF8EB2FF;
-            kicker = getString(R.string.audio_out_caps);
-            title = btAudioName;
-            sub = getString(R.string.hub_audio_sub);
-        } else if (!kids && actionCount > 0) {
-            accent = 0xFFFFC98A;
-            kicker = getString(R.string.quick_hub_caps);
-            title = firstAction != null && !firstAction.isEmpty() ? firstAction : getString(R.string.hub_actions_ready, actionCount);
-            sub = getString(R.string.hub_actions_ready, actionCount);
-        } else {
-            int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
-            accent = hour >= 19 || hour < 6 ? 0xFFFFC98A : 0xFF9AC2FF;
-            kicker = getString(R.string.living_room_caps);
-            title = hour >= 19 || hour < 5 ? getString(R.string.hub_evening_calm)
-                    : hour < 12 ? getString(R.string.hub_morning_calm)
-                    : getString(R.string.hub_ready_watch);
-            sub = getString(R.string.hub_controls_hint);
-        }
-
-        widgetGlow[3] = accent;
-        int room = widgetPx(hubW, 3) - Ui.dp(36);
-        int cardDp = Math.round(widgetPx(hubW, 3) / Ui.density);
-        // the first chip, if any: what the card says now
-        int chipIcon = 0, chipColor = 0;
-        String chipText = null;
-        if (cardDp >= 190) {
-            if (!kids && actionCount > 0) {
-                chipIcon = R.drawable.ic_bolt;
-                chipText = getString(R.string.hub_chip_actions);
-                chipColor = 0xFFFFC98A;
-            } else if (nightOn) {
-                chipIcon = R.drawable.ic_moon;
-                chipText = NightGlass.kelvin(this) + "K";
-                chipColor = 0xFFFFB26B;
-            } else if (shieldOn) {
-                chipIcon = R.drawable.ic_shield;
-                chipText = getString(R.string.hub_chip_shield);
-                chipColor = 0xFF7BE0A8;
-            } else if (hdmiCount > 0) {
-                chipIcon = R.drawable.ic_hdmi;
-                chipText = getString(R.string.hub_chip_inputs, hdmiCount);
-                chipColor = 0xFF8EB2FF;
+    /** Deals the cards out: the first to the stack, the next two beside it, and the rest wait in the stack. */
+    private List<SmartStack.Slide> deal(List<SmartStack.Slide> all, long now) {
+        List<SmartStack.Slide> rest = new ArrayList<>(all), side = new ArrayList<>();
+        Set<String> hidden = Prefs.hiddenWidgets(this);
+        boolean led = !hidden.contains(WIDGET_IDS[1]) || !HomeShortcut.id(this).isEmpty();
+        int want = hidden.contains(WIDGET_IDS[3]) ? 0 : amongApps(3) ? 1 : 2;
+        while (side.size() < want && rest.size() > (led ? 1 : 0)) side.add(rest.remove(led ? 1 : 0));
+        java.util.LinkedHashMap<String, Long> apps = lately;
+        if (side.size() < want && apps != null && Prefs.on(this, Prefs.STACK_APPS)) {
+            Set<String> dealt = new HashSet<>();
+            for (SmartStack.Slide s : all) if (s.key != null) dealt.add(s.key);
+            for (Map.Entry<String, Long> e : apps.entrySet()) {
+                if (side.size() >= want) break;
+                AppRepo.App a = watchable(e.getKey()) && HomeKeys.allowed(this, e.getKey()) ? find(e.getKey()) : null;
+                if (a != null && dealt.add(Taste.app(a.pkg))) {
+                    side.add(appSlide(a, getString(R.string.jump_back_in), getString(R.string.opened_ago, Habits.ago(now - e.getValue()))));
+                }
             }
         }
-        // refreshed every minute by the clock: unchanged, nothing is rebuilt or laid out again
-        String key = accent + "|" + kicker + "|" + title + "|" + sub + "|" + room + "|" + cardDp + "|" + chipText;
-        if (key.equals(hubKey)) return;
-        hubKey = key;
-        hubKicker.setTextColor(accent);
-        hubKicker.setText("●  " + kicker);
-        Ui.fit(hubTitle, title, Math.max(Ui.dp(100), room), 19.5f, 13.5f);
-        hubSub.setText(sub);
-
-        hubChips.removeAllViews();
-        if (cardDp >= 190) {
-            if (chipText != null) {
-                hubChips.addView(makeHubChip(chipIcon, chipText, chipColor), new LinearLayout.LayoutParams(WRAP, Ui.dp(24)));
-            }
-            LinearLayout ctrl = makeHubChip(R.drawable.ic_tune, getString(R.string.hub_chip_controls), 0xE6FFFFFF);
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(WRAP, Ui.dp(24));
-            if (chipText != null) clp.leftMargin = Ui.dp(7);
-            hubChips.addView(ctrl, clp);
-            hubChips.setVisibility(View.VISIBLE);
-        } else {
-            hubChips.setVisibility(View.GONE);
+        for (int i = 0; i < 2; i++) {
+            beside[i].setSlides(i < side.size() ? Collections.singletonList(side.get(i)) : Collections.emptyList());
         }
+        // a card keeps its place while it has the focus, whatever came in meanwhile
+        int on = side.size();
+        if (zone == WIDGETS && moreW.isFocused()) on = 2;
+        else if (zone == WIDGETS && hubW.isFocused()) on = Math.max(1, on);
+        if (on != besideOn) {
+            besideOn = on;
+            layoutWidgets(true);
+            if (zone == WIDGETS) widgetAt = Math.max(0, widgets.indexOf(getCurrentFocus()));
+        }
+        refreshInline(3);
+        return rest;
     }
 
     // ---- listening -----------------------------------------------------------------------------
 
-    private Widget listenW;
-    private ImageView lArt;
-    private TextView lKick, lTitle, lBy, lTime;
-    private Meter lBar;
-    /** The song the card shows, or null: shown while music plays, the widgets and app cards set aside. */
+    /** What is playing now, for photo mode's own quiet bar. Home itself shows no player. */
     private MediaWatch.Playing listening;
-    /** The app whose music was minimised (OK held on the card): the widgets stay until it stops. */
-    private String minimisedPkg;
-    /** The row was laid out with music minimised (the Today card kept as its small player). */
-    private boolean miniRow;
-    /** Expand was just pressed for this app's music: its big card comes back, paused or not. */
-    private String expandPkg;
-
-    /** Music minimised and still there: the Today card is its small player, and OK brings the big card back. */
-    private boolean minimised(MediaWatch.Playing p) {
-        return p != null && p.controller != null && p.pkg != null && p.pkg.equals(minimisedPkg);
-    }
-    private android.graphics.Bitmap lShownArt;
-    /** The song ({@code pkg|title}) the card's cover belongs to. */
-    private String lShownKey;
-
-    /**
-     * While music plays (Spotify, YouTube Music, any app with a media session), one calm card takes
-     * the widgets' place: the cover, the song and the artist, how far along it is. OK opens Now
-     * Playing; holding OK minimises it and the widgets come back until the music stops.
-     */
-    private void buildListening() {
-        listenW = new Widget(this, backdrop);
-        LinearLayout r = new LinearLayout(this);
-        r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setPadding(Ui.dp(14), Ui.dp(14), Ui.dp(18), Ui.dp(14));
-        lArt = new ImageView(this);
-        lArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        lArt.setClipToOutline(true);
-        lArt.setOutlineProvider(new android.view.ViewOutlineProvider() {
-            @Override
-            public void getOutline(View v, android.graphics.Outline o) {
-                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), Ui.dpf(10));
-            }
-        });
-        r.addView(lArt, new LinearLayout.LayoutParams(Ui.dp(LISTEN_H - 28), Ui.dp(LISTEN_H - 28)));
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        lKick = Ui.caps(this, 6.5f, 0x99FFFFFF, 0.24f);
-        lKick.setSingleLine(true);
-        lKick.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        col.addView(lKick, lp(MATCH, WRAP, 0, 0));
-        lTitle = Ui.text(this, 15.5f, Ui.semibold != null ? Ui.semibold : Ui.medium, 0xFFFFFFFF);
-        lTitle.setIncludeFontPadding(true);
-        lTitle.setLetterSpacing(-0.01f);
-        lTitle.setSingleLine(true);
-        lTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        col.addView(lTitle, lp(MATCH, WRAP, 0, 3));
-        lBy = Ui.text(this, 11.5f, Ui.medium, 0xB3FFFFFF);
-        lBy.setSingleLine(true);
-        lBy.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        col.addView(lBy, lp(MATCH, WRAP, 0, 1));
-        col.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1f));
-        lBar = new Meter(this);
-        col.addView(lBar, lp(MATCH, Ui.dp(3), 0, 0));
-        LinearLayout foot = new LinearLayout(this);
-        lTime = Ui.text(this, 8.5f, Ui.medium, 0x8CFFFFFF);
-        Ui.tabular(lTime);
-        foot.addView(lTime, new LinearLayout.LayoutParams(0, WRAP, 1f));
-        TextView hint = Ui.caps(this, 5.5f, 0x4DFFFFFF, 0.24f);
-        hint.setText(getString(R.string.hold_ok_to_minimise));
-        foot.addView(hint);
-        col.addView(foot, lp(MATCH, WRAP, 0, 5));
-        LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(0, MATCH, 1f);
-        cl.leftMargin = Ui.dp(14);
-        r.addView(col, cl);
-        listenW.addView(r, match());
-        listenW.onClick = this::openNowPlaying;
-        listenW.onLongClick = () -> {
-            if (listening == null) return;
-            minimisedPkg = listening.pkg;
-            hud(R.drawable.ic_check, getString(R.string.minimised_ok_on_the_small));
-            updateListening();
-            refreshWidgets(false);
-        };
-        page.addView(listenW, frame(Ui.dp(LISTEN_W), Ui.dp(LISTEN_H), Gravity.TOP | Gravity.START,
-                Ui.dp(PAGE_X), Ui.dp(WIDGET_Y), 0, 0));
-        listenW.setVisibility(View.GONE);
-    }
-
-    /** The music card's top: where the widget row's top is. */
-    private int listenTop() {
-        return dock ? gridY() - 18 - 22 - WIDGET_H : WIDGET_Y;
-    }
 
     private final Runnable listen = this::updateListening;
 
-    /** The line under the song, once a second while the card is on show (light mode: while it has focus, else every 5 s). */
-    private final Runnable listenTick = new Runnable() {
-        @Override
-        public void run() {
-            if (!resumed || listening == null) return;
-            listenProgress();
-            if (listening.playing) handler.postDelayed(this, listenW.hasFocus() || !Perf.light(HomeActivity.this) ? 1000 : 5000);
-        }
-    };
-
-    /** Music started, changed or stopped: the card comes or goes, and the widgets the other way. */
+    /**
+     * Something started, changed or stopped playing. Home stays as it is: a film just left still
+     * says it is playing for a few seconds, and a card for it took the widgets' place meanwhile.
+     * Quick controls and photo mode have the player.
+     */
     private void updateListening() {
-        if (isDestroyed() || listenW == null) return;
+        if (isDestroyed()) return;
         MediaWatch.Playing p = MediaWatch.now(this);
-        // the music stopped: the next song brings the card back, minimised or not
-        if (p == null) minimisedPkg = null;
-        // Expand on the small player brings the big card back even while the song is paused
-        boolean asked = p != null && p.pkg != null && p.pkg.equals(expandPkg);
-        expandPkg = null;
-        boolean show = p != null && p.controller != null && p.pkg != null && !p.pkg.equals(minimisedPkg)
-                && (p.playing || asked || listening != null && p.pkg.equals(listening.pkg));
-        boolean was = listening != null;
-        listening = show ? p : null;
+        boolean live = p != null && p.controller != null;
+        listening = live && p.playing ? p : null;
         // in photo mode: a song that starts brings its bar; one that stops takes it away
         if (photo) {
-            if (show && p.playing) photoMusic(true);
-            else if ((p == null || !p.playing) && (photoMusic != null || scene != null)) photoMusic(false);
+            if (listening != null) photoMusic(true);
+            else if (photoMusic != null || scene != null) photoMusic(false);
         }
-        if (cc != null) cc.music(p != null && p.controller != null ? p : null);
+        if (cc != null) cc.music(live ? p : null);
+        refreshDaily(HomeArrangement.DAILY_AUDIO);
         // the song changed (or paused, or its cover came) while the app previews show it: they were
         // only made again when focus moved, so the last song stayed on its card. Made again in place
-        String song = p != null && p.controller != null ? p.pkg + "|" + p.title + "|" + p.playing + "|" + (p.art != null) : null;
+        String song = live && Watched.listening(this, p.pkg) ? p.pkg + "|" + p.title + "|" + p.playing + "|" + (p.art != null) : null;
         if (!java.util.Objects.equals(song, shelfSong)) {
             shelfSong = song;
             String on = shelf.shownFor();
-            if (!show && on != null && zone == GRID) {
+            if (on != null && zone == GRID) {
                 shelfWanted = on;
                 handler.removeCallbacks(shelfLoad);
                 handler.post(shelfLoad);
             }
         }
-        // the music minimised went (or a song was minimised with the row already set): the small player comes or goes
-        if (was == show && miniRow != (minimisedPkg != null)) {
-            layoutWidgets(true);
-            refreshWidgets(false);
-        }
-        if (was != show) {
-            hideShelf();
-            long left = introUntil - SystemClock.uptimeMillis();
-            if (splash != null || introPending || left > 0) {
-                // the home screen is still arriving: the row takes its place in that, never before the apps
-                swapRow(show);
-                for (Widget w : widgets) {
-                    if (splash != null || introPending) w.setAlpha(0f);
-                    else enter(w, 0, Ui.dp(26), Math.max(0, left - 1200), 1000);
-                }
-            } else {
-                // what's there now fades away, then the new row rises into its place
-                final int gen = ++rowGen;
-                List<Widget> leaving = new ArrayList<>(widgets);
-                for (Widget w : leaving) w.animate().alpha(0f).translationY(-Ui.dp(8)).setDuration(220).setStartDelay(0).setInterpolator(Ui.SOFT).start();
-                handler.postDelayed(() -> {
-                    if (gen != rowGen || isDestroyed()) return;
-                    for (Widget w : leaving) {
-                        w.animate().cancel();
-                        w.setTranslationY(0f);
-                    }
-                    swapRow(listening != null);
-                    if (dashboard) {
-                        for (int i = 0; i < widgets.size(); i++) enter(widgets.get(i), 0, Ui.dp(18), i * 70L, 720);
-                    } else {
-                        for (Widget w : widgets) w.setAlpha(0f);
-                    }
-                }, leaving.isEmpty() ? 0 : 230);
-            }
-            if (!show) {
-                lShownArt = null;
-                lShownKey = null;
-                if (lArt != null) lArt.setImageDrawable(null);
-            }
-        }
-        handler.removeCallbacks(listenTick);
-        if (show) {
-            fillListening(p);
-            handler.post(listenTick);
-        }
-        updateMiniPill(p, show);
-    }
-
-    /** Updates the floating top-right mini-player pill beside the status pill. */
-    private void updateMiniPill() {
-        updateMiniPill(MediaWatch.now(this), listening != null);
-    }
-
-    private void updateMiniPill(MediaWatch.Playing p, boolean fullCardShowing) {
-        if (miniPill == null) return;
-        boolean active = p != null && p.controller != null && p.title != null && !p.title.trim().isEmpty()
-                && !Profiles.kids(this)
-                && (p.playing || (p.pkg != null && p.pkg.equals(minimisedPkg)));
-        boolean showPill = active && (!fullCardShowing || !dashboard);
-        int vis = showPill ? View.VISIBLE : View.GONE;
-        if (showPill) {
-            setIfChanged(miniPillText, Ui.songTitle(p.title));
-            int iconRes = p.playing ? R.drawable.ic_play : R.drawable.ic_pause;
-            if (iconRes != miniPillIconRes) {
-                miniPillIconRes = iconRes;
-                miniPillIcon.setImageResource(iconRes);
-            }
-            // the song's own cover, small and rounded, as tvOS's now-playing shows it; the glyph without one
-            if (p.art != miniPillArtShown) {
-                miniPillArtShown = p.art;
-                miniPillArt.setImageBitmap(p.art);
-                miniPillArt.setVisibility(p.art != null ? View.VISIBLE : View.GONE);
-                ((View) miniPillArt.getParent()).setPadding(Ui.dp(p.art != null ? 6 : 12), 0, Ui.dp(16), 0);
-            }
-            miniPill.setContentDescription(getString(R.string.now_playing_pill_hint, p.title));
-            positionMiniPill();
-        } else if (miniPillArtShown != null) {
-            miniPillArtShown = null;
-            miniPillArt.setImageDrawable(null);
-        }
-        if (miniPill.getVisibility() != vis) {
-            // it comes back as the top bar stands: hidden while the dock has it
-            if (vis == View.VISIBLE && status != null) miniPill.setAlpha(status.getAlpha());
-            if (vis != View.VISIBLE && miniPill.hasFocus()) {
-                if (!cells.isEmpty()) focusGrid(gridAt);
-                else returnToContent();
-            }
-            miniPill.setVisibility(vis);
-        }
-        miniPill.setFocusable(vis == View.VISIBLE);
-    }
-
-    private void positionMiniPill() {
-        if (miniPill == null || status == null) return;
-        FrameLayout.LayoutParams sl = (FrameLayout.LayoutParams) status.getLayoutParams();
-        FrameLayout.LayoutParams ml = (FrameLayout.LayoutParams) miniPill.getLayoutParams();
-        int baseRight = sl != null ? sl.rightMargin : Ui.dp(40);
-        int wantRight = baseRight + status.getWidth() + Ui.dp(12);
-        if (ml.rightMargin != wantRight) {
-            ml.rightMargin = wantRight;
-            miniPill.setLayoutParams(ml);
-        }
-    }
-
-    private void toggleMiniPillPlayback() {
-        MediaWatch.Playing p = MediaWatch.now(this);
-        if (p == null || p.controller == null) return;
-        try {
-            if (p.playing) {
-                p.controller.getTransportControls().pause();
-                hud(R.drawable.ic_pause, getString(R.string.paused_value, p.title));
-            } else {
-                p.controller.getTransportControls().play();
-                hud(R.drawable.ic_play, getString(R.string.playing_value, p.title));
-            }
-        } catch (RuntimeException ignored) {
-        }
-        handler.postDelayed(this::updateListening, 250);
-    }
-
-    private int rowGen;
-
-    /** The widget row as it now should be (the music card, or the widgets), focus kept on it if it was there. */
-    private void swapRow(boolean music) {
-        boolean onWidget = zone == WIDGETS && !ccOpen && !settings.isOpen();
-        layoutWidgets(false);
-        if (onWidget) {
-            if (!widgets.isEmpty()) widgets.get(0).requestFocus();
-            else focusGrid(gridAt);
-        }
-        if (!music && zone == GRID && !cells.isEmpty()) shelfFor(gridAt);
-    }
-
-    private void fillListening(MediaWatch.Playing p) {
-        AppRepo.App owner = find(p.pkg);
-        String label = owner != null ? owner.label : "";
-        // an app kept off the home screen (hidden, or only reachable from search) still has a name
-        if (label.isEmpty()) {
-            try {
-                label = String.valueOf(getPackageManager().getApplicationLabel(getPackageManager().getApplicationInfo(p.pkg, 0)));
-            } catch (Exception ignored) {
-            }
-        }
-        lKick.setText((getString(R.string.now_playing_caps) + (label.isEmpty() ? "" : "  \u00b7  " + label)).toUpperCase(Locale.getDefault()));
-        lTitle.setText(Ui.songTitle(p.title));
-        lBy.setText(p.by != null ? p.by : "");
-        lBy.setVisibility(p.by == null || p.by.isEmpty() ? View.GONE : View.VISIBLE);
-        // a new song without a cover of its own: the last one's isn't left up while its own is fetched
-        String song = p.pkg + "|" + p.title;
-        if (!song.equals(lShownKey)) {
-            lShownKey = song;
-            if (p.art == null) lShownArt = null;
-        }
-        if (p.art != null && !p.art.isRecycled()) {
-            showListenArt(p.art);
-        } else {
-            if (lShownArt == null) {
-                try {
-                    lArt.setImageDrawable(getPackageManager().getApplicationIcon(p.pkg));
-                } catch (Exception e) {
-                    lArt.setImageDrawable(null);
-                }
-            }
-            final Context app = getApplicationContext();
-            final String title = p.title;
-            worker.execute(() -> {
-                android.graphics.Bitmap b = MediaWatch.resolveArt(app, p);
-                if (b != null) runOnUiThread(() -> {
-                    if (isDestroyed()) return;
-                    if (listening != null && java.util.Objects.equals(title, listening.title)) showListenArt(b);
-                });
-            });
-        }
-        listenProgress();
-    }
-
-    private void showListenArt(android.graphics.Bitmap b) {
-        if (b == lShownArt) return;
-        boolean fade = lShownArt != null;
-        lShownArt = b;
-        lArt.setImageBitmap(b);
-        if (fade) {
-            lArt.setAlpha(0.2f);
-            lArt.animate().alpha(1f).setDuration(500).setStartDelay(0).setInterpolator(Ui.SOFT).start();
-        }
-    }
-
-    private void listenProgress() {
-        android.media.session.MediaController m = listening != null ? listening.controller : null;
-        // what the player last reported: asking it again each second fetched the cover picture too
-        android.media.MediaMetadata md = m != null ? MediaWatch.meta(m) : null;
-        android.media.session.PlaybackState st = m != null ? MediaWatch.state(m) : null;
-        long dur = md != null ? md.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION) : 0;
-        boolean on = st != null && st.getState() == android.media.session.PlaybackState.STATE_PLAYING;
-        if (st == null || dur <= 0) {
-            lBar.setVisibility(View.INVISIBLE);
-            lTime.setText(st != null && !on ? getString(R.string.paused_2) : "");
-            return;
-        }
-        long pos = st.getPosition();
-        if (on) pos += (long) ((SystemClock.elapsedRealtime() - st.getLastPositionUpdateTime()) * MediaWatch.speed(st));
-        pos = Math.max(0, Math.min(dur, pos));
-        lBar.setVisibility(View.VISIBLE);
-        lBar.set(pos / (float) dur);
-        String clock = NowPlaying.clock(pos) + "  /  " + NowPlaying.clock(dur);
-        lTime.setText(on ? clock : getString(R.string.paused_value, clock));
     }
 
     private void placeWidget(Widget w, int i) {
@@ -3326,67 +2834,52 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
      * The widgets you keep, in your order, sharing the row in proportion to their natural widths:
      * hide one and the others widen to fill its place. With {@code animate}, they glide there.
      */
+    /** The widget stands among the apps, not above them: on Home now, or behind a clean category tab. */
+    private boolean amongApps(int id) {
+        return inlineWidgets[id] != null || cleanTab() && !paged && supportsSizes() && !Profiles.kids(this)
+                && prefs.contains(HomeArrangement.POSITION[id]);
+    }
+
     private void layoutWidgets(boolean animate) {
         int rowW = widgetRowWidth();
-        // music playing: the listening card alone, small, at the top right of the row's place, like Now Playing
-        if (listening != null && listenW != null) {
-            for (Widget w : allWidgets) w.setVisibility(View.GONE);
-            FrameLayout.LayoutParams l = (FrameLayout.LayoutParams) listenW.getLayoutParams();
-            int cardW = Math.min(rowW, LISTEN_W);
-            l.leftMargin = Ui.dp(pageX() + rowW - cardW);
-            l.topMargin = Ui.dp(listenTop());
-            l.width = Ui.dp(cardW);
-            l.height = Ui.dp(LISTEN_H);
-            listenW.setLayoutParams(l);
-            listenW.setVisibility(View.VISIBLE);
-            widgets.clear();
-            widgets.add(listenW);
-            widgetAt = 0;
-            widgetX[0] = rowW - cardW;
-            widgetW[0] = cardW;
-            if (stack != null) stack.stop();
-            return;
-        }
-        if (listenW != null) listenW.setVisibility(View.GONE);
         List<Integer> shown = new ArrayList<>();
         Set<String> hidden = Prefs.hiddenWidgets(this);
         List<Integer> order = Prefs.widgetOrder(this);
         if (widgetsOnHome()) {
-            for (int i : order) if (!hidden.contains(WIDGET_IDS[i])) shown.add(i);
+            for (int i : order) if (!amongApps(i) && !hidden.contains(WIDGET_IDS[i])) shown.add(i);
+        }
+        if (!amongApps(1) && !HomeShortcut.id(this).isEmpty()) {
+            shown.remove(Integer.valueOf(1));
+            shown.add(0, 1);
+        }
+        List<Widget> row = new ArrayList<>();
+        for (int i : shown) {
+            // nothing for Recent to show: the others have the row, unless it's all there is
+            if (i != 3) row.add(allWidgets[i]);
+            else if (besideOn > 0 || shown.size() == 1) row.add(hubW);
+            if (i == 3 && besideOn > 1) row.add(moreW);
         }
         float natural = 0;
-        for (int i : shown) natural += WIDGET_W[i];
-        // music minimised: the Today card stays as its small player, in either style (the tvOS
-        // style shows no widgets otherwise, so there was nothing left to bring the music back from).
-        // On its own it keeps its own size rather than stretching across the row
-        boolean mini = minimisedPkg != null && !shown.contains(2);
-        if (mini) {
-            shown.add(2);
-            natural += shown.size() == 1 ? WIDGET_W[2] : 230;
-        }
-        miniRow = minimisedPkg != null;
-        float k = mini && shown.size() == 1 ? 1f : (rowW - WIDGET_GAP * Math.max(0, shown.size() - 1)) / Math.max(1f, natural), x = 0;
-        int total = allWidgets.length;
-        boolean[] was = new boolean[total];
-        for (int i = 0; i < total; i++) {
-            was[i] = allWidgets[i].getVisibility() == View.VISIBLE;
-            if (!shown.contains(i)) allWidgets[i].setVisibility(View.GONE);
-        }
+        for (Widget w : row) natural += WIDGET_W[idOf(w)];
+        float k = (rowW - WIDGET_GAP * Math.max(0, row.size() - 1)) / Math.max(1f, natural), x = 0;
+        Set<Widget> was = new HashSet<>();
+        for (Widget w : widgets) if (w.getVisibility() == View.VISIBLE) was.add(w);
+        for (Widget w : allWidgets) if (!row.contains(w)) w.setVisibility(View.GONE);
+        if (!row.contains(moreW)) moreW.setVisibility(View.GONE);
         widgets.clear();
-        for (int n = 0; n < shown.size(); n++) {
-            int i = shown.get(n);
-            Widget w = allWidgets[i];
+        for (int n = 0; n < row.size(); n++) {
+            Widget w = row.get(n);
+            int i = idOf(w);
             FrameLayout.LayoutParams l = (FrameLayout.LayoutParams) w.getLayoutParams();
             int before = l.leftMargin;
             widgetX[n] = x;
-            float baseW = mini && i == 2 && shown.size() > 1 ? 230f : WIDGET_W[i];
-            widgetW[n] = baseW * k;
+            widgetW[n] = WIDGET_W[i] * k;
             l.leftMargin = Ui.dp(pageX() + x);
             l.topMargin = Ui.dp(dock ? gridY() - 18 - 22 - WIDGET_H : WIDGET_Y);
             l.width = Ui.dp(widgetW[n]);
             w.setLayoutParams(l);
             w.setVisibility(View.VISIBLE);
-            if (animate && was[i] && before != l.leftMargin) {
+            if (animate && was.contains(w) && before != l.leftMargin) {
                 w.setTranslationX(before - l.leftMargin);
                 w.animate().translationX(0f).setDuration(520).setStartDelay(0).setInterpolator(Ui.EMPHASIZED).start();
             }
@@ -3395,13 +2888,20 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         }
         widgetAt = widgets.isEmpty() ? 0 : Math.max(0, Math.min(widgets.size() - 1, widgetAt));
         // a hidden Smart Stack stops turning its pages
-        if (stack != null && fyW.getVisibility() != View.VISIBLE) stack.stop();
+        if (stack != null && !stackOnHome()) stack.stop();
         else if (stack != null && resumed && Prefs.on(this, Prefs.STACK_AUTO)) stack.start();
+        handler.removeCallbacks(catchUp);
+        handler.post(catchUp);
+    }
+
+    /** The Smart Stack is on show, above the apps or among them. */
+    private boolean stackOnHome() {
+        return fyW.getVisibility() == View.VISIBLE || inlineWidgets[1] != null;
     }
 
     /** Widgets above the apps: always in the Aura style, in the tvOS style only when asked for. */
     private boolean widgetsOnHome() {
-        return !dock || Prefs.dockWidgets(this);
+        return !dock || Prefs.dockWidgets(this) || !HomeShortcut.id(this).isEmpty();
     }
 
     /** Where the grid starts from the left: beside the sidebar, or centred on the screen in the tvOS style. */
@@ -3412,7 +2912,22 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     /** Where the first row of apps sits: under the widgets, or low on the screen on the dock with the second row peeking below. */
     private int gridY() {
-        return dock ? 514 - ROW_H : GRID_Y;
+        return dock ? 514 - ROW_H : GRID_Y - headerSpace() - gridLift() - tabLift();
+    }
+
+    /** With no category tabs between the widgets and the apps, the apps come up to where the tabs would be. */
+    private int tabLift() {
+        return !dock && homeTab == null ? 38 : 0;
+    }
+
+    /**
+     * Paged home never scrolls: on a 540 dp screen (most 1080p TVs) its two rows move up by what the second
+     * row's name needs, or the screen's edge cuts the name off. Taller screens need nothing.
+     */
+    private int gridLift() {
+        if (dock || !paged || compactHeader) return 0;
+        float screen = root.getHeight() > 0 ? root.getHeight() / Ui.density : Ui.screenHdp;
+        return Math.round(Ui.clamp(GRID_Y - tabLift() + ROW_H + TILE_H + 34 - (screen - 6), 0f, 14f));
     }
 
 
@@ -3427,7 +2942,6 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         sideHidden = dock && !Prefs.dockSidebar(this);
         int aura = dock ? View.GONE : View.VISIBLE;
         greeting.setVisibility(aura);
-        gridLabel.setVisibility(aura);
         if (stickyTopScrim != null) {
             if (dock) stickyTopScrim.setAlpha(0f);
             stickyTopScrim.setVisibility(dock ? View.GONE : Ui.light && stickyTopScrim.getAlpha() == 0f ? View.INVISIBLE : View.VISIBLE);
@@ -3449,8 +2963,6 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         FrameLayout.LayoutParams sl = (FrameLayout.LayoutParams) status.getLayoutParams();
         sl.rightMargin = Ui.dp(dock ? 40 + tops.size() * (40 + 10) : 40);
         status.setLayoutParams(sl);
-        positionMiniPill();
-        updateMiniPill();
         sidebar.setVisibility(sideHidden ? View.GONE : View.VISIBLE);
         sideShown(!dock, false);
         topShown(!dock, false);
@@ -3458,7 +2970,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (zone == WIDGETS || zone == TOP && !dock || zone == SIDE && sideHidden) zone = contentZone = GRID;
         placeDock();
         positionHomeTabs(scrollY + giveY);
-        cc.top(dock);
+        if (cc != null) cc.top(dock);
         if (scrim != null) {
             scrim.setCinemaMode(tvosCinema());
             scrim.setPureBlack(Prefs.on(this, Prefs.BLACK));
@@ -3476,11 +2988,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (dockGlass != null) dockGlass.setLightSurface(lightHomeGlass);
         if (sidebar != null) sidebar.setLightSurface(lightHomeGlass);
         if (status != null) status.setLightSurface(lightHomeGlass);
-        if (miniPill != null) miniPill.setLightSurface(lightHomeGlass);
         if (homeTabs != null) homeTabs.setLightSurface(lightHomeGlass);
         for (Pad b : tops) if (b != null) b.setLightSurface(lightHomeGlass);
         for (Widget w : allWidgets) if (w != null) w.setLightSurface(lightHomeGlass);
-        if (listenW != null) listenW.setLightSurface(lightHomeGlass);
+        if (moreW != null) moreW.setLightSurface(lightHomeGlass);
         for (Cell cell : cells) cell.card.setLightHomeGlass(lightHomeGlass);
     }
 
@@ -3602,9 +3113,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (in == topIn && animate) return;
         topIn = in;
         float a = in ? 1f : 0f;
-        // the song's pill too: left behind when the dock took the top bar away, it floated alone
-        // where the clock had been, a second "now playing" beside Top Shelf's
-        for (View v : new View[]{status, topFind, topApps, topSettings, topCc, miniPill}) {
+        for (View v : new View[]{status, topFind, topApps, topSettings, topCc}) {
             if (v == null) continue;
             v.animate().cancel();
             if (!animate) v.setAlpha(a);
@@ -3638,7 +3147,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (ccOpen) closeCc(false);
         if (settings.isOpen()) closeSettings();
         closeOverlays();
-        if (editing) stopEdit();
+        if (editing) cancelEdit();
         stopPreview();
         beforeWho = getCurrentFocus();
         handler.removeCallbacks(rack);
@@ -3692,6 +3201,86 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         }
     }
 
+    // ---- the News widget ---------------------------------------------------------------------
+
+    private static final int NEWS_MS = 9_000, NEWS_READING_MS = 15_000, NEWS_LIGHT_MS = 16_000;
+
+    private Cell newsCell() {
+        return dailyWidgets[HomeArrangement.DAILY_NEWS - HomeArrangement.HEADER_COUNT];
+    }
+
+    private NewsDesk headlines() {
+        if (headlines == null) headlines = new NewsDesk(this, () -> {
+            if (isDestroyed()) return;
+            refreshDaily(HomeArrangement.DAILY_NEWS);
+            if (gallery != null) gallery.refresh(HomeArrangement.DAILY_NEWS);
+            turnNews();
+        });
+        return headlines;
+    }
+
+    /** The next story comes by itself: sooner when you're elsewhere on Home, later while it's the tile in focus. */
+    private void turnNews() {
+        handler.removeCallbacks(newsTurn);
+        newsTurning = false;
+        Cell cell = newsCell();
+        if (cell == null || !resumed || !Prefs.on(this, News.AUTO)) return;
+        newsTurning = true;
+        handler.postDelayed(newsTurn, cell.card.isFocused() ? NEWS_READING_MS : Ui.light ? NEWS_LIGHT_MS : NEWS_MS);
+    }
+
+    private boolean newsTurning;
+    private final android.graphics.Rect newsVisRect = new android.graphics.Rect();
+    private final Runnable newsTurn = () -> {
+        newsTurning = false;
+        Cell cell = newsCell();
+        if (cell == null || !resumed) return;
+        boolean seen = !photo && !editing && !batchMode && !ccOpen && !overlayOpen()
+                && cell.card.isShown() && cell.card.getGlobalVisibleRect(newsVisRect);
+        if (seen) headlines().move(1);
+        turnNews();
+    };
+
+    /** Newer stories when those on show are old, and the tile turning. */
+    private void checkNews() {
+        if (newsCell() == null || Profiles.kids(this)) return;
+        headlines().check();
+        if (!newsTurning) turnNews();
+    }
+
+    private void openHeadlines() {
+        NewsDesk d = headlines();
+        if (d.stories().isEmpty()) {
+            d.check();
+            hud(R.drawable.ic_news, getString(d.none() ? R.string.news_offline : R.string.news_loading));
+            return;
+        }
+        handler.removeCallbacks(rack);
+        handler.removeCallbacks(goPhoto);
+        newsSheet.open(d.place(), d.stories(), d.at());
+        syncTvosAerial();
+        home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        stack.hold(true);
+        handler.postDelayed(() -> {
+            if (newsSheet.isOpen()) for (View v : behindCc()) v.setVisibility(View.INVISIBLE);
+        }, 300);
+    }
+
+    private void closeHeadlines() {
+        if (newsSheet == null || !newsSheet.isOpen()) return;
+        // the tile goes on from the story just read
+        NewsDesk d = headlines();
+        if (newsSheet.shown() < d.stories().size()) d.move(newsSheet.shown() - d.at());
+        newsSheet.close();
+        for (View v : behindCc()) v.setVisibility(View.VISIBLE);
+        home.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        syncStackHold();
+        focusGrid(gridAt);
+        wake();
+        syncBackdrop();
+        turnNews();
+    }
+
     private void closeWeather() {
         if (!weatherSheet.isOpen()) return;
         weatherSheet.close();
@@ -3705,20 +3294,49 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     }
 
     private int glowOf(Widget w) {
-        for (int i = 0; i < allWidgets.length; i++) if (allWidgets[i] == w) return widgetGlow[i];
-        return DAY_GLOW;
+        if (w == moreW) return besideGlow[1];
+        int id = idOf(w);
+        return id < 0 ? DAY_GLOW : widgetGlow[id];
     }
 
     /** Recomputes whether SmartStack should pause auto-flipping (focus, overlays, photo mode, or Light rest). */
     private void syncStackHold() {
         if (stack == null) return;
-        stack.hold(getCurrentFocus() == fyW || overlayOpen() || ccOpen || photo
-                || (racked || !dashboard) && Perf.light(this));
+        stack.hold(getCurrentFocus() == fyW || inlineWidgets[1] != null && inlineWidgets[1].card.hasFocus()
+                || overlayOpen() || ccOpen || photo
+                || racked || !dashboard);
     }
 
-    /** A floating glass rail, visionOS style; the page you're on keeps a soft disc behind its icon. */
+    /** The hairline between the bar's two pairs of icons. */
+    private View sideRule;
+
+    /**
+     * The bar is made of what the app tiles are made of: a glass rail beside glass tiles, and beside
+     * solid ones no pane at all, its icons standing on the photograph as the clock does. In the tvOS
+     * style it slides in over the apps, so it keeps its pane.
+     */
+    private void dressSidebar(String style) {
+        boolean bare = !dock && !style.equals("glass");
+        if (sidebar.bare == bare) return;
+        sidebar.bare = bare;
+        sideRule.setVisibility(bare ? View.GONE : View.VISIBLE);
+        for (Pad p : side) {
+            android.graphics.drawable.GradientDrawable shade = null;
+            if (bare) {
+                // a breath of dark under each, for white icons over a bright sky
+                shade = new android.graphics.drawable.GradientDrawable();
+                shade.setGradientType(android.graphics.drawable.GradientDrawable.RADIAL_GRADIENT);
+                shade.setGradientRadius(Ui.dpf(21));
+                shade.setColors(new int[]{0x59000000, 0x2E000000, 0x00000000});
+            }
+            p.setBackground(shade);
+        }
+        sidebar.invalidate();
+    }
+
+    /** The bar of four icons on the left; see {@link #dressSidebar}. */
     private void buildSidebar() {
-        sidebar = new GlassFrame(this, backdrop, 29, 0.3f);
+        sidebar = new GlassFrame(this, backdrop, 19, 0.3f);
         sidebar.frost = 0.06f;
         sidebar.setClipContent(false);
         LinearLayout col = new LinearLayout(this);
@@ -3733,7 +3351,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         addSide(col, R.drawable.ic_hdmi, getString(R.string.inputs_2), () -> openCc(true));
         LinearLayout.LayoutParams rl = lp(Ui.dp(22), Ui.hair(), 0, 10);
         rl.bottomMargin = Ui.dp(4);
-        col.addView(Ui.rule(this, 0x33FFFFFF), rl);
+        sideRule = Ui.rule(this, 0x33FFFFFF);
+        col.addView(sideRule, rl);
         addSide(col, R.drawable.ic_tune, getString(R.string.control_center_2), () -> openCc(false));
         addSide(col, R.drawable.ic_settings, getString(R.string.settings), this::openSettings);
         // a small red dot on Settings while a new version of Aura waits, as on iOS
@@ -3802,7 +3421,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         String name = p.name != null ? p.name.trim() : "";
         String initial = name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(Locale.getDefault());
         if (stProfile != null && stProfileBg != null) {
-            stProfile.setText(initial);
+            setIfChanged(stProfile, initial);
             stProfileBg.setColor(Ui.mix(p.color, 0xFF141820, 0.18f));
             boolean showBadge = !dock || Profiles.count(this) > 1;
             int vis = showBadge ? View.VISIBLE : View.GONE;
@@ -3813,10 +3432,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     private void buildStatus() {
         status = new GlassFrame(this, backdrop, 20, 0.26f);
-        status.frost = 0.06f;
+        status.bare = true;
         LinearLayout r = new LinearLayout(this);
         r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setPadding(Ui.dp(14), 0, Ui.dp(18), 0);
+        r.setPadding(0, 0, 0, 0);
         stProfile = Ui.text(this, 10f, Ui.bold, 0xFFFFFFFF);
         stProfile.setIncludeFontPadding(false);
         stProfile.setGravity(Gravity.CENTER);
@@ -3827,11 +3446,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         stProfile.setBackground(stProfileBg);
         LinearLayout.LayoutParams pfl = new LinearLayout.LayoutParams(Ui.dp(22), Ui.dp(22));
         r.addView(stProfile, pfl);
-        stProfileRule = Ui.rule(this, 0x40FFFFFF);
-        LinearLayout.LayoutParams prl = new LinearLayout.LayoutParams(Ui.hair(), Ui.dp(14));
-        prl.leftMargin = Ui.dp(10);
-        prl.rightMargin = Ui.dp(10);
-        r.addView(stProfileRule, prl);
+        stProfileRule = new View(this);
+        r.addView(stProfileRule, new LinearLayout.LayoutParams(Ui.dp(14), 1));
         stWifi = ControlCenter.icon(this, R.drawable.ic_wifi);
         stWifi.setColorFilter(0xFFFFFFFF);
         r.addView(stWifi, new LinearLayout.LayoutParams(Ui.dp(15), Ui.dp(15)));
@@ -3847,66 +3463,32 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         LinearLayout.LayoutParams vl = new LinearLayout.LayoutParams(Ui.dp(15), Ui.dp(15));
         vl.leftMargin = Ui.dp(10);
         r.addView(stVpn, vl);
-        LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(Ui.hair(), Ui.dp(14));
-        sl.leftMargin = Ui.dp(14);
-        sl.rightMargin = Ui.dp(14);
-        r.addView(Ui.rule(this, 0x40FFFFFF), sl);
+        r.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(14), 1));
         // the weather outside, once Open-Meteo has answered
         stWx = ControlCenter.icon(this, R.drawable.ic_w_sun);
         stWx.setColorFilter(0xFFFFFFFF);
         stWx.setVisibility(View.GONE);
         r.addView(stWx, new LinearLayout.LayoutParams(Ui.dp(16), Ui.dp(16)));
-        stTemp = Ui.text(this, 14, Ui.semibold, 0xE6FFFFFF);
+        stTemp = Ui.text(this, 14, Ui.medium, 0xE6FFFFFF);
+        Ui.lift(stTemp, 6);
         Ui.tabular(stTemp);
         stTemp.setVisibility(View.GONE);
         LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(WRAP, WRAP);
         tl.leftMargin = Ui.dp(7);
         tl.rightMargin = Ui.dp(14);
         r.addView(stTemp, tl);
-        stTime = Ui.text(this, 14, Ui.bold, 0xFFFFFFFF);
+        dateLine = Ui.text(this, 14, Ui.medium, 0xE6FFFFFF);
+        Ui.lift(dateLine, 6);
+        LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(WRAP, WRAP);
+        dl.rightMargin = Ui.dp(14);
+        r.addView(dateLine, dl);
+        stTime = Ui.text(this, 18, Ui.semibold, 0xFFFFFFFF);
+        Ui.lift(stTime, 8);
         Ui.tabular(stTime);
         r.addView(stTime);
         status.addView(r, new FrameLayout.LayoutParams(WRAP, MATCH));
-        home.addView(status, frame(WRAP, Ui.dp(40), Gravity.TOP | Gravity.END, 0, Ui.dp(26), Ui.dp(40), 0));
+        home.addView(status, frame(WRAP, Ui.dp(40), Gravity.TOP | Gravity.END, 0, Ui.dp(28), Ui.dp(40), 0));
 
-        // Live floating mini-player pill: positioned dynamically to the left of status (zero layout impact when GONE)
-        miniPill = new Pad(this, backdrop, 20, 0.28f);
-        miniPill.frost = 0.08f;
-        miniPill.focusScale = 1.06f;
-        LinearLayout mr = new LinearLayout(this);
-        mr.setOrientation(LinearLayout.HORIZONTAL);
-        mr.setGravity(Gravity.CENTER_VERTICAL);
-        mr.setPadding(Ui.dp(12), 0, Ui.dp(16), 0);
-        miniPillArt = new ImageView(this);
-        miniPillArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        miniPillArt.setOutlineProvider(new android.view.ViewOutlineProvider() {
-            @Override
-            public void getOutline(View v, android.graphics.Outline o) {
-                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), Ui.dpf(7));
-            }
-        });
-        miniPillArt.setClipToOutline(true);
-        miniPillArt.setVisibility(View.GONE);
-        LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(Ui.dp(28), Ui.dp(28));
-        al.rightMargin = Ui.dp(9);
-        mr.addView(miniPillArt, al);
-        miniPillIcon = miniPill.tint(ControlCenter.icon(this, R.drawable.ic_play), 0.95f);
-        miniPillIconRes = R.drawable.ic_play;
-        mr.addView(miniPillIcon, new LinearLayout.LayoutParams(Ui.dp(14), Ui.dp(14)));
-        miniPillText = miniPill.tint(Ui.text(this, 12.5f, Ui.semibold, 0xF2FFFFFF), 0.95f);
-        miniPillText.setSingleLine(true);
-        miniPillText.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        miniPillText.setMaxWidth(Ui.dp(170));
-        LinearLayout.LayoutParams mtl = new LinearLayout.LayoutParams(WRAP, WRAP);
-        mtl.leftMargin = Ui.dp(8);
-        mr.addView(miniPillText, mtl);
-        miniPill.addView(mr, new FrameLayout.LayoutParams(WRAP, MATCH));
-        miniPill.setVisibility(View.GONE);
-        miniPill.setFocusable(false);
-        miniPill.onClick = this::openNowPlaying;
-        miniPill.onLongClick = this::toggleMiniPillPlayback;
-        home.addView(miniPill, frame(WRAP, Ui.dp(40), Gravity.TOP | Gravity.END, 0, Ui.dp(26), Ui.dp(40), 0));
-        status.addOnLayoutChangeListener((v, l, t, right, b, ol, ot, or, ob) -> positionMiniPill());
         buildWallLogo();
     }
 
@@ -4205,6 +3787,20 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     // ---- apps --------------------------------------------------------------------------------
 
+    // An update can generate REMOVED, ADDED, CHANGED and REPLACED for the same package.
+    private final Runnable packageRefresh = () -> {
+        if (!resumed && Perf.light(this)) appsDirty = true;
+        else reloadApps();
+    };
+
+    private int appScan;
+    private boolean forceRepaint;
+    private final Runnable saveApps = () -> {
+        final List<AppRepo.App> snapshot = cache;
+        final Context app = getApplicationContext();
+        worker.execute(() -> AppRepo.save(app, snapshot));
+    };
+
     private void reloadApps() {
         reloadApps(false);
     }
@@ -4219,70 +3815,92 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (saved == null || real.size() != saved.size()) return false;
         for (int i = 0; i < real.size(); i++) {
             AppRepo.App a = real.get(i), b = saved.get(i);
-            if (!a.pkg.equals(b.pkg) || !a.label.equals(b.label) || !String.valueOf(a.cls).equals(b.cls)
-                    || !String.valueOf(a.src).equals(b.src) || a.hasBanner() != b.hasBanner()
+            if (!a.pkg.equals(b.pkg) || !a.label.equals(b.label) || !java.util.Objects.equals(a.cls, b.cls)
+                    || !java.util.Objects.equals(a.src, b.src) || !java.util.Objects.equals(a.category, b.category)
+                    || (!a.light && b.light) || a.hasBanner() != b.hasBanner()
                     || (a.art != null) != (b.art != null)) return false;
         }
         return true;
     }
 
-    /**
-     * Just started with nothing in memory: the apps as they were last time, from Aura's own saved
-     * copy, so home (and the boot screen's wait) doesn't hang on opening every app's package. The
-     * real list replaces it the moment it's read, repainting only if anything differs.
-     */
-    private void showSavedApps() {
-        final Context app = getApplicationContext();
-        new SafeThread(() -> {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);
-            final List<AppRepo.App> saved = AppRepo.saved(app);
-            if (saved == null) return;
-            runOnUiThread(() -> {
-                if (isDestroyed() || appsRead || !cells.isEmpty()) return;
-                apps = saved;
-                savedApps = saved;
-                rebuildAppsIndex();
-                populate();
-            });
-        }, "apps-saved").start();
-    }
+    private final Runnable validateApps = () -> {
+        if (savedApps == null || appsRead || isDestroyed()) return;
+        if (waitForRest(this.validateApps, homeAt)) return;
+        if (!resumed && Perf.light(this)) appsDirty = true;
+        else reloadApps();
+    };
 
     private void reloadApps(boolean force) {
         final Context app = getApplicationContext();
+        final int scan = ++appScan;
+        handler.removeCallbacks(validateApps);
+        forceRepaint |= force;
+        final boolean cold = scan == 1 && cache == null;
+        final List<AppRepo.App> check = !forceRepaint && savedApps == apps ? savedApps : null;
         Runnable read = () -> {
+            if (cold) {
+                final List<AppRepo.App> saved = AppRepo.saved(app);
+                if (saved != null) {
+                    final String prof = Profiles.current(app);
+                    final KeptCard card = Profiles.kids(app) ? null : KeptCard.load(app, prof, localDay());
+                    runOnUiThread(() -> {
+                        if (isDestroyed() || scan != appScan) return;
+                        apps = savedApps = saved;
+                        rebuildAppsIndex();
+                        if (card != null && prof.equals(Profiles.current(this))) showKept(card);
+                        populate();
+                        if (splash == null) handler.postDelayed(validateApps, 350);
+                    });
+                    return;
+                }
+            }
             long t0 = SystemClock.uptimeMillis();
-            final List<AppRepo.App> read0 = AppRepo.load(app);
-            appsLoadMs = SystemClock.uptimeMillis() - t0;
-            appsCount = read0.size();
+            final List<AppRepo.App> read0 = AppRepo.load(app, check);
+            final long elapsed = SystemClock.uptimeMillis() - t0;
             runOnUiThread(() -> {
-                if (isDestroyed()) return;
+                if (isDestroyed() || scan != appScan) return;
+                appsLoadMs = elapsed;
+                appsCount = read0.size();
                 boolean first = !appsRead;
                 appsRead = true;
                 List<AppRepo.App> list = read0;
-                // the saved list on show is exactly this one: it stays, and the copy just read is let
-                // go, so home never holds every banner twice (and no tile is painted again)
-                List<AppRepo.App> was = savedApps;
-                savedApps = null;
-                if (was != null && was == apps && sameApps(read0, was)) {
-                    for (int i = 0; i < was.size(); i++) was.get(i).fresh = read0.get(i).fresh;
-                    list = was;
+                // Some TVs omit sourceDir. If the fast check could not certify the
+                // index, still keep one set of pictures after a matching full scan.
+                if (check != null && check != read0 && sameApps(read0, check)) {
+                    for (int i = 0; i < check.size(); i++) check.get(i).fresh = read0.get(i).fresh;
+                    list = check;
                 }
-                final List<AppRepo.App> keep = list;
-                // a saved list that turned out stale (an app updated while Aura was off): every tile
-                // painted again from the real one, which also lets the saved pictures go
-                boolean changed = force || cells.isEmpty() || was != null && list != was || !samePackages(list, apps);
+                boolean changed = forceRepaint || cells.isEmpty()
+                        || (list != apps && (savedApps != null || !sameApps(list, apps)));
+                savedApps = null;
+                forceRepaint = false;
                 apps = list;
                 cache = list;
                 rebuildAppsIndex();
                 // kept for the next start, once the TV has settled (it's only written when something changed):
-                // a minute in, so encoding every picture isn't on the cores the first minute's frames need
-                handler.postDelayed(() -> worker.execute(() -> AppRepo.save(app, keep)), first ? 60_000 : 2_000);
+                // a minute in, so encoding every picture isn't on the cores the first minute's frames need.
+                // A delayed first save must never overwrite a newer install/uninstall snapshot.
+                handler.removeCallbacks(saveApps);
+                handler.postDelayed(saveApps, first ? 60_000 : 2_000);
                 if (!changed) return;
+                if (!force && !cells.isEmpty() && resumed && (editing || batchMode || overlayOpen()
+                        || ccOpen || getCurrentFocus() != null && !introPending && splash == null)) {
+                    gridChanges = true;
+                    handler.removeCallbacks(settleGrid);
+                    handler.postDelayed(settleGrid, GRID_REST_MS);
+                    // an open folder, All Apps, Find and Settings follow at once, as they always have
+                    refreshOverlays();
+                    return;
+                }
+                if (editing) {
+                    endMove();
+                    hideHud();
+                }
                 populate();
                 refreshOverlays();
             });
         };
-        if (cells.isEmpty() && !appsRead && !AppRepo.hasSaved(app)) {
+        if (cold || cells.isEmpty() && !appsRead) {
             // the first read, with the grid waiting on it: its own thread at normal priority, not
             // behind whatever home's background worker has queued
             new SafeThread(() -> {
@@ -4309,14 +3927,6 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         }
         if (findPanel.isOpen()) findPanel.refresh();
         if (settings.isOpen()) settings.refresh();
-    }
-
-    private static boolean samePackages(List<AppRepo.App> a, List<AppRepo.App> b) {
-        if (a.size() != b.size()) return false;
-        for (int i = 0; i < a.size(); i++) {
-            if (!a.get(i).pkg.equals(b.get(i).pkg) || !a.get(i).label.equals(b.get(i).label)) return false;
-        }
-        return true;
     }
 
     private void rebuildAppsIndex() {
@@ -4387,7 +3997,28 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         populate(true);
     }
 
+    // While browsing, source changes are reflected in Inputs and the app index immediately.
+    // Commit the new geometry on the next deliberate Home, return or explicit layout edit.
+    private boolean gridChanges;
+    /** No press for this long and nobody is on the way to a tile: an installed or removed app's change is safe to show. */
+    private static final long GRID_REST_MS = 2_000;
+    private final Runnable settleGrid = new Runnable() {
+        @Override
+        public void run() {
+            if (!gridChanges || !resumed || isDestroyed()) return;
+            long wait = lastKeyAt + GRID_REST_MS - SystemClock.uptimeMillis();
+            if (wait <= 0) flushGridChanges();
+            // still browsing, or something is open over the grid: looked at again when that's had time to end
+            if (gridChanges) handler.postDelayed(this, Math.max(wait, GRID_REST_MS));
+        }
+    };
+
+    private void flushGridChanges() {
+        if (gridChanges && !editing && !batchMode && !overlayOpen() && !ccOpen) populate();
+    }
+
     private void populate(boolean withWidgets) {
+        gridChanges = false;
         rebuildAppsIndex();
         String keep = gridAt < cells.size() ? cells.get(gridAt).key() : null;
         // on the first fill the window may already have parked focus on the rail; the grid takes it
@@ -4407,16 +4038,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         for (Cell c : cells) old.put(c.key(), c);
         // a new app size: every tile is painted again at its new size, none kept
         if (sizeGrid(Prefs.gridCols(this))) for (Cell c : old.values()) c.sig = null;
-        // home keeps no category rows: the categories are All Apps' tabs
-        rows = false;
-        rowsDim = false;
-        if (!rows) {
-            // back to the grid: no row slide may keep moving tiles
-            for (RowInfo r : rowInfo) if (r.glide != null) r.glide.stop();
-            rowInfo.clear();
-            rowIdx = colIdx = new int[0];
-        }
-        paged = !rows && !dock && Prefs.on(this, Prefs.GRID_PAGES);
+        paged = !dock && Prefs.on(this, Prefs.GRID_PAGES);
         if (!paged && pageShift != 0f) {
             // pages switched off: the grid lies flat again, from the first column
             if (pageGlide != null) pageGlide.stop();
@@ -4424,11 +4046,18 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             gridPage = 0;
             pageShift = 0f;
         }
+        mixed = null;
         cells.clear();
         // the Aura style's tabs, made again from the categories; a tab other than All apps shows its apps alone
         AllApps.Tab tab = refreshHomeTabs();
         boolean calm = Perf.light(this);
         String style = Prefs.tileStyle(this);
+        auroraTiles = style.equals("aurora");
+        for (int i = 0; i < allWidgets.length; i++) {
+            if (allWidgets[i] != null) allWidgets[i].aurora(auroraTiles ? widgetGlow[i] : 0);
+        }
+        if (moreW != null) moreW.aurora(auroraTiles ? besideGlow[1] : 0);
+        dressSidebar(style);
         boolean glassTiles = style.equals("glass"), tvosTiles = style.equals("tvos") || dock;
         String nameMode = Prefs.nameMode(this);
         for (String[] in : tab != null ? java.util.Collections.<String[]>emptyList() : live) {
@@ -4496,21 +4125,50 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         }
         List<AppRepo.App> sorted = new ArrayList<>();
         int inputs = cells.size();
-        if (rows) {
-            buildRows(old, entries, hidden, inputs, style, nameMode, calm);
-        } else {
-            // the tvOS style: the dock and one row under it, the rest in All Apps (Down past the second row)
-            int room = dock ? Math.max(0, perPage() - inputs) : Integer.MAX_VALUE;
-            for (Object entry : entries) {
-                if (room-- <= 0) break;
-                if (entry instanceof Folders.Folder) {
-                    cells.add(folderCell(old, (Folders.Folder) entry, null, style, nameMode, calm));
-                } else {
-                    sorted.add((AppRepo.App) entry);
-                    cells.add(appCell(old, (AppRepo.App) entry, null, style, nameMode, calm));
-                }
+        // Keep normal Home small. During a move, expose the full order as a scrolling grid.
+        int room = dock && !editing ? Math.max(0, perPage() - inputs) : Integer.MAX_VALUE;
+        for (Object entry : entries) {
+            if (room-- <= 0) break;
+            if (entry instanceof Folders.Folder) {
+                cells.add(folderCell(old, (Folders.Folder) entry, null, style, nameMode, calm));
+            } else {
+                sorted.add((AppRepo.App) entry);
+                cells.add(appCell(old, (AppRepo.App) entry, null, style, nameMode, calm));
             }
         }
+        allAppsCount = 0;
+        for (Object e : entries) allAppsCount += e instanceof Folders.Folder ? folderApps((Folders.Folder) e).size() : 1;
+        int previousInline = inlineMask();
+        java.util.Arrays.fill(inlineWidgets, null);
+        java.util.Arrays.fill(dailyWidgets, null);
+        boolean cleanTab = tab != null && cleanTab();
+        if (!paged && supportsSizes() && HomeArrangement.any(prefs) && !Profiles.kids(this)) {
+            // a category tab keeps header widgets unless Clean tabs is enabled; daily Bento widgets stay on Home
+            String at = tab == null ? null : tab.id;
+            int last = inputs - 1;
+            for (int id : HomeArrangement.visible(prefs, Prefs.hiddenWidgets(this), at, cleanTab)) {
+                int offset = Math.min(cells.size() - inputs, HomeArrangement.position(prefs, id, at));
+                last = Math.max(last + 1, inputs + offset);
+                Cell wc;
+                if (HomeArrangement.isDaily(id)) {
+                    wc = dailyWidgetCell(id, old);
+                    dailyWidgets[id - HomeArrangement.HEADER_COUNT] = wc;
+                    if (id == HomeArrangement.DAILY_NEWS) handler.post(this::checkNews);
+                } else {
+                    wc = widgetCell(id, old);
+                    inlineWidgets[id] = wc;
+                }
+                cells.add(last, wc);
+            }
+        }
+        pollBluetooth();
+        if (previousInline != inlineMask() || inlineMask() != 0) layoutWidgets(false);
+        // a clean tab's apps stay where Home's are: widgets moved among the apps don't come back above them
+        compactHeader = widgets.isEmpty() && (inlineMask() != 0 || cleanTab && !paged && supportsSizes()
+                && !HomeArrangement.visible(prefs, Prefs.hiddenWidgets(this), tab.id).isEmpty());
+        positionHomeTabs(scrollY + giveY);
+        refreshLargeApps();
+        packGrid();
         // the tile in focus is going: focus waits on the page meanwhile, as in leanback's grid, rather
         // than Android handing it to the first view it finds (the sidebar sliding in, the zone changing)
         boolean parked = false;
@@ -4535,22 +4193,15 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             if (!c.card.isFocused()) c.card.setElevation(0f);
             c.setTranslationX(cellX(i));
             c.setTranslationY(cellY(i));
-            // on category rows, tiles slid past the left edge are out of sight; everywhere else, all are
-            c.setAlpha(rows && i < colIdx.length ? rowAlpha(i) : 1f);
-            if (c.getParent() == null) page.addView(c, new FrameLayout.LayoutParams(Ui.dp(TILE_W), WRAP));
+            c.setAlpha(1f);
+            if (c.getParent() == null) page.addView(c, new FrameLayout.LayoutParams(Ui.dp(tileWidth(c.span)), WRAP));
             if (c.key().equals(keep)) at = i;
         }
         // that app has gone: the tile now in its place
         if (at < 0) at = Math.max(0, Math.min(place, cells.size() - 1));
-        gridLabel.setText(getString(R.string.your_apps_n, sorted.size() + foldered.size()));
-        allAppsCount = 0;
-        for (Object e : entries) allAppsCount += e instanceof Folders.Folder ? folderApps((Folders.Folder) e).size() : 1;
-        if (!dock) gridLabel.setVisibility(rows || homeTab != null ? View.GONE : View.VISIBLE);
-        // before the labels: the rows are lit for the tile focus goes back to
         gridAt = at;
-        placeRowLabels();
-        int lines = rows ? rowInfo.size() : (cells.size() + COLS - 1) / COLS;
-        page.getLayoutParams().height = Ui.dp(gridY() + (paged ? Math.min(2, lines) * ROW_H : lines * rowH()) + 40);
+        int lines = gridLines();
+        page.getLayoutParams().height = Ui.dp(gridY() + (paged ? Math.min(2, lines) * ROW_H : lines * ROW_H) + 40);
         placeDock();
         int pages = paged ? (cells.size() + perPage() - 1) / perPage() : 1;
         pageDots.setCount(dock ? 0 : pages);
@@ -4558,7 +4209,9 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         // apps removed from the last page: back to the last there is
         if (paged && gridPage > pages - 1) slideTo(Math.max(0, pages - 1));
         page.requestLayout();
-        if (!ccOpen && (firstFill || hadFocus || parked || getCurrentFocus() == null)) focusGrid(at);
+        if (firstFill && !ccOpen && !overlayOpen() && focusShortcut()) {
+            // Pinned action already has focus.
+        } else if (!ccOpen && (firstFill || hadFocus || parked || getCurrentFocus() == null)) focusGrid(at);
         else if (!cells.isEmpty()) reveal(contentZone == WIDGETS ? 0 : at);
         if (parked) {
             // the grid took no focus back (its last tile went with focus on it): never left on the holder
@@ -4632,17 +4285,21 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     /** An app's tile; {@code row} its category row, or null on the grid. */
     private Cell appCell(Map<String, Cell> old, AppRepo.App a, String row, String style, String nameMode, boolean calm) {
-        // glass panes tinted in the app's colour, its colour vivid, midnight, or the original
-        // banners; your own picture for it in any of them
-        String sig = "app|" + style + "|" + dock + "|" + System.identityHashCode(a) + "|" + a.label;
+        // A custom picture takes priority in every tile style. Clean category tabs stay uniform SMALL.
+        int span = !paged && supportsSizes() && !(row == null && cleanTab()) ? Prefs.tileSpan(prefs, a.pkg) : HomeGrid.SMALL;
+        // Include the baked caption choice so toggling App names cannot reuse the previous artwork.
+        int logoSpan = "hidden".equals(nameMode) || "always".equals(nameMode) ? HomeGrid.SMALL : span;
+        String sig = "app|" + style + "|" + dock + "|" + span + "|" + logoSpan + "|" + System.identityHashCode(a) + "|" + a.label;
         String key = row == null ? a.pkg : row + "|" + a.pkg;
         Cell cell = reuse(old, key, sig);
         if (cell == null) {
-            cell = new Cell(this, Tiles.forStyle(a, style), a.color, a.label, a.pkg, TILE_W, TILE_H);
+            cell = new Cell(this, Tiles.forStyle(a, style, logoSpan), a.color, a.label, a.pkg, tileWidth(span), tileHeight(span));
+            cell.span = span;
             cell.card.setGrowRoom(GAP / 2f);
             cell.sig = sig;
             if (style.equals("glass") && a.art == null) cell.card.glass = backdrop;
-            // every look but glass covers the tile (tvOS, original, vivid, midnight), as does your own picture
+            cell.card.auroraRim = style.equals("aurora");
+            // Opaque cards can use RGB_565 on low-memory devices.
             cell.card.opaque = cell.card.glass == null && (a.art == null || !a.art.hasAlpha());
             behindScreen(old, key, cell);
             cell.card.tvos = style.equals("tvos") || dock;
@@ -4686,6 +4343,286 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         cell.setNameMode(nameMode, false);
         cell.card.sway = !calm && !Ui.reduceMotion;
         return cell;
+    }
+
+    private int inlineMask() {
+        int mask = 0;
+        for (int i = 0; i < inlineWidgets.length; i++) if (inlineWidgets[i] != null) mask |= 1 << i;
+        return mask;
+    }
+
+    private boolean hasDailyWidget() {
+        for (Cell c : dailyWidgets) if (c != null) return true;
+        return false;
+    }
+
+    private int headerSpace() {
+        return !dock && compactHeader ? WIDGET_H + 16 : 0;
+    }
+
+    private Cell widgetCell(int id, Map<String, Cell> old) {
+        String tag = HomeArrangement.TAG[id];
+        int span = Prefs.tileSpan(prefs, tag) == HomeGrid.LARGE ? HomeGrid.LARGE : HomeGrid.WIDE;
+        String sig = tag + span;
+        Cell cell = reuse(old, tag, sig);
+        if (cell != null) return cell;
+        Tiles.Painter face = inlineSnapshot(id);
+        cell = new Cell(this, face, 0xff253452, getString(WIDGET_NAMES[id]), tag,
+                tileWidth(span), tileHeight(span));
+        cell.span = span;
+        cell.sig = sig;
+        cell.card.setGrowRoom(GAP / 2f);
+        cell.card.auroraRim = auroraTiles;
+        cell.card.opaque = true;
+        behindScreen(old, tag, cell);
+        if (face instanceof LiveTile) cell.card.setContentDescription(((LiveTile) face).spoken());
+        cell.card.onClick = () -> {
+            if (batchMode || Profiles.kids(this)) return;
+            if (id == 1 && (!stackReady || stack.current() == null)) openSettings("widgets");
+            else if (id == 2 && !todayReady) openCc(false);
+            else allWidgets[id].onClick.run();
+        };
+        cell.card.onLongClick = () -> { if (!batchMode) openMenu(); };
+        return cell;
+    }
+
+    private Tiles.Painter inlineSnapshot(int id) {
+        if (id == 0) return skySnapshot();
+        if (id == 1 || id == 3) {
+            SmartStack.Slide s = id == 3 ? beside[0].current() : stackReady ? stack.current() : null;
+            return s == null ? new LiveTile(null, getString(WIDGET_NAMES[id]), getString(id == 1 ? R.string.choose_cards : R.string.widget_apps),
+                    "", 0xff7297bd, 0) : new LiveTile(null, s.mark, s.lead ? s.kicker : "", s.title, s.sub, s.color, s.progress,
+                    s.mark == null ? s.art : null);
+        }
+        // without usage access there is no day to tell: it names what OK opens
+        return new LiveTile(null, getString(R.string.today_2),
+                todayKnown ? tdValue.getText().toString() : getString(R.string.control_center_2),
+                todayKnown ? tdSub.getText().toString() : todayReady ? tdMem.getText().toString() : "", DAY_GLOW, 0);
+    }
+
+    private void refreshInline(int id) {
+        Cell cell = inlineWidgets[id];
+        if (cell == null) return;
+        Tiles.Painter next = inlineSnapshot(id), old = cell.card.painter();
+        if (next instanceof LiveTile) {
+            LiveTile live = (LiveTile) next;
+            if (live.sameAs(old)) return;
+            cell.card.setContentDescription(live.spoken());
+        } else if (((SkyTile) next).sameAs((SkyTile) old)) return;
+        cell.card.refreshDeferred(next);
+        paintNext();
+    }
+
+    /** Daily Bento widget tile placed directly on the Home canvas (All Apps, Date & Calendar, Audio & Vinyl). */
+    private Cell dailyWidgetCell(int id, Map<String, Cell> old) {
+        String tag = HomeArrangement.tagOf(id);
+        int span = HomeArrangement.spanOf(prefs, id);
+        int dailyIdx = id - HomeArrangement.HEADER_COUNT;
+        String label = getString(HomeArrangement.DAILY_NAMES[dailyIdx]);
+        String sig = tag + "|" + span + "|" + auroraTiles;
+        Cell cell = reuse(old, tag, sig);
+        Tiles.Painter face = dailySnapshot(id, span);
+        if (cell == null) {
+            cell = new Cell(this, face, 0xff253452, label, tag, tileWidth(span), tileHeight(span));
+            cell.span = span;
+            cell.sig = sig;
+            cell.card.setGrowRoom(GAP / 2f);
+            cell.card.auroraRim = auroraTiles;
+            cell.card.opaque = true;
+            behindScreen(old, tag, cell);
+        } else {
+            applyDailyFace(cell, face);
+        }
+        cell.card.setContentDescription(dailySpoken(face, label));
+        cell.card.onClick = () -> {
+            if (batchMode || Profiles.kids(this)) return;
+            if (id == HomeArrangement.DAILY_APPS) {
+                openAllApps();
+            } else if (id == HomeArrangement.DAILY_DATE) {
+                openCc(false);
+            } else if (id == HomeArrangement.DAILY_NEWS) {
+                openHeadlines();
+            } else if (id == HomeArrangement.DAILY_AUDIO) {
+                MediaWatch.Playing p = song();
+                if (p != null) {
+                    try {
+                        if (p.playing) {
+                            p.controller.getTransportControls().pause();
+                            hud(R.drawable.ic_pause, getString(R.string.paused_2));
+                        } else {
+                            p.controller.getTransportControls().play();
+                            hud(R.drawable.ic_play, getString(R.string.playing_now));
+                        }
+                    } catch (RuntimeException ignored) {
+                        openNowPlaying();
+                    }
+                    handler.postDelayed(() -> refreshDaily(HomeArrangement.DAILY_AUDIO), 220);
+                } else {
+                    openBluetooth();
+                }
+            }
+        };
+        cell.card.onLongClick = () -> { if (!batchMode) openMenu(); };
+        return cell;
+    }
+
+    private Tiles.Painter dailySnapshot(int id, int span) {
+        if (id == HomeArrangement.DAILY_APPS) {
+            int n = Math.min(4, apps.size());
+            int[] cols = new int[n];
+            String[] lets = new String[n];
+            Tiles.Painter[] marks = new Tiles.Painter[n];
+            for (int i = 0; i < n; i++) {
+                AppRepo.App a = apps.get(i);
+                cols[i] = auroraTiles ? AuroraTiles.accent(a) : a.color;
+                String lbl = a.label != null ? a.label.trim() : "";
+                lets[i] = lbl.isEmpty() ? "" : lbl.substring(0, lbl.offsetByCodePoints(0, 1)).toUpperCase(Locale.getDefault());
+                marks[i] = GlassAppMark.forPackage(a.pkg);
+            }
+            int total = allAppsCount;
+            // "All apps" is a tab, not a category
+            int cats = (homeTabIds.isEmpty() ? allAppsTabs().size() : homeTabIds.size()) - 1;
+            String sub = cats > 1 ? getString(R.string.widget_apps_sub, total, cats)
+                    : getString(R.string.widget_apps_sub_one, total);
+            return new DailyTiles.AppsTile(getString(R.string.widget_apps_kicker),
+                    getString(R.string.widget_apps), sub, total, span, cols, lets, marks);
+        }
+        if (id == HomeArrangement.DAILY_DATE) {
+            return DailyTiles.DateTile.now(this, span);
+        }
+        if (id == HomeArrangement.DAILY_NEWS) return headlines().face(span);
+        // the song on now; without one, the headphones or remote connected and their battery
+        MediaWatch.Playing p = song();
+        if (p != null && !android.text.TextUtils.isEmpty(p.title)) {
+            AppRepo.App app = p.pkg != null ? find(p.pkg) : null;
+            int accent = app != null ? (auroraTiles ? AuroraTiles.accent(app) : app.color) : 0xFF7B6EF6;
+            String by = !android.text.TextUtils.isEmpty(p.by) ? p.by : app != null ? app.label : "";
+            return new DailyTiles.AudioTile(
+                    getString(p.playing ? R.string.now_playing_caps : R.string.paused_2),
+                    p.title, by, true, p.playing, accent, p.progress, -1, span, p.art);
+        }
+        String bt = btDeviceName;
+        int bat = btDeviceBattery;
+        if (bt != null && !bt.isEmpty()) {
+            String sub = bat >= 0 ? getString(R.string.widget_audio_battery, bat) : getString(R.string.connected);
+            return new DailyTiles.AudioTile(getString(R.string.widget_audio_bt), bt, sub,
+                    false, false, 0xFF4C8DFF, 0f, bat, span, null);
+        }
+        return new DailyTiles.AudioTile(getString(R.string.widget_audio_bt),
+                getString(R.string.widget_audio_idle), getString(R.string.widget_audio_tap),
+                false, false, 0xFF5D78B5, 0f, -1, span, null);
+    }
+
+    private static String dailySpoken(Tiles.Painter p, String fallback) {
+        if (p instanceof DailyTiles.AppsTile) return ((DailyTiles.AppsTile) p).spoken();
+        if (p instanceof DailyTiles.DateTile) return ((DailyTiles.DateTile) p).spoken();
+        if (p instanceof DailyTiles.AudioTile) return ((DailyTiles.AudioTile) p).spoken();
+        if (p instanceof NewsTile) return ((NewsTile) p).spoken();
+        return fallback;
+    }
+
+    private void applyDailyFace(Cell cell, Tiles.Painter next) {
+        Tiles.Painter old = cell.card.painter();
+        if (next instanceof DailyTiles.AppsTile && ((DailyTiles.AppsTile) next).sameAs(old)) return;
+        if (next instanceof DailyTiles.DateTile && ((DailyTiles.DateTile) next).sameAs(old)) return;
+        if (next instanceof DailyTiles.AudioTile && ((DailyTiles.AudioTile) next).sameAs(old)) return;
+        if (next instanceof NewsTile) {
+            if (((NewsTile) next).sameAs(old)) return;
+            cell.card.melts = !((NewsTile) next).sameStory(old);
+        }
+        cell.card.setContentDescription(dailySpoken(next, cell.label.getText().toString()));
+        cell.card.refreshDeferred(next);
+        paintNext();
+    }
+
+    private void refreshDaily(int id) {
+        if (!HomeArrangement.isDaily(id)) return;
+        Cell cell = dailyWidgets[id - HomeArrangement.HEADER_COUNT];
+        if (cell == null) return;
+        applyDailyFace(cell, dailySnapshot(id, cell.span));
+    }
+
+    /** What the audio tile names when no song plays: read off the main thread, once every 20 seconds at most. */
+    private void pollBluetooth() {
+        if (dailyWidgets[HomeArrangement.DAILY_AUDIO - HomeArrangement.HEADER_COUNT] == null) return;
+        long now = SystemClock.uptimeMillis();
+        if (btPolledAt != 0 && now - btPolledAt < 20_000) return;
+        btPolledAt = now;
+        final Context app = getApplicationContext();
+        worker.execute(() -> {
+            BtSheet.Reading r = BtSheet.connectedReading(app);
+            handler.post(() -> {
+                if (isDestroyed() || r.name.equals(btDeviceName) && r.battery == btDeviceBattery) return;
+                btDeviceName = r.name;
+                btDeviceBattery = r.battery;
+                refreshDaily(HomeArrangement.DAILY_AUDIO);
+            });
+        });
+    }
+
+    /** The song on now, for the audio tile: a film just left still says it's playing, and is no record. */
+    private MediaWatch.Playing song() {
+        MediaWatch.Playing p = MediaWatch.now(this);
+        return p != null && p.controller != null && Watched.listening(this, p.pkg) ? p : null;
+    }
+
+    /** A category tab showing its apps alone (see {@link Prefs#HOME_TABS}). */
+    private boolean cleanTab() {
+        return categoryTab() && "clean".equals(Prefs.homeTabs(this));
+    }
+
+    private boolean categoryTab() {
+        return homeTab != null && !Categories.ALL.equals(homeTab);
+    }
+
+    /** An app's tile with room to say what it was left at: a large one, and in Aurora a wide one. */
+    private boolean livesOn(Cell cell) {
+        return (cell.span == HomeGrid.LARGE || auroraTiles && cell.span == HomeGrid.WIDE) && HomeArrangement.widget(cell.tag) < 0;
+    }
+
+    private boolean hasLargeApp() {
+        for (Cell cell : cells) {
+            if (livesOn(cell) && find(cell.tag) != null) return true;
+        }
+        return false;
+    }
+
+    private void refreshLargeApps() {
+        boolean changed = false;
+        boolean personal = !Profiles.kids(this);
+        for (Cell cell : cells) {
+            if (!livesOn(cell)) continue;
+            AppRepo.App app = find(cell.tag);
+            if (app == null || app.art != null) continue;
+            Tiles.Painter old = cell.card.painter();
+            Tiles.Painter base = old instanceof LiveTile ? ((LiveTile) old).base : old;
+            LiveTile live = null;
+            if (personal) {
+                for (Continue.Item item : cachedContinue) {
+                    if (!app.pkg.equals(item.pkg) || android.text.TextUtils.isEmpty(item.title)) continue;
+                    live = new LiveTile(base, auroraTiles ? AuroraTiles.floatingMark(app) : null, getString(R.string.continue_watching),
+                            item.title, item.sub, auroraTiles ? AuroraTiles.accent(app) : app.color, item.progress,
+                            cell.span == HomeGrid.LARGE ? item.art : null);
+                    break;
+                }
+            }
+            if (live == null ? old == base : live.sameAs(old)) continue;
+            cell.card.setContentDescription(live == null ? app.label : app.label + "  " + live.spoken());
+            cell.card.refreshDeferred(live == null ? base : live);
+            changed = true;
+        }
+        if (changed) paintNext();
+    }
+
+    private SkyTile skySnapshot() {
+        return new SkyTile(skyKicker.getText().toString(), skyTitle.getText().toString(),
+                skyRise.getText().toString(), skySet.getText().toString(),
+                skyTemp.getVisibility() == View.VISIBLE ? skyTemp.getText().toString() : "",
+                widgetGlow[0], sunProgress);
+    }
+
+    private void refreshGridSky() {
+        refreshInline(0);
     }
 
     /** How many tiles at the head of the grid keep their place: the live inputs, then Watch. */
@@ -4780,10 +4717,15 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 handler.post(() -> {
                     painterBusy = false;
                     // home went behind an app meanwhile: what it keeps there was decided without this one
-                    if (isDestroyed() || !started) return;
+                    if (isDestroyed() || !started) {
+                        if (out != null) out.recycle();
+                        return;
+                    }
                     if (card.painter() == p && card.wantsArt()) {
                         if (out != null) card.take(out);
                         else card.starve();
+                    } else if (out != null) {
+                        out.recycle();
                     }
                     paintNext();
                 });
@@ -4831,11 +4773,14 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
      * back (the switcher's apps keep their icons), and the lifted logos come down to 16. Home's return
      * paints what's missing behind the screen, nearest first.
      */
+    private boolean shedDone;
+
     private void shed() {
+        if (shedDone) return;
+        shedDone = true;
         handler.removeCallbacks(paintNext);
         handler.removeCallbacks(tidyTiles);
         for (int i = 0; i < cells.size(); i++) {
-            cells.get(i).card.dropRestBaked();
             if (rowsAway(i) > 0 || colsAway(i) > 0) cells.get(i).card.release();
         }
         clearCellPool();
@@ -4875,349 +4820,31 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         // a page of the paged grid shows both its rows
         if (paged) return 0;
         float screen = root.getHeight() > 0 ? root.getHeight() / Ui.density : 540f;
-        float pitch = rowH(), top = gridY() + rowOf(i) * pitch - scrollTarget;
-        if (top + TILE_H <= 0) return (int) ((-TILE_H - top) / pitch) + 1;
+        float pitch = ROW_H, top = gridY() + rowOf(i) * pitch - scrollTarget;
+        int height = tileHeight(cells.get(i).span);
+        if (top + height <= 0) return (int) ((-height - top) / pitch) + 1;
         if (top >= screen) return (int) ((top - screen) / pitch) + 1;
         return 0;
     }
 
-    /** How far tile {@code i} lies outside what's shown across: columns along its row, pages on the paged grid; 0 on screen. */
+    /** How far tile {@code i} lies outside what's shown across: pages on the paged grid; 0 on screen. */
     private int colsAway(int i) {
-        if (rows && i < rowIdx.length && i < colIdx.length && rowIdx[i] < rowInfo.size()) {
-            int first = rowInfo.get(rowIdx[i]).first, col = colIdx[i];
-            return col < first ? first - col : Math.max(0, col - (first + COLS - 1));
-        }
         return paged ? Math.abs(pageOf(i) - gridPage) : 0;
     }
 
-    // ---- category rows ------------------------------------------------------------------------
-
-    /**
-     * Category rows ({@link Categories}): the inputs, then each row with something in it, All apps
-     * last. Each row slides on its own when focus goes past its edge; Up and Down keep the same
-     * place on screen. The tiles are the grid's, so Hold OK, Top Shelf and opening work the same.
-     */
-    private boolean rows, rowsDim;
-    private int[] rowIdx = new int[0], colIdx = new int[0];
-    private final List<RowInfo> rowInfo = new ArrayList<>();
-    private final List<TextView> rowLabels = new ArrayList<>();
-    private boolean labelsTvos;
+    /** Home keeps no category rows (categories are All Apps' tabs); kept empty for existing checks. */
+    @SuppressWarnings("unused")
+    private final List<?> rowInfo = Collections.emptyList();
     /** All apps' count, the apps inside folders included. */
     private int allAppsCount;
-    private static final int ROW_LABEL = 28;
 
-    private static final class RowInfo {
-        final String id, title;
-        final int start, count;
-        /** The first column on screen, and where the slide is now (columns, animated). */
-        int first;
-        float shift;
-        float glassAt;
-        /** Its slide, made the first time it moves (see slideRow). */
-        Spring.Glide glide;
-
-        RowInfo(String id, String title, int start, int count) {
-            this.id = id;
-            this.title = title;
-            this.start = start;
-            this.count = count;
-        }
-    }
-
-    private int rowH() {
-        return rows ? ROW_H + ROW_LABEL : ROW_H;
-    }
-
-    private void buildRows(Map<String, Cell> old, List<Object> entries, Set<String> hidden, int inputs,
-                           String style, String nameMode, boolean calm) {
-        Map<String, Integer> firstBefore = new java.util.HashMap<>();
-        for (RowInfo r : rowInfo) {
-            // a slide still running would move tiles that belong to other rows by now
-            if (r.glide != null) r.glide.stop();
-            firstBefore.put(r.id, r.first);
-        }
-        rowInfo.clear();
-        syncGridMoving();
-        List<Integer> ri = new ArrayList<>(), ci = new ArrayList<>();
-        // the Aura style gives the inputs a row of their own; in the tvOS style they lead the dock, as on the grid
-        int lead = dock ? inputs : 0;
-        if (inputs > 0 && !dock) {
-            rowInfo.add(new RowInfo("inputs", getString(R.string.cat_inputs), 0, inputs));
-            for (int i = 0; i < inputs; i++) {
-                ri.add(0);
-                ci.add(i);
-            }
-        }
-        List<String> order = AppRepo.order(prefs), installed = new ArrayList<>();
-        for (AppRepo.App a : apps) if (!hidden.contains(a.pkg)) installed.add(a.pkg);
-        for (Categories.Cat k : Categories.all(this)) {
-            if (k.hidden) continue;
-            int start = cells.size();
-            if (k.id.equals(Categories.ALL)) {
-                for (Object e : entries) {
-                    cells.add(e instanceof Folders.Folder
-                            ? folderCell(old, (Folders.Folder) e, k.id, style, nameMode, calm)
-                            : appCell(old, (AppRepo.App) e, k.id, style, nameMode, calm));
-                }
-            } else {
-                for (AppRepo.App a : categoryApps(k, order, installed)) {
-                    cells.add(appCell(old, a, k.id, style, nameMode, calm));
-                }
-            }
-            int n = cells.size() - start;
-            // a row with nothing in it isn't shown
-            if (n == 0) continue;
-            if (lead > 0) {
-                // the dock: the inputs first, then this row's apps
-                start = 0;
-                n += lead;
-                lead = 0;
-            }
-            RowInfo r = new RowInfo(k.id, Categories.name(this, k), start, n);
-            Integer was = firstBefore.get(k.id);
-            r.first = was == null ? 0 : Math.max(0, Math.min(was, Math.max(0, n - COLS)));
-            r.shift = r.first;
-            for (int j = 0; j < n; j++) {
-                ri.add(rowInfo.size());
-                ci.add(j);
-            }
-            rowInfo.add(r);
-        }
-        if (lead > 0) {
-            // no apps at all: the inputs alone make the dock
-            rowInfo.add(new RowInfo("inputs", getString(R.string.cat_inputs), 0, lead));
-            for (int i = 0; i < lead; i++) {
-                ri.add(0);
-                ci.add(i);
-            }
-        }
-        rowIdx = new int[ri.size()];
-        colIdx = new int[ci.size()];
-        for (int i = 0; i < ri.size(); i++) {
-            rowIdx[i] = ri.get(i);
-            colIdx[i] = ci.get(i);
-        }
-    }
-
-    /** A label above each row, where the grid's "Your apps" sits for the first. */
-    private void placeRowLabels() {
-        int n = rows ? rowInfo.size() : 0;
-        // the tvOS style titles its rows as Apple TV does (a plain name, semibold, no count); the Aura
-        // style in its small capitals, as "Your apps"
-        if (labelsTvos != dock) {
-            for (TextView t : rowLabels) page.removeView(t);
-            rowLabels.clear();
-            labelsTvos = dock;
-        }
-        while (rowLabels.size() < n) {
-            TextView t = dock ? Ui.text(this, 14, Ui.semibold, 0xE6FFFFFF) : Ui.caps(this, 7.5f, 0xB3FFFFFF, 0.26f);
-            if (dock) Ui.lift(t, 8);
-            page.addView(t, frame(WRAP, WRAP, Gravity.TOP | Gravity.START, 0, 0, 0, 0));
-            rowLabels.add(t);
-        }
-        for (int i = 0; i < rowLabels.size(); i++) {
-            TextView t = rowLabels.get(i);
-            if (i >= n) {
-                t.setVisibility(View.GONE);
-                continue;
-            }
-            RowInfo r = rowInfo.get(i);
-            // the tvOS dock wears no label, as on Apple TV
-            t.setVisibility(dock && i == 0 ? View.GONE : View.VISIBLE);
-            if (dock) t.setText(r.title);
-            else t.setText(r.id.equals(Categories.ALL) ? getString(R.string.your_apps_n, allAppsCount) : r.title + "  ·  " + r.count);
-            t.setTranslationX(Ui.dpf(pageX()));
-            t.setTranslationY(Ui.dpf(gridY() + i * rowH() - (dock ? 28 : 24)));
-        }
-        dimRows(zone == GRID && gridAt < rowIdx.length ? rowIdx[gridAt] : -1);
-    }
-
-    /** Each row's light: 1 where focus is, Ui.DIM_OTHER_ROWS on the others while rows recede (dimRows). */
-    private float[] rowLit = new float[0], litFrom = new float[0], litTo = new float[0];
-    private ValueAnimator litAnim;
-
-    /** Rows other than the one you're on recede a little (Settings, Home screen), at once; all lit off the rows. */
-    private void dimRows(int on) {
-        dimRows(on, false);
-    }
-
-    /**
-     * The receding is the tiles' own alpha, so nothing is drawn again. {@code eased}, it takes 250 ms
-     * as Android TV's rows do, except in light mode, where it changes at once.
-     */
-    private void dimRows(int on, boolean eased) {
-        if (!rows) return;
-        int n = rowInfo.size();
-        if (rowLit.length != n) {
-            rowLit = new float[n];
-            litFrom = new float[n];
-            litTo = new float[n];
-            java.util.Arrays.fill(rowLit, 1f);
-            java.util.Arrays.fill(litTo, 1f);
-            eased = false;
-        }
-        boolean changed = false;
-        for (int r = 0; r < n; r++) {
-            float to = rowsDim && on >= 0 && r != on ? Ui.DIM_OTHER_ROWS : 1f;
-            changed |= litTo[r] != to;
-            litTo[r] = to;
-        }
-        // a move along the same row
-        if (eased && !changed) return;
-        if (!eased || Ui.light) {
-            if (litAnim != null) litAnim.cancel();
-            System.arraycopy(litTo, 0, rowLit, 0, n);
-            for (int r = 0; r < n; r++) lightRow(r);
-            return;
-        }
-        System.arraycopy(rowLit, 0, litFrom, 0, n);
-        if (litAnim == null) {
-            litAnim = ValueAnimator.ofFloat(0f, 1f);
-            litAnim.setDuration(250);
-            litAnim.setInterpolator(Ui.DECEL);
-            litAnim.addUpdateListener(a -> {
-                float k = a.getAnimatedFraction();
-                for (int r = 0; r < rowLit.length; r++) {
-                    if (litFrom[r] == litTo[r]) continue;
-                    rowLit[r] = litFrom[r] + (litTo[r] - litFrom[r]) * k;
-                    lightRow(r);
-                }
-            });
-        }
-        litAnim.cancel();
-        litAnim.start();
-    }
-
-    /** Row {@code r}'s tiles and label at its light. */
-    private void lightRow(int r) {
-        if (r >= rowInfo.size()) return;
-        RowInfo row = rowInfo.get(r);
-        for (int k = row.start; k < row.start + row.count && k < cells.size(); k++) cells.get(k).setAlpha(rowAlpha(k));
-        if (r < rowLabels.size()) rowLabels.get(r).setAlpha(1f - (1f - rowLit[r]) / (1f - Ui.DIM_OTHER_ROWS) * 0.45f);
-    }
-
-    /** Slides a row so column {@code col} is on screen; those slid past the left edge fade out. */
-    private void revealInRow(int i) {
-        RowInfo r = rowInfo.get(rowIdx[i]);
-        int col = colIdx[i], first = r.first;
-        if (col < first) first = col;
-        else if (col >= first + COLS) first = col - COLS + 1;
-        int way = Integer.signum(first - r.first);
-        r.first = first;
-        float to = first;
-        // held: aimed ahead by what the spring trails a steady target, so the row keeps pace and the
-        // tile in focus stays on screen; settle() brings it to a whole column once the key is let go
-        if (held && way != 0) to = Math.max(0f, Math.min(Math.max(0, r.count - COLS), first + way * holdLead));
-        if (to != r.shift || r.glide != null && r.glide.moving()) slideRow(r, to);
-    }
-
-    /** Row {@code r} glides to column {@code to}, retargeted mid-flight (see Spring.Glide). */
-    private void slideRow(RowInfo r, float to) {
-        float pitch = Ui.dpf(TILE_W + GAP);
-        if (r.glide == null) {
-            final RowInfo row = r;
-            row.glassAt = row.shift;
-            r.glide = new Spring.Glide(Spring.row(), ROW_MS, 1f / pitch, r.shift, v -> {
-                // the rows were built again meanwhile: this slide belongs to none of them
-                if (!rowInfo.contains(row)) {
-                    if (row.glide != null) row.glide.stop();
-                    syncGridMoving();
-                    return;
-                }
-                row.shift = v;
-                for (int k = row.start; k < row.start + row.count && k < cells.size(); k++) {
-                    Cell c = cells.get(k);
-                    c.setTranslationX(placeX(k, c));
-                    c.setAlpha(rowAlpha(k));
-                }
-                syncGridMoving();
-                boolean moving = row.glide != null && row.glide.moving();
-                // Light mode repaints the frosted cards only every 24 dp of the slide; elsewhere
-                // every frame, or the blur behind them steps along instead of gliding
-                if (Ui.light && moving && Math.abs(v - row.glassAt) * pitch < Ui.dpf(24)) return;
-                row.glassAt = v;
-                float w = root.getWidth() > 0 ? root.getWidth() : Ui.dp(960);
-                float pad = Ui.dpf(32);
-                for (int k = row.start; k < row.start + row.count && k < cells.size(); k++) {
-                    Cell c = cells.get(k);
-                    float x = c.getTranslationX();
-                    float cw = c.getWidth() > 0 ? c.getWidth() : Ui.dpf(TILE_W);
-                    boolean onScreen = x + cw >= -pad && x <= w + pad;
-                    if (!onScreen) {
-                        c.card.dropRestBaked();
-                    } else if (c.card.glass != null) {
-                        c.card.invalidate();
-                    }
-                }
-            });
-        }
-        r.glide.to(to, Ui.scrollFloorMs(root, Math.abs(to - r.glide.value()) * pitch, false));
-        syncGridMoving();
-    }
-
-    /** Every row, the page and its pages straight to where they're heading. */
+    /** The page and its pages straight to where they're heading. */
     private void settleNow() {
         tabSliding = false;
         handler.removeCallbacks(endTabSlide);
-        for (int r = 0; r < rowInfo.size(); r++) if (rowInfo.get(r).glide != null) rowInfo.get(r).glide.finish();
         if (scroll != null) scroll.finish();
         if (pageGlide != null) pageGlide.finish();
         syncGridMoving();
-    }
-
-    /**
-     * How much of tile {@code k} shows as its row slides: those past the left edge fade out; in the
-     * tvOS style those past the dock's right edge too, as the glass ends there. Times its row's light.
-     */
-    private float rowAlpha(int k) {
-        if (k < 0 || k >= rowIdx.length || k >= colIdx.length || rowIdx[k] >= rowInfo.size()) return 1f;
-        int r = rowIdx[k];
-        float shift = rowInfo.get(r).shift;
-        float a = Math.min(1f, 1f - (shift - colIdx[k]));
-        if (dock) a = Math.min(a, 1f - (colIdx[k] - (shift + COLS - 1)));
-        return Math.max(0f, Math.min(1f, a)) * (r < rowLit.length ? rowLit[r] : 1f);
-    }
-
-    /** Up or Down from {@code slot} (columns from the row's left edge on screen) to row {@code to}. */
-    private int rowTarget(int to, int slot) {
-        RowInfo t = rowInfo.get(to);
-        return t.start + Math.max(0, Math.min(t.count - 1, t.first + slot));
-    }
-
-    private void rowsKey(int code) {
-        int r = rowIdx[gridAt], col = colIdx[gridAt];
-        RowInfo row = rowInfo.get(r);
-        int slot = col - row.first;
-        switch (code) {
-            case KeyEvent.KEYCODE_DPAD_LEFT:
-                if (col > 0) focusGrid(gridAt - 1);
-                else if (!held && !scrollingV()) enterSide();
-                break;
-            case KeyEvent.KEYCODE_DPAD_RIGHT:
-                if (col < row.count - 1) focusGrid(gridAt + 1);
-                else if (!held) bounce(false);
-                break;
-            case KeyEvent.KEYCODE_DPAD_UP:
-                if (r > 0) focusGrid(rowTarget(r - 1, slot));
-                else if (!held && batchMode && homeBatchBar != null && homeBatchBar.isOpen()) {
-                    homeBatchBar.focusFirst();
-                } else if (!held && shelfOfFocusedApp()) {
-                    shelf.cards.get(Math.min(shelf.cards.size() - 1, Math.max(0, slot) * shelf.cards.size() / COLS)).requestFocus();
-                } else if (!held && !widgets.isEmpty()) {
-                    lastCol = Math.max(0, Math.min(COLS - 1, slot));
-                    focusWidget(widgetForCol(lastCol));
-                } else if (!held && dock) {
-                    // nothing above the dock but the photograph: up to Control Center, top right
-                    topCc.requestFocus();
-                } else if (!held) {
-                    setPhoto(true);
-                }
-                break;
-            default:
-                if (r < rowInfo.size() - 1) focusGrid(rowTarget(r + 1, slot));
-                else downPastEnd();
-                break;
-        }
     }
 
     /** The tile for {@code tag} from before, taken out of {@code old}, if it was painted from {@code sig}. */
@@ -5262,6 +4889,44 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
      * Off, the grid grows downwards and the page scrolls, as before.
      */
     private boolean paged;
+    private HomeGrid mixed;
+
+    private boolean supportsSizes() {
+        return !dock && !Ui.isCompact();
+    }
+
+    private void packGrid() {
+        mixed = null;
+        for (Cell c : cells) {
+            if (c.span == HomeGrid.SMALL) continue;
+            int[] sizes = new int[cells.size()];
+            for (int i = 0; i < sizes.length; i++) sizes[i] = cells.get(i).span;
+            mixed = new HomeGrid(COLS, sizes);
+            break;
+        }
+    }
+
+    private int gridLines() {
+        if (mixed != null) return mixed.rows();
+        return (cells.size() + COLS - 1) / COLS;
+    }
+
+    private int firstRow(int col) {
+        if (mixed != null) return mixed.inRow(0, col);
+        return Math.min(cells.size() - 1, Math.max(0, col));
+    }
+
+    private int columnOf(int i) {
+        return mixed == null ? i % COLS : mixed.column(i);
+    }
+
+    private int tileWidth(int span) {
+        return span == HomeGrid.SMALL ? TILE_W : TILE_W * 2 + GAP;
+    }
+
+    private int tileHeight(int span) {
+        return span == HomeGrid.LARGE ? TILE_H + ROW_H : TILE_H;
+    }
     private int gridPage;
     /** How far the dock has slid to the left, in dp: a page is a screen's width. */
     private float pageShift, pageGlassAt;
@@ -5274,7 +4939,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     }
 
     private int rowOf(int i) {
-        if (rows) return i < rowIdx.length ? rowIdx[i] : 0;
+        if (mixed != null) return mixed.row(i);
         return paged ? (i % perPage()) / COLS : i / COLS;
     }
 
@@ -5287,27 +4952,38 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     }
 
     private float cellX(int i) {
-        if (rows && i < colIdx.length && rowIdx[i] < rowInfo.size()) return Ui.dpf(pageX() + (colIdx[i] - rowInfo.get(rowIdx[i]).shift) * (TILE_W + GAP));
-        return Ui.dpf(pageX() + pageOf(i) * pageW() + (i % COLS) * (TILE_W + GAP) - pageShift);
+        return Ui.dpf(pageX() + pageOf(i) * pageW() + columnOf(i) * (TILE_W + GAP) - pageShift);
     }
 
     private float cellY(int i) {
-        return Ui.dpf(gridY() + rowOf(i) * rowH());
+        return Ui.dpf(gridY() + rowOf(i) * ROW_H);
     }
 
     /** Brings tile {@code i} into view: its page slides in, or the page scrolls to its row. */
     private void reveal(int i) {
-        if (rows && i < rowIdx.length) {
-            revealInRow(i);
-            scrollTo(scrollFor(rowIdx[i]));
-        } else if (!paged) {
-            scrollTo(scrollFor(rowOf(i)));
+        if (!paged) {
+            float to = scrollFor(rowOf(i));
+            if (mixed != null) {
+                float screen = root.getHeight() > 0 ? root.getHeight() / Ui.density : Ui.screenHdp;
+                int span = cells.get(i).span;
+                float foot = gridY() + rowOf(i) * ROW_H + tileHeight(span) + 36;
+                // With the widgets in the grid, up to three rows already fit below the header.
+                // Keep the wallpaper, tabs and page still while focus moves inside that space.
+                if (compactHeader && foot <= screen) to = 0;
+                else if (span == HomeGrid.LARGE) to = Math.max(to, foot - screen);
+            }
+            scrollTo(to);
         } else {
             // the tvOS style's dock sits low: its second row lifts the page just enough to be seen whole
-            scrollTo(dock && rowOf(i) > 0 ? Math.max(0, gridY() + ROW_H + TILE_H + 44 - 540) : 0);
-            slideTo(pageOf(i));
+            int page = pageOf(i);
+            boolean shifted = page != gridPage;
+            slideTo(page);
+            // the second row's middle tile drops its name where the page dots are: they step aside for it
+            boolean over = !dock && rowOf(i) > 0 && Math.abs(i % COLS - (COLS - 1) / 2f) < 1f
+                    && !"hidden".equals(Prefs.nameMode(this));
+            pageDots.setAlpha(over ? 0f : 1f);
+            scrollTo(dock && rowOf(i) > 0 ? Math.max(0, gridY() + ROW_H + TILE_H + 44 - 540) : 0, shifted);
         }
-        windowMoved();
     }
 
     /** Slides the dock to page {@code p}: every page moves together, the glass following the photo. */
@@ -5357,8 +5033,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         }
 
         void setPosition(float page) {
+            if (Math.abs(page - pos) < 0.001f) return;
             pos = page;
-            invalidate();
+            // also while they stand aside (alpha 0): coming back, they show what was last drawn
+            if (count >= 2) invalidate();
         }
 
         @Override
@@ -5383,14 +5061,18 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
      * wait for the app is never a black screen or a frozen switcher.
      */
     private void openFromSwitcher(Intent intent, String label, Bundle zoom) {
+        if (intent == null || AppRepo.targetsPicker(intent)) {
+            endLaunch();
+            hud(R.drawable.ic_info, getString(R.string.couldnt_open_that));
+            return;
+        }
         try {
             Bundle opts = zoom != null ? zoom : ActivityOptions.makeCustomAnimation(this, R.anim.app_in, R.anim.hold).toBundle();
             startActivity(intent, opts);
             String pkg = intent.getPackage() != null ? intent.getPackage()
                     : intent.getComponent() != null ? intent.getComponent().getPackageName() : null;
-            Habits.opened(getApplicationContext(), pkg);
             // Most used counts a launch from the switcher as it does one from a tile
-            Categories.launched(getApplicationContext(), pkg);
+            Habits.noteOpened(this, pkg);
             // should the app never come up, the switcher puts itself away
             handler.removeCallbacks(launchGaveUp);
             handler.postDelayed(launchGaveUp, 12_000);
@@ -5431,6 +5113,18 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     /** {@code label}: what's opened, for "Couldn't open ..."; null for something with no name of its own. */
     private void launch(Intent intent, View from, String label) {
+        launch(intent, from, label, null, null);
+    }
+
+    private void launch(Intent intent, View from, String label, Runnable failed) {
+        launch(intent, from, label, failed, null);
+    }
+
+    private void launch(Intent intent, View from, String label, Runnable failed, String fallbackPkg) {
+        if (intent == null || AppRepo.targetsPicker(intent)) {
+            hud(R.drawable.ic_info, getString(R.string.couldnt_open_that));
+            return;
+        }
         // the TV's own settings (Wi-Fi, Bluetooth, display, the whole Settings app): on Fire OS 8 they
         // pass through Amazon's home on the way, which the Home button service mustn't answer
         String action = intent.getAction();
@@ -5438,30 +5132,69 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             HomeKeys.letTvHomePass();
             intent = fireSettings(this, intent);
         }
+        String resolvedFallback = fallbackPkg != null && !fallbackPkg.isEmpty() ? fallbackPkg
+                : intent.getPackage() != null ? intent.getPackage()
+                : intent.getComponent() != null ? intent.getComponent().getPackageName() : null;
         try {
             Bundle opts = from != null ? ActivityOptions.makeScaleUpAnimation(from, 0, 0, from.getWidth(), from.getHeight()).toBundle() : null;
             if (opts != null) startActivity(intent, opts);
             else startActivity(intent);
-            recede();
-            String pkg = intent.getPackage() != null ? intent.getPackage()
-                    : intent.getComponent() != null ? intent.getComponent().getPackageName() : null;
-            if (pkg != null && !pkg.equals(getPackageName())) HomeKeys.noteOpened(pkg);
-            Habits.opened(getApplicationContext(), pkg);
-            Categories.launched(getApplicationContext(), pkg);
-            seen(pkg);
-            if (pkg != null && recentCache != null) {
-                // first in the switcher at once, before the history catches up
-                java.util.LinkedHashMap<String, Long> r = new java.util.LinkedHashMap<>();
-                r.put(pkg, System.currentTimeMillis());
-                for (Map.Entry<String, Long> e : recentCache.entrySet()) if (!e.getKey().equals(pkg)) r.put(e.getKey(), e.getValue());
-                recentCache = r;
-            }
+            noteLaunchSucceeded(intent, resolvedFallback);
         } catch (RuntimeException e) {
+            if (action != null && action.startsWith("android.settings.")) HomeKeys.cancelTvHomePass();
+            // Stale Watch Next / Preview Channel deep link (renamed or unexported activity): fall back to
+            // opening the owning app's Leanback launcher so the user is never stranded.
+            if (failed == null && (e instanceof ActivityNotFoundException || e instanceof SecurityException)
+                    && resolvedFallback != null && !resolvedFallback.equals(getPackageName())
+                    && HomeKeys.allowed(this, resolvedFallback)) {
+                AppRepo.App owner = find(resolvedFallback);
+                Intent fb = owner != null && owner.launch != null ? new Intent(owner.launch) : null;
+                if (fb == null) fb = getPackageManager().getLeanbackLaunchIntentForPackage(resolvedFallback);
+                if (fb == null) fb = getPackageManager().getLaunchIntentForPackage(resolvedFallback);
+                if (fb != null && !fb.filterEquals(intent)) {
+                    try {
+                        fb.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        Bundle opts = from != null ? ActivityOptions.makeScaleUpAnimation(from, 0, 0, from.getWidth(), from.getHeight()).toBundle() : null;
+                        if (opts != null) startActivity(fb, opts);
+                        else startActivity(fb);
+                        noteLaunchSucceeded(fb, resolvedFallback);
+                        return;
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+            }
             // not on this TV (a settings page Fire OS doesn't have), or locked to system apps (Fire OS profile picker)
             if (!(e instanceof ActivityNotFoundException) && !(e instanceof SecurityException)) {
                 Trouble.caught("opening " + (label != null ? label : intent.getAction()), e);
             }
-            hud(R.drawable.ic_info, label != null ? getString(R.string.couldnt_open, label) : getString(R.string.couldnt_open_that));
+            if (failed != null) failed.run();
+            else hud(R.drawable.ic_info, label != null ? getString(R.string.couldnt_open, label) : getString(R.string.couldnt_open_that));
+        }
+    }
+
+    private void noteLaunchSucceeded(Intent intent, String fallbackPkg) {
+        recede();
+        String pkg = intent.getPackage() != null ? intent.getPackage()
+                : intent.getComponent() != null ? intent.getComponent().getPackageName() : null;
+        if (pkg == null) {
+            try {
+                android.content.pm.ResolveInfo ri = getPackageManager().resolveActivity(intent, 0);
+                if (ri != null && ri.activityInfo != null && !"android".equals(ri.activityInfo.packageName)) {
+                    pkg = ri.activityInfo.packageName;
+                }
+            } catch (RuntimeException ignored) {
+            }
+            if (pkg == null) pkg = fallbackPkg;
+        }
+        if (pkg != null && !pkg.equals(getPackageName())) HomeKeys.noteOpened(pkg);
+        Habits.noteOpened(this, pkg);
+        seen(pkg);
+        if (pkg != null && recentCache != null) {
+            // first in the switcher at once, before the history catches up
+            java.util.LinkedHashMap<String, Long> r = new java.util.LinkedHashMap<>();
+            r.put(pkg, System.currentTimeMillis());
+            for (Map.Entry<String, Long> e : recentCache.entrySet()) if (!e.getKey().equals(pkg)) r.put(e.getKey(), e.getValue());
+            recentCache = r;
         }
     }
 
@@ -5541,13 +5274,19 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     /** Reads the sky, your day, Quick Hub and (with {@code habits}) your viewing history off-thread, then fills the widgets. */
     private void refreshWidgets(boolean habits) {
         final Context app = getApplicationContext();
+        // the first time, with home on show and its widgets still empty: each is filled as soon as its own
+        // answer is there (after a restart the TV takes many seconds over the history), and not at the
+        // lowest priority, which a TV busy starting everything else hardly ever gets round to
+        final boolean first = !widgetsFilled;
         final List<AppRepo.App> list = apps;
         final int gen = widgetGen.incrementAndGet();
         final String prof = Profiles.current(app);
         // the Smart Stack isn't on the home screen (the tvOS style's dock alone, or hidden): its
         // round of history, artwork and the TV's own readings would only compete with an app starting
         final boolean stackOn = widgetsOnHome();
-        worker.execute(() -> {
+        final boolean needToday = widgetOnHome(2);
+        final boolean hasLarge = habits && mixed != null && !Profiles.kids(this) && hasLargeApp();
+        final Runnable round = () -> {
             if (gen != widgetGen.get()) return;
             long now = System.currentTimeMillis();
             Calendar c = Calendar.getInstance();
@@ -5561,36 +5300,56 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             // by day the countdown and the arc's right foot are the same sunset, to the minute
             final long next = up && set > now ? set : Sun.next(now, !up);
             final Sun.Phase phase = Sun.phase(now);
+            if (first) runOnUiThread(() -> {
+                if (!isDestroyed() && gen == widgetGen.get()) applySky(now, rise, set, up, next, phase);
+            });
             final long today = Habits.todayMs(app);
             final String top = Habits.topToday(app);
+            final ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();
+            try {
+                ActivityManager am = Compat.svc(app, ActivityManager.class);
+                if (am != null) am.getMemoryInfo(memInfo);
+            } catch (RuntimeException ignored) {
+            }
+            if (first) runOnUiThread(() -> {
+                if (isDestroyed() || gen != widgetGen.get() || !prof.equals(Profiles.current(this))) return;
+                applyToday(today, top, memInfo);
+            });
             Map<String, Float> score = null;
             Object[] recent = null;
             List<String> ranked = null;
-            boolean full = habits && stackOn && !list.isEmpty() && !Prefs.hiddenWidgets(app).contains(WIDGET_IDS[1]);
+            boolean full = habits && stackOn && !list.isEmpty() && (!Prefs.hiddenWidgets(app).contains(WIDGET_IDS[1]) || !Prefs.hiddenWidgets(app).contains(WIDGET_IDS[3])
+                    || !HomeShortcut.id(app).isEmpty());
             // every app opened in the last four weeks: "apps you use", as against apps you merely have
             final Set<String> used = new HashSet<>();
             if (full) {
                 score = Habits.forNow(app, used);
                 Set<String> installed = new HashSet<>();
                 for (AppRepo.App a : list) if (watchable(a.pkg)) installed.add(a.pkg);
-                recent = Habits.recent(app, installed);
+                java.util.LinkedHashMap<String, Long> latest = Habits.recentList(app, installed, 6);
+                lately = latest;
+                if (Habits.granted(app) && !latest.isEmpty()) {
+                    Map.Entry<String, Long> firstRecent = latest.entrySet().iterator().next();
+                    recent = new Object[]{firstRecent.getKey(), firstRecent.getValue()};
+                }
                 ranked = ranked(installed, score, top, recent);
             }
             final Map<String, Float> s = score;
             final Object[] r = recent;
             // what you're partway through outranks habits
-            final List<Continue.Item> cw = full ? Continue.all(app, 4) : null;
+            final List<Continue.Item> cw = full || hasLarge ? Continue.all(app, 4) : null;
             // then your own rows from apps that skip Watch Next (Netflix): never the same title twice
             Set<String> seen = new HashSet<>();
             for (int i = 0; cw != null && i < cw.size(); i++) seen.add(Continue.key(cw.get(i).title));
             // what video apps said they were playing (their media sessions): Continue watching where
             // the app never filled Watch Next, and on Fire TV, which has none at all
             if (cw != null) {
-                for (Continue.Item it : Watched.recent(app, seen, Math.max(0, 4 - cw.size()))) {
+                for (Continue.Item it : Watched.recent(app, seen, 4)) {
+                    if (cw.size() >= 4) break;
+                    if (Watched.alreadyListed(it, cw)) continue;
                     cw.add(it);
                     seen.add(Continue.key(it.title));
                 }
-                cachedContinue = new ArrayList<>(cw);
             }
             final List<Continue.Item> mine = full ? Continue.channels(app, ranked, seen, 3) : null;
             final Extras x = full ? extras(app, list.size()) : null;
@@ -5599,13 +5358,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             // things worth knowing about the TV itself: a remote running flat, storage running out
             final List<String[]> remotes = full ? BtSheet.lowBatteries(app) : null;
             final long freeBytes = full ? freeStorage() : -1;
-            final long data = dataToday(app, c.getTimeInMillis());
-            final ActivityManager.MemoryInfo memInfo = new ActivityManager.MemoryInfo();
-            try {
-                ActivityManager am = Compat.svc(app, ActivityManager.class);
-                if (am != null) am.getMemoryInfo(memInfo);
-            } catch (RuntimeException ignored) {
-            }
+            final long midnightMs = c.getTimeInMillis();
+            final long data = needToday ? dataToday(app, midnightMs) : -2L;
             final List<Intent> pickIntents;
             if (x != null && !x.picks.isEmpty()) {
                 pickIntents = new ArrayList<>(x.picks.size());
@@ -5615,50 +5369,78 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             }
             final boolean showHomeSetup = full && !Profiles.kids(app) && !HomeRole.held(app) && HomeRole.keepsHome(app);
             final String otherHome = showHomeSetup ? HomeRole.otherAtStart(app) : null;
-            final String btAudio = connectedAudioDevice(app);
-            final List<QuickActions.Action> qas = QuickActions.all(app);
-            final int qaCount = qas.size();
-            final String firstQa = qaCount > 0 ? qas.get(0).name : null;
-            final boolean shieldOn = Shield.on(app);
-            final int hdmiCount = live.size();
             runOnUiThread(() -> {
                 if (isDestroyed() || gen != widgetGen.get() || !prof.equals(Profiles.current(this))) return;
-                applySky(now, rise, set, up, next, phase);
-                applyToday(today, top, memInfo);
-                applyHub(btAudio, hdmiCount, qaCount, firstQa, shieldOn);
-                showData(data);
+                if (cw != null) cachedContinue = new ArrayList<>(cw);
+                if (!first) {
+                    applySky(now, rise, set, up, next, phase);
+                    applyToday(today, top, memInfo);
+                }
+                if (needToday) {
+                    showData(data);
+                } else {
+                    late[3] = () -> worker.execute(() -> {
+                        final long lateBytes = dataToday(app, midnightMs);
+                        runOnUiThread(() -> {
+                            if (!isDestroyed() && gen == widgetGen.get() && prof.equals(Profiles.current(this))) showData(lateBytes);
+                        });
+                    });
+                }
                 if (s != null) applyStackResolved(cw, mine, s, r, top, now, x, pickIntents, used, taste, remotes, freeBytes, showHomeSetup, otherHome);
+                if (first && !widgetsFilled) {
+                    widgetsFilled = true;
+                    android.util.Log.i("Aura", "start: widgets filled " + (SystemClock.uptimeMillis() - createdAt) + " ms after Aura opened");
+                }
             });
+        };
+        if (!first) {
+            worker.execute(round);
+            return;
+        }
+        worker.execute(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT + 4);
+            try {
+                round.run();
+            } finally {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            }
         });
     }
 
-    /** Name of a connected Bluetooth audio output (headphones/soundbar) if permission permits, else null. */
-    @android.annotation.SuppressLint("MissingPermission")
-    private static String connectedAudioDevice(Context c) {
-        if (Build.VERSION.SDK_INT >= 31 && !Compat.granted(c, "android.permission.BLUETOOTH_CONNECT")) return null;
-        try {
-            BluetoothAdapter ba = BluetoothAdapter.getDefaultAdapter();
-            if (ba == null || !ba.isEnabled()) return null;
-            if (ba.getProfileConnectionState(android.bluetooth.BluetoothProfile.A2DP) != android.bluetooth.BluetoothProfile.STATE_CONNECTED) {
-                return null;
-            }
-            Set<android.bluetooth.BluetoothDevice> bonded = ba.getBondedDevices();
-            if (bonded == null) return null;
-            for (android.bluetooth.BluetoothDevice dev : bonded) {
-                android.bluetooth.BluetoothClass bc = dev.getBluetoothClass();
-                if (bc == null || bc.getMajorDeviceClass() != android.bluetooth.BluetoothClass.Device.Major.AUDIO_VIDEO) continue;
-                try {
-                    Object conn = dev.getClass().getMethod("isConnected").invoke(dev);
-                    if (Boolean.TRUE.equals(conn)) {
-                        String n = dev.getName();
-                        if (n != null && !n.trim().isEmpty()) return n.trim();
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-        } catch (RuntimeException ignored) {
+    /** Every widget has had its first real answer since Aura opened. */
+    private boolean widgetsFilled;
+
+    /** The stack's leading card from before the restart, until this start's own are known. */
+    private void showKept(KeptCard k) {
+        if (stackReady || !HomeShortcut.id(this).isEmpty()) return;
+        AppRepo.App owner = k.pkg == null ? null : find(k.pkg);
+        if (k.pkg != null && (owner == null || !HomeKeys.allowed(this, k.pkg) || Shows.gone(this).contains(Shows.key(k.pkg, k.title)))) return;
+        SmartStack.Slide s = k.slide();
+        if (owner != null) {
+            s.icon = owner.icon();
+            if (s.art == null) s.mark = new AppLogo(owner, HomeGrid.SMALL, false, true);
         }
-        return null;
+        stackReady = true;
+        stack.setSlides(Collections.singletonList(s));
+        refreshInline(1);
+    }
+
+    /** The first card that will still mean something after a restart (an app suggestion or a warning won't). */
+    private void keepCard(List<SmartStack.Slide> out) {
+        if (Profiles.kids(this)) return;
+        KeptCard k = null;
+        for (int i = 0; i < out.size() && k == null; i++) {
+            SmartStack.Slide s = out.get(i);
+            boolean watching = getString(R.string.hide_from_the_stack).equals(s.decline);
+            k = KeptCard.of(s, Profiles.current(this), watching ? 0 : localDay());
+        }
+        // nothing but suggested apps: the first of them, without the hour or the "2 hours ago" it was chosen for
+        for (int i = 0; i < out.size() && k == null; i++) {
+            k = KeptCard.ofApp(out.get(i), Profiles.current(this), getString(R.string.jump_back_in));
+        }
+        final KeptCard keep = k;
+        final Context app = getApplicationContext();
+        worker.execute(() -> KeptCard.save(app, keep));
     }
 
     /**
@@ -5687,11 +5469,35 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         return sum;
     }
 
+    /**
+     * What a hidden sky or Today widget was last told, kept for when it's shown: its words change
+     * every minute, and each change laid the whole screen out for something nobody sees. By what
+     * it's for: the sky, its weather, Today, Today's data.
+     */
+    private final Runnable[] late = new Runnable[4];
+
+    /** Widget {@code id} is on show: above the apps, among them, or in the widgets' page. */
+    private boolean widgetOnHome(int id) {
+        return galleryOn || allWidgets[id].getVisibility() == View.VISIBLE || inlineWidgets[id] != null;
+    }
+
+    private final Runnable catchUp = () -> {
+        if (isDestroyed()) return;
+        for (int i = 0; i < late.length; i++) {
+            Runnable r = late[i];
+            if (r == null || !widgetOnHome(i < 2 ? 0 : 2)) continue;
+            late[i] = null;
+            r.run();
+        }
+    };
+
     private void showData(long bytes) {
+        late[3] = widgetOnHome(2) ? null : () -> showData(bytes);
+        if (late[3] != null) return;
         tdDataRow.setVisibility(bytes >= 0 ? View.VISIBLE : View.GONE);
         if (bytes < 0) return;
         double mb = bytes / 1048576.0;
-        tdData.setText(getString(R.string.data_today, mb < 1000 ? Math.round(mb) + " MB" : String.format(Locale.getDefault(), "%.2f GB", mb / 1024)));
+        setIfChanged(tdData, getString(R.string.data_today, mb < 1000 ? Math.round(mb) + " MB" : String.format(Locale.getDefault(), "%.2f GB", mb / 1024)));
     }
 
     private void applySky(long now, long rise, long set, boolean up, long next, Sun.Phase phase) {
@@ -5710,8 +5516,11 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 color = 0xFFFFE29A;
         }
         widgetGlow[0] = color;
+        late[0] = widgetOnHome(0) ? null : () -> applySky(now, rise, set, up, next, phase);
+        if (late[0] != null) return;
+        if (auroraTiles) skyW.aurora(color);
         skyKicker.setTextColor(color);
-        skyKicker.setText("●  " + Sun.label(phase));
+        setIfChanged(skyKicker, "●  " + Sun.label(phase));
         java.text.DateFormat tf = DateFormat.getTimeFormat(this);
         String title = "";
         if (next > 0) {
@@ -5723,33 +5532,37 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         int skyRoom = widgetPx(skyW, 0) - Ui.dp(36);
         Ui.fit(skyTitle, title, Math.max(Ui.dp(100), skyRoom), 20.5f, 13.5f);
         skyArc.set(rise, set, now);
-        skyRise.setText(rise > 0 ? "↑ " + tf.format(new Date(rise)).toUpperCase(Locale.getDefault()) : "");
-        skySet.setText(set > 0 ? tf.format(new Date(set)).toUpperCase(Locale.getDefault()) + " ↓" : "");
+        sunProgress = set > rise && now >= rise && now <= set ? Math.round(100f * (now - rise) / (set - rise)) : -1;
+        setIfChanged(skyRise, rise > 0 ? "↑ " + tf.format(new Date(rise)).toUpperCase(Locale.getDefault()) : "");
+        setIfChanged(skySet, set > 0 ? tf.format(new Date(set)).toUpperCase(Locale.getDefault()) + " ↓" : "");
+        refreshGridSky();
     }
 
     private void applyToday(long today, String top, ActivityManager.MemoryInfo mi) {
-        // something playing (or paused/remembered) takes the widget over: title, who, and OK plays or resumes
-        playing = MediaWatch.nowOrLast(this);
-        AppRepo.App owner = playing != null ? find(playing.pkg) : null;
-        showTodayMusic(playing, owner);
-        widgetGlow[2] = owner != null ? owner.color : DAY_GLOW;
+        todayReady = true;
+        todayKnown = today >= 0;
+        late[2] = widgetOnHome(2) ? null : () -> applyToday(today, top, mi);
+        if (late[2] != null) {
+            if (mixed != null) refreshLargeApps();
+            return;
+        }
         int tdRoom = widgetPx(tdW, 2) - Ui.dp(36);
-        if (playing != null) {
-            // memory still shows below
-        } else if (today < 0) {
+        if (today < 0) {
             Ui.fit(tdValue, getString(R.string.today_screen_time_idle), Math.max(Ui.dp(96), tdRoom), 20f, 13f);
-            tdSub.setText(getString(R.string.hub_controls_hint));
+            setIfChanged(tdSub, getString(R.string.hub_controls_hint));
         } else {
             long min = today / 60_000;
             String val = min < 60 ? min + "m" : (min / 60) + "h " + (min % 60) + "m";
             Ui.fit(tdValue, val, Math.max(Ui.dp(96), tdRoom), 30f, 18f);
             AppRepo.App a = top == null ? null : find(top);
-            tdSub.setText(a != null ? getString(R.string.in_apps_mostly, a.label) : getString(R.string.in_apps_so_far));
+            setIfChanged(tdSub, a != null ? getString(R.string.in_apps_mostly, a.label) : getString(R.string.in_apps_so_far));
         }
         long total = mi != null ? mi.totalMem : 0;
         long avail = mi != null ? mi.availMem : 0;
         memory.set(total > 0 ? avail / (float) total : 0f);
-        tdMem.setText(getString(R.string.mb_free, avail / (1024 * 1024)));
+        setIfChanged(tdMem, getString(R.string.mb_free, avail / (1024 * 1024)));
+        refreshInline(2);
+        if (mixed != null) refreshLargeApps();
     }
 
     /** What the stack shows beyond your own history: new releases on your apps and tonight's pick, art decoded. */
@@ -5872,13 +5685,14 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         List<SmartStack.Slide> out = new ArrayList<>();
         Set<String> titles = new HashSet<>();
         Set<String> suggested = new HashSet<>();
-        Set<Fresh.Show> claimed = new HashSet<>();
+        Set<Fresh.Show> following = new HashSet<>();
         boolean suggest = Prefs.on(this, Prefs.STACK_APPS);
         List<String> yourTitles = taste.openedTitles();
         List<Continue.Item> yours = new ArrayList<>(cw);
         if (mine != null) yours.addAll(mine);
+        Set<String> gone = Shows.gone(this);
         for (Continue.Item it : yours) {
-            if (it.pkg != null && !HomeKeys.allowed(this, it.pkg)) continue;
+            if (it.pkg != null && !HomeKeys.allowed(this, it.pkg) || gone.contains(Shows.key(it.pkg, it.title))) continue;
             String key = Continue.key(it.title);
             boolean watching = cw.contains(it) || it.progress > 0f;
             // what you're partway through only goes when you say so; an app's suggestion can also wear out
@@ -5886,16 +5700,21 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             if (!titles.add(key)) continue;
             SmartStack.Slide s = new SmartStack.Slide();
             AppRepo.App owner = it.pkg == null ? null : find(it.pkg);
-            String app = owner != null ? "  ·  " + owner.label.toUpperCase(Locale.getDefault()) : "";
-            Fresh.Show fresh = x == null ? null : sameShow(it.title, x.shows);
-            s.kicker = (fresh != null ? getString(R.string.new_episode_out) : watching ? getString(R.string.continue_watching_caps) : it.kicker != null ? it.kicker : getString(R.string.for_you)) + app;
+            String app = owner != null ? "  ·  " + owner.label : "";
+            // A calendar entry never supplies an episode label for someone else's playback URI.
+            Fresh.Show fresh = x == null ? null : sameShow(it.title, it.pkg, x.shows);
+            s.kicker = it.appOnly && owner != null ? getString(R.string.shows_open_app, owner.label)
+                    : (watching ? getString(R.string.continue_watching_caps)
+                    : it.kicker != null ? it.kicker : getString(R.string.for_you)) + app;
+            s.lead = !watching && it.kicker != null;
             s.title = it.title;
-            s.sub = fresh != null && !fresh.episode.isEmpty() ? fresh.episode : it.sub;
+            s.sub = it.sub;
             s.art = it.art;
             s.progress = it.progress;
             s.intent = it.intent;
+            s.programmePackage = it.pkg;
             s.label = it.title;
-            s.fresh = fresh != null;
+            s.fresh = false;
             s.key = key;
             s.note = itemNote(it);
             s.decline = watching ? getString(R.string.hide_from_the_stack) : getString(R.string.not_interested);
@@ -5904,15 +5723,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             if (owner != null) {
                 s.color = owner.color;
                 s.icon = owner.icon();
-                if (s.art == null) s.mark = Tiles.glass(owner);
+                if (s.art == null) s.mark = new AppLogo(owner, HomeGrid.SMALL, false, true);
             }
-            // a new episode of something you're already watching goes first
-            if (fresh != null) {
-                claimed.add(fresh);
-                out.add(0, s);
-            } else {
-                out.add(s);
-            }
+            if (fresh != null) following.add(fresh);
+            out.add(s);
         }
         AppRepo.App usual = null;
         float best = 1.2f; // about two recent visits at this hour before it counts as a habit
@@ -5940,12 +5754,15 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             Fresh.Show f = x.shows.get(i);
             AppRepo.App owner = find(f.pkg);
             String key = Continue.key(f.name);
-            if (claimed.contains(f) || owner == null || !HomeKeys.allowed(this, f.pkg) || taste.skip(key)) continue;
-            boolean known = Taste.matches(f.name, yourTitles);
+            if (owner == null || !HomeKeys.allowed(this, f.pkg) || taste.skip(key) || gone.contains(Shows.key(f.pkg, f.name))) continue;
+            // the show you're partway through has its own card, which resumes your episode; the new
+            // one is told on a card beside it that only promises to open the app
+            boolean yoursNow = following.contains(f), known = yoursNow || Taste.matches(f.name, yourTitles);
             if (!known && (others >= 1 || !used.isEmpty() && !used.contains(f.pkg))) continue;
-            if (!titles.add(key)) continue;
+            if (!titles.add(key) && !yoursNow) continue;
             SmartStack.Slide s = new SmartStack.Slide();
-            String label = owner.label.toUpperCase(Locale.getDefault());
+            String label = owner.label;
+            s.lead = true;
             s.kicker = known ? getString(R.string.new_episode_out_on, label) : getString(R.string.new_today_on, label);
             s.title = f.name;
             s.sub = f.episode.isEmpty() ? getString(R.string.out_now_on, owner.label) : f.episode;
@@ -5954,6 +5771,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             s.icon = owner.icon();
             s.fresh = true;
             s.intent = owner.launch;
+            s.programmePackage = owner.pkg;
             s.label = owner.label;
             s.key = key;
             s.decline = getString(R.string.not_interested);
@@ -5976,6 +5794,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             String pkey = Continue.key(p.name);
             if (!titles.add(pkey)) continue;
             SmartStack.Slide s = new SmartStack.Slide();
+            s.lead = true;
             s.kicker = (i == 0 ? getString(R.string.tonights_pick_caps) : getString(R.string.also_tonight)) + "  ·  " + Picks.why(this, p.why);
             s.title = p.name;
             s.sub = p.line;
@@ -5995,6 +5814,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         for (int i = 0; remotes != null && i < remotes.size(); i++) {
             String[] d = remotes.get(i);
             SmartStack.Slide s = new SmartStack.Slide();
+            s.lead = true;
             s.kicker = getString(R.string.battery_low);
             s.title = d[0];
             s.sub = getString(R.string.battery_left, d[1]);
@@ -6015,6 +5835,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         }
         if (freeBytes >= 0 && freeBytes < 600L * 1024 * 1024) {
             SmartStack.Slide s = new SmartStack.Slide();
+            s.lead = true;
             s.kicker = getString(R.string.storage_almost_full);
             s.title = getString(R.string.mb_free, freeBytes >> 20);
             s.sub = getString(R.string.a_full_tv_slows_down);
@@ -6033,7 +5854,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         // and holding OK puts it away with "Not now" if the user prefers opening Aura as an app
         if (showHomeSetup && !Profiles.kids(this) && !(HomeKeys.on(this) && HomeKeys.live)) {
             SmartStack.Slide s = new SmartStack.Slide();
-            s.kicker = getString(R.string.home_button).toUpperCase(Locale.getDefault());
+            s.lead = true;
+            s.kicker = getString(R.string.home_button);
             s.title = getString(R.string.make_aura_your_home);
             s.sub = getString(R.string.keeps_the_home_button, otherHome);
             s.color = 0xFF4A8FE8;
@@ -6051,16 +5873,24 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         // tonight's picks (dealt last) always keep their places
         while (out.size() + picks.size() > 9 && !out.isEmpty()) out.remove(out.size() - 1);
         out.addAll(picks);
+        SmartStack.Slide pin = shortcutCard();
+        stack.pinned = pin != null;
+        if (pin != null) out.add(0, pin);
         if (out.isEmpty()) {
-            for (Cell cell : cells) {
-                AppRepo.App a = watchable(cell.tag) ? find(cell.tag) : null;
-                if (a != null) {
-                    out.add(appSlide(a, getString(R.string.start_with), getString(R.string.first_in_your_apps)));
-                    break;
-                }
-            }
+            // With no recommendations, give the card a job distinct from the first app tile.
+            SmartStack.Slide findApps = new SmartStack.Slide();
+            findApps.title = getString(R.string.find_an_app);
+            findApps.kicker = getString(R.string.apps);
+            findApps.sub = getString(R.string.find_placeholder);
+            findApps.icon = getDrawable(R.drawable.ic_search);
+            findApps.color = 0xff204e69;
+            findApps.action = () -> openFind("");
+            out.add(findApps);
         }
-        stack.setSlides(out);
+        stackReady = true;
+        stack.setSlides(deal(out, now));
+        refreshInline(1);
+        keepCard(out);
     }
 
     /**
@@ -6100,15 +5930,14 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     /** Control Center, straight to its Bluetooth sheet. */
     private void openBluetooth() {
         openCc(false);
-        cc.showBluetoothSoon();
+        // a kids' profile is asked for the PIN first
+        if (ccOpen) cc.showBluetoothSoon();
     }
 
     /** Control Center, straight to its Quick Actions sheet. */
     private void openQuickActionsSheet() {
         openCc(false);
-        handler.postDelayed(() -> {
-            if (!isDestroyed() && ccOpen && cc != null) cc.openQuickActions();
-        }, 450);
+        if (ccOpen) cc.openQuickActions();
     }
 
     /** A few lines about a show or episode for its hold-OK menu: time left, episode line, and synopsis. */
@@ -6127,13 +5956,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         return sb.length() > 0 ? sb.toString() : null;
     }
 
-    /** A release of the show you're partway through: names matched loosely, ignoring case and punctuation. */
-    private static Fresh.Show sameShow(String title, List<Fresh.Show> shows) {
-        String t = title == null ? "" : title.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
-        if (t.length() < 3) return null;
+    static Fresh.Show sameShow(String title, String pkg, List<Fresh.Show> shows) {
+        String t = Continue.key(title);
         for (Fresh.Show s : shows) {
-            String n = s.name.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
-            if (n.length() >= 3 && (t.startsWith(n) || n.startsWith(t))) return s;
+            if (s.pkg.equals(pkg) && Continue.sameSeries(t, Continue.key(s.name))) return s;
         }
         return null;
     }
@@ -6145,7 +5971,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         s.kicker = kicker;
         s.title = a.label;
         s.sub = sub;
-        s.mark = Tiles.glass(a);
+        s.mark = new AppLogo(a, HomeGrid.SMALL, false, true);
         s.color = a.color;
         s.icon = a.icon();
         s.intent = a.launch;
@@ -6156,7 +5982,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     /** Settings and the like are tools, not something to suggest watching. */
     private static boolean watchable(String pkg) {
-        return !pkg.contains("settings") && !fixedTile(pkg) && !pkg.equals("com.android.vending");
+        return !pkg.contains("settings") && !fixedTile(pkg) && HomeArrangement.widget(pkg) < 0 && !pkg.equals("com.android.vending");
     }
 
     // ---- focus -------------------------------------------------------------------------------
@@ -6168,6 +5994,89 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         // comes, and the next key would have moved from wherever the zone last was
         zone = SIDE;
         side.get(sideAt).requestFocus();
+    }
+
+    private SmartStack.Slide shortcutCard() {
+        String id = HomeShortcut.id(this);
+        if (id.isEmpty()) return null;
+        SmartStack.Slide s = new SmartStack.Slide();
+        s.lead = true;
+        s.kicker = getString(R.string.home_ok);
+        s.title = "shows:mine".equals(id) ? getString(R.string.shows_name) : getString(R.string.watch_tv_now);
+        s.sub = "shows:mine".equals(id) ? getString(R.string.shows_continue) : HomeShortcut.label(this);
+        s.icon = getDrawable(R.drawable.ic_home);
+        s.color = 0xff107974;
+        s.action = () -> openShortcut(id, false);
+        // SmartStack supplies a 16:9 drawing area already on the right.
+        // Keep the artwork clear of the page dots and the Next prompt.
+        int symbol = "shows:mine".equals(id) ? R.drawable.ic_library_stack : R.drawable.ic_tv_source;
+        s.mark = (canvas, w, h) -> {
+            android.graphics.drawable.Drawable mark = getDrawable(symbol);
+            int x = Math.round(w * .60f), y = h / 2;
+            int half = Math.round(h * .42f);
+            mark.setBounds(x - half, y - half, x + half, y + half);
+            mark.draw(canvas);
+        };
+        return s;
+    }
+
+    private boolean focusShortcut() {
+        if (stack == null || HomeShortcut.id(this).isEmpty()) return false;
+        int i = widgets.indexOf(fyW);
+        int tile = inlineWidgets[1] == null ? -1 : cells.indexOf(inlineWidgets[1]);
+        if (i < 0 && tile < 0) return false;
+        if (!stack.pinned || stack.current() == null) {
+            stackReady = stack.pinned = true;
+            stack.setSlides(Collections.singletonList(shortcutCard()));
+        }
+        stack.first();
+        hideShelf();
+        if (i >= 0) focusWidget(i);
+        else focusGrid(tile);
+        return true;
+    }
+
+    private int shortcutRequest;
+    private void openShortcut(String id, boolean force) {
+        int request = ++shortcutRequest;
+        String owner = Profiles.current(this);
+        View anchor = inlineWidgets[1] == null ? fyW : inlineWidgets[1].card;
+        worker.execute(() -> {
+            HomeShortcut.Target target = HomeShortcut.resolve(getApplicationContext(), id);
+            runOnUiThread(() -> {
+                if (request != shortcutRequest || !resumed || isDestroyed() || overlayOpen() || ccOpen
+                        || !owner.equals(Profiles.current(this)) || !id.equals(HomeShortcut.id(this))
+                        || !anchor.hasFocus()) return;
+                if (target.intent == null || target.standby && !force) {
+                    shortcutHelp(id, anchor, target.standby);
+                } else if ("shows:mine".equals(id)) {
+                    // Same in-process route as Settings. Do not animate a full
+                    // Home layer or write app history beneath our own library.
+                    try {
+                        startActivity(target.intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION));
+                    } catch (RuntimeException unavailable) {
+                        shortcutHelp(id, anchor, false);
+                    }
+                } else launch(target.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), anchor, HomeShortcut.label(this),
+                        () -> shortcutHelp(id, anchor, false));
+            });
+        });
+    }
+
+    private void shortcutHelp(String id, View anchor, boolean standby) {
+        boolean input = id.startsWith("input:");
+        List<AppMenu.Item> options = new ArrayList<>();
+        options.add(new AppMenu.Item(R.drawable.ic_play, getString(standby ? R.string.home_ok_switch : R.string.home_ok_retry),
+                () -> { closeMenu(anchor); openShortcut(id, true); }));
+        if (input) options.add(new AppMenu.Item(R.drawable.ic_hdmi, getString(R.string.home_ok_choose),
+                () -> { closeMenu(anchor); openCc(true); }));
+        options.add(new AppMenu.Item(R.drawable.ic_settings, getString(R.string.home_ok_other),
+                () -> { closeMenu(anchor); openSettings(HomeShortcut.KEY); }));
+        options.add(new AppMenu.Item(R.drawable.ic_home, getString(R.string.home_ok_back), () -> closeMenu(anchor)));
+        home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        menuBack = anchor;
+        menu.recover(anchor, HomeShortcut.label(this), getString(standby ? R.string.home_ok_standby
+                : input ? R.string.home_ok_missing : R.string.home_ok_app_missing, HomeShortcut.label(this)), options);
     }
 
     private void focusWidget(int i) {
@@ -6190,11 +6099,11 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     private float maxScroll() {
         if (paged || cells.isEmpty()) return 0f;
-        int lines = this.rows ? rowInfo.size() : (cells.size() + COLS - 1) / COLS;
+        int lines = gridLines();
         float screen = root.getHeight() > 0 ? root.getHeight() / Ui.density : 540f;
-        float end = gridY() + (lines - 1) * rowH() + TILE_H + 44 - screen; // last row and its name in view
-        // when everything nearly fits, stay put: a nudge of a few dp isn't worth leaving the widgets for
-        return end < 28 ? 0f : end;
+        float end = gridY() + (lines - 1) * ROW_H + TILE_H + 44 - screen; // last row and its name in view
+        // when everything fits, the last row's name (30 of those 44 dp) with it, stay put
+        return end < 14 ? 0f : end;
     }
 
     /**
@@ -6205,7 +6114,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (row == 0 || paged) return 0;
         float end = maxScroll();
         if (end <= 0f) return 0;
-        return Math.max(0, Math.min(gridY() + row * rowH() - FOCUS_LINE, end));
+        return Math.max(0, Math.min(gridY() + row * ROW_H - FOCUS_LINE, end));
     }
 
     /**
@@ -6241,7 +6150,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     /** Moves the centered category bar smoothly upward with scroll until it docks cleanly at the header. */
     private void positionHomeTabs(float ty) {
         if (homeTabBar == null || dock) return;
-        float rest = Ui.dpf(TABS_REST_Y), dockY = Ui.dpf(TABS_DOCK_Y);
+        float rest = Ui.dpf(TABS_REST_Y - headerSpace() - gridLift() / 2f), dockY = Ui.dpf(TABS_DOCK_Y);
         float raw = rest + ty;
         float y = Math.max(dockY, raw);
         if (homeTabBar.getTranslationY() != y) homeTabBar.setTranslationY(y);
@@ -6271,7 +6180,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         int h = root.getHeight() > 0 ? root.getHeight() : Ui.dp(540);
         for (int i = 0; i < widgets.size(); i++) {
             Widget wv = widgets.get(i);
-            if (wv.getAlpha() > 0f && !(Ui.light && wv == fyW)) wv.invalidate();
+            if (wv.followsWallpaper() && wv.getAlpha() > 0f && !(Ui.light && cardOn(wv) != null)) wv.invalidate();
         }
         if (dock) dockGlass.invalidate();
         for (int i = 0; i < cells.size(); i++) {
@@ -6280,7 +6189,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             // cells are placed by translation: getY() is where one sits on the page
             float top = c.getY() + c.card.getTop() + ty;
             boolean onScreen = c.getAlpha() > 0f
-                    && x + Ui.dp(TILE_W) >= -Ui.dp(32) && x <= w + Ui.dp(32)
+                    && x + Ui.dp(tileWidth(c.span)) >= -Ui.dp(32) && x <= w + Ui.dp(32)
                     && top + c.card.getHeight() >= -Ui.dp(32) && top <= h + Ui.dp(32);
             if (!onScreen) {
                 c.card.dropRestBaked();
@@ -6336,7 +6245,15 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     }
 
     private void scrollTo(float target) {
-        if (target == scrollTarget) return;
+        scrollTo(target, false);
+    }
+
+    /** Scan for artwork only once, after both the page and its row have their final targets. */
+    private void scrollTo(float target, boolean shifted) {
+        if (target == scrollTarget) {
+            if (shifted) windowMoved();
+            return;
+        }
         scrollTarget = target;
         float to = -Ui.dpf(target);
         if (scroll == null) scroll = new Spring.Glide(Spring.smooth(), SMOOTH_MS, 1f, scrollY, v -> {
@@ -6375,8 +6292,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (shown != dashboard) {
             dashboard = shown;
             syncStackHold();
-            for (View v : new View[]{skyW, fyW, tdW, hubW, listenW}) if (v != null) sink(v, shown);
-            updateMiniPill();
+            for (View v : new View[]{skyW, fyW, tdW, hubW, moreW}) if (v != null) sink(v, shown);
         }
     }
 
@@ -6412,7 +6328,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     private void enterSide() {
         if (sideHidden) return;
-        View s = Nav.next(new ArrayList<>(side), getCurrentFocus(), View.FOCUS_LEFT);
+        View s = Nav.next(side, getCurrentFocus(), View.FOCUS_LEFT);
         if (s != null) s.requestFocus();
         else focusSide(sideAt);
     }
@@ -6522,7 +6438,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     }
 
     private void onFocusMoved(View n) {
-        if (n == null || ccOpen) return;
+        if (n == null || ccOpen || settings.isOpen() || switcher.isOpen()) return;
         // waiting on the page while tiles are rebuilt: as far as home goes, nothing has moved
         if (n == parking) return;
         if (parking.isFocusable()) unpark();
@@ -6532,19 +6448,15 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             handler.postDelayed(glintTick, 6500);
         }
         // the card you're looking at stays put; in light mode, so does the stack of a home left alone
-        stack.setFocused(n == fyW);
+        stack.setFocused(n == fyW || inlineWidgets[1] != null && n == inlineWidgets[1].card);
+        beside[0].setFocused(n == hubW || inlineWidgets[3] != null && n == inlineWidgets[3].card);
+        beside[1].setFocused(n == moreW);
         syncStackHold();
         int i = side.indexOf(n);
         // the tvOS style's sidebar slides in only while it has focus
         if (dock && !sideHidden) sideShown(i >= 0, true);
-        if (dock) topShown(tops.contains(n) || n == miniPill, true);
+        if (dock) topShown(tops.contains(n), true);
         if (homeBatchBar != null && homeBatchBar.isOpen() && (n == homeBatchBar || isDescendantOf(n, homeBatchBar))) {
-            return;
-        }
-        if (n == miniPill) {
-            zone = TOP;
-            n.getLocationInWindow(loc);
-            glide(loc[0] + n.getWidth() / 2f, loc[1] + n.getHeight() / 2f, SIDE_GLOW);
             return;
         }
         if (tops.contains(n)) {
@@ -6582,32 +6494,26 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (i >= 0) {
             hideShelf();
             zone = contentZone = WIDGETS;
-            dimRows(-1, true);
             widgetAt = i;
-            // the song's clock current at once, and every second from here (light mode slows it out of focus)
-            if (n == listenW) {
-                handler.removeCallbacks(listenTick);
-                handler.post(listenTick);
-            }
-            float cy = n == listenW ? listenTop() + LISTEN_H / 2f : (dock ? gridY() - 18 - 22 - WIDGET_H : WIDGET_Y) + WIDGET_H / 2f;
+            float cy = (dock ? gridY() - 18 - 22 - WIDGET_H : WIDGET_Y) + WIDGET_H / 2f;
             glide(Ui.dpf(pageX() + widgetX[i] + widgetW[i] / 2f), Ui.dpf(cy), glowOf(widgets.get(i)));
             return;
         }
-        for (i = 0; i < cells.size(); i++) {
-            if (cells.get(i).card == n) {
-                zone = contentZone = GRID;
-                gridAt = i;
-                if (rows && i < rowIdx.length) dimRows(rowIdx[i], true);
-                glideToCell();
-                shelfFor(i);
-                return;
-            }
-        }
+        // The remote sets gridAt before it asks for focus. Search only on touch or restored focus.
+        if (!(n.getParent() instanceof Cell)) return;
+        i = gridAt >= 0 && gridAt < cells.size() && cells.get(gridAt).card == n
+                ? gridAt : cells.indexOf(n.getParent());
+        if (i < 0 || cells.get(i).card != n) return;
+        zone = contentZone = GRID;
+        gridAt = i;
+        glideToCell();
+        shelfFor(i);
     }
 
     private void glideToCell() {
         Cell c = cells.get(gridAt);
-        glide(cellX(gridAt) + Ui.dpf(TILE_W / 2f), cellY(gridAt) + Ui.dpf(TILE_H / 2f) - Ui.dpf(scrollTarget), c.card.color);
+        glide(cellX(gridAt) + Ui.dpf(tileWidth(c.span) / 2f),
+                cellY(gridAt) + Ui.dpf(tileHeight(c.span) / 2f - scrollTarget), c.card.color);
     }
 
     /** The coloured light glides to where focus is heading (not where the scrolling page is now) and takes its colour. */
@@ -6616,7 +6522,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         bloom.moveTo(cx / w, cy / h, 900);
         bloom.setColor(color, 700);
         // while a key is held the parallax waits: restarting it every hop would keep the GPU at full rate
-        if (!held && !Backdrop.calm) backdrop.setParallax(-(cx / w - 0.5f) * Ui.dpf(24));
+        if (!held && !Backdrop.calm && !Perf.lowEnd(this)) backdrop.setParallax(-(cx / w - 0.5f) * Ui.dpf(24));
     }
 
     // ---- attention: soft while you browse, sharp when you rest, a title card when you leave ----
@@ -6632,7 +6538,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             handler.postDelayed(rack, RACK_MS);
             // a song playing: the photograph and the song's quiet bar come sooner, as a screensaver
             // of Aura's own (the full-screen player no longer takes over by itself)
-            handler.postDelayed(goPhoto, listening != null ? MUSIC_PHOTO_MS : PHOTO_MS);
+            if (Prefs.saverEnabled(this)) handler.postDelayed(goPhoto, listening != null ? MUSIC_PHOTO_MS : PHOTO_MS);
         }
         syncTvosAerial();
     }
@@ -6648,6 +6554,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     private void photoMusic(boolean on) {
         if (!on) {
+            story.setNewsAllowed(true);
             MusicStrip m = photoMusic;
             photoMusic = null;
             if (m != null) m.stop();
@@ -6658,11 +6565,14 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 // a video stopped mid-change never says it's gone: what it covered comes back regardless
                 underVideo(false);
                 syncTvosAerial();
+                // the music ended on its own: the clock and the caption it covered come back
+                if (photo && resumed && !quietScreen) story.reveal(0);
             }
             return;
         }
         MediaWatch.Playing p = listening != null ? listening : MediaWatch.now(this);
         if (photoMusic != null || scene != null || p == null || p.controller == null || !p.playing) return;
+        story.setNewsAllowed(false);
         // the video's safe connection to Apple's server needs Android 7's network rules
         if (Prefs.on(this, Prefs.SCENES) && Build.VERSION.SDK_INT >= 24) {
             startScene(p.controller);
@@ -6680,12 +6590,21 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             m.start(p.controller, () -> {
                 root.removeView(m);
                 if (photoMusic == m) photoMusic = null;
+                newsAfterMusic();
             });
         } catch (RuntimeException e) {
             // the player went as it was asked for
             root.removeView(m);
             photoMusic = null;
+            newsAfterMusic();
         }
+    }
+
+    private void newsAfterMusic() {
+        // the next song began while the last one's bar was fading
+        if (photoMusic != null || scene != null) return;
+        story.setNewsAllowed(true);
+        if (photo) story.startNews();
     }
 
     private void startScene(android.media.session.MediaController c) {
@@ -6697,6 +6616,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             scene = null;
             underVideo(false);
             // the music's player went (its app closed): the photograph's own clock and story come back
+            story.setNewsAllowed(true);
             if (photo) story.reveal(0);
             syncTvosAerial();
         });
@@ -6723,6 +6643,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             scene = null;
             if (sc != null) sc.stop();
             underVideo(false);
+            story.setNewsAllowed(true);
             if (photo) story.reveal(0);
             if (resumed) backdrop.start();
         }
@@ -6744,16 +6665,17 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         return welcome != null || saverPreview != null || settings != null && settings.isOpen() || folderPanel != null && folderPanel.isOpen()
                 || switcher != null && switcher.isOpen() || nowPlaying != null && nowPlaying.isOpen()
                 || menu != null && menu.isOpen() || ask != null && ask.isOpen() || findPanel != null && findPanel.isOpen()
-                || weatherSheet != null && weatherSheet.isOpen() || who != null && who.isOpen() || allApps != null && allApps.isOpen()
-                || speedSheet != null && speedSheet.isOpen() || watchOpen() || news != null;
+                || weatherSheet != null && weatherSheet.isOpen() || newsSheet != null && newsSheet.isOpen() || gallery != null && gallery.isOpen() || who != null && who.isOpen() || allApps != null && allApps.isOpen()
+                || speedSheet != null && speedSheet.isOpen() || watchOpen();
     }
 
     private void setRacked(boolean on) {
         racked = on;
         // light mode: nothing turns over on a home left alone (the card in focus holds anyway)
-        if (Perf.light(this)) stack.hold(on || !dashboard || getCurrentFocus() == fyW);
-        backdrop.setDefocus(on ? 0f : homeDefocus(), on ? 2600 : 520);
-        bloom.setStrength(on ? 0.35f * glow() : glow(), on ? 2600 : 520);
+        syncStackHold();
+        long ms = Ui.reduceMotion ? 0 : Ui.light || Perf.lowEnd(this) ? 160 : on ? 2600 : 520;
+        backdrop.setDefocus(on ? 0f : homeDefocus(), ms);
+        bloom.setStrength(on ? 0.35f * glow() : glow(), ms);
     }
 
     /** After dark the coloured light is softer, so the room isn't lit up by the menu. */
@@ -6770,6 +6692,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     };
 
     private void setPhoto(boolean on) {
+        setPhoto(on, false);
+    }
+
+    private void setPhoto(boolean on, boolean automatic) {
         if (photo == on) return;
         photoHintShown = false;
         photoConfirmHeld = false;
@@ -6778,16 +6704,18 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         stack.hold(on || getCurrentFocus() == fyW); // nothing changes behind the title card
         photo = on;
         updateDockHint();
-        backdrop.setPhotoMode(on);
+        backdrop.setPhotoMode(on, automatic);
+        boolean quick = Ui.light || Ui.reduceMotion || Perf.lowEnd(this);
         if (on) {
             stopPreview();
             racked = true;
-            backdrop.setDefocus(0f, 2000);
-            bloom.setStrength(0f, 2000);
+            backdrop.setDefocus(0f, quick ? 160 : 2000);
+            bloom.setStrength(0f, quick ? 160 : 2000);
             story.setClockAllowed(Prefs.on(this, Prefs.SAVER_CLOCK));
             story.tick(Calendar.getInstance());
-            story.reveal(900);
+            // the news isn't begun just to be put away for a song
             photoMusic(true);
+            if (scene == null) story.reveal(900);
             // nothing playing: a quiet moment to compile a new version of Aura, for TVs that never start its screensaver
             MediaWatch.Playing p = MediaWatch.now(this);
             if (p == null || !p.playing) Warm.self(this);
@@ -6799,9 +6727,12 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             bloom.setStrength(glow(), 520);
             story.hide(300);
             home.setVisibility(View.VISIBLE);
+            if (tickMissed && resumed && saverPreview == null && !quietScreen) tick();
             if (!ccOpen && !overlayOpen()) returnToContent();
         }
-        home.animate().alpha(on ? 0f : 1f).translationY(on && dock ? Ui.dpf(140) : 0f).setDuration(on ? (dock ? 680 : 1600) : 420).setStartDelay(0).setInterpolator(dock ? Ui.EMPHASIZED : Ui.SOFT)
+        home.animate().alpha(on ? 0f : 1f).translationY(on && dock && !Ui.reduceMotion ? Ui.dpf(140) : 0f)
+                .setDuration(Ui.reduceMotion ? 0 : quick ? 160 : on ? (dock ? 680 : 1600) : 420)
+                .setStartDelay(0).setInterpolator(dock ? Ui.EMPHASIZED : Ui.SOFT)
                 .withEndAction(on ? () -> {
                     if (photo) home.setVisibility(View.INVISIBLE);
                 } : null).start();
@@ -6957,6 +6888,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     public boolean dispatchKeyEvent(KeyEvent e) {
         keyAt = SystemClock.uptimeMillis();
         lastKeyAt = keyAt;
+        HomeKeys.seen(e.getKeyCode());
         backdrop.keyed(keyAt);
         if (e.getAction() == KeyEvent.ACTION_DOWN && Pad.isArrow(e.getKeyCode())) {
             Trouble.arrow(keyAt);
@@ -7064,6 +6996,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         }
         if (menu.isOpen() && findPanel.isOpen()) {
             if (down && (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_MENU)) {
+                if (menu.back()) return swallow(code);
                 menu.hide();
                 if (menuBack != null && menuBack.isShown()) menuBack.requestFocus();
                 return swallow(code);
@@ -7197,6 +7130,29 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             if (first || Pad.isArrow(code)) who.key(code);
             return swallow(code);
         }
+        if (gallery != null && gallery.isOpen()) {
+            if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_MENU) {
+                if (first) closeGallery();
+                return swallow(code);
+            }
+            if (Pad.isArrow(code)) {
+                // a held key goes along the widgets, but a size is one press
+                if (first || code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) gallery.arrow(code);
+                return true;
+            }
+            return super.dispatchKeyEvent(e);
+        }
+        if (newsSheet.isOpen()) {
+            if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_MENU) {
+                if (first) newsSheet.back();
+                return swallow(code);
+            }
+            if (Pad.isArrow(code)) {
+                newsSheet.arrow(code);
+                return true;
+            }
+            return super.dispatchKeyEvent(e);
+        }
         if (weatherSheet.isOpen()) {
             // Back or Menu always dismisses; OK triggers "Turn on weather" when Weather is off, else dismisses.
             if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_MENU) {
@@ -7220,8 +7176,9 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 return swallow(code);
             }
             if (Pad.isArrow(code) || Pad.isConfirm(code)) {
-                // a held OK doesn't open the same app twice
-                if (Pad.isArrow(code) || first) switcher.key(code);
+                // Only browsing repeats. Holding Up must never remove the next app as well.
+                boolean browse = code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT;
+                if (browse ? arrowDue(code, e) : first) switcher.key(code);
                 return swallow(code);
             }
             return super.dispatchKeyEvent(e);
@@ -7229,6 +7186,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (menu.isOpen() && folderPanel.isOpen()) {
             // a menu over an open folder: Back closes the menu, and the folder's tile keeps focus
             if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_MENU) {
+                if (down && menu.back()) return swallow(code);
                 menu.hide();
                 return swallow(code);
             }
@@ -7245,15 +7203,6 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             return super.dispatchKeyEvent(e);
         }
         // Watch: its genres and posters have the arrows and OK; Back closes an open title first, then (or Menu) goes home
-        // What's new: its two buttons have the arrows and OK; Back (or Menu) puts it away for good
-        if (news != null) {
-            if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_SETTINGS
-                    || code == KeyEvent.KEYCODE_INFO) {
-                closeNews();
-                return swallow(code);
-            }
-            return super.dispatchKeyEvent(e);
-        }
         if (watchOpen()) {
             if (code == KeyEvent.KEYCODE_BACK && watch.back()) return swallow(code);
             if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_SETTINGS
@@ -7280,7 +7229,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (first && code == KeyEvent.KEYCODE_ALL_APPS && !Profiles.kids(this)) {
             if (ccOpen) closeCc(false);
             if (settings.isOpen()) closeSettings();
-            if (editing) stopEdit();
+            if (editing) cancelEdit();
             if (batchMode) endHomeBatch();
             openAllApps();
             return swallow(code);
@@ -7292,11 +7241,12 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             return swallow(code);
         }
         // Menu over Settings closes Settings, rather than stacking Control Center on top of it
-        if (first && settings.isOpen() && (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_SETTINGS || code == KeyEvent.KEYCODE_INFO)) {
+        if (first && settings.isOpen() && (HomeKeys.isMenuKey(code) || code == KeyEvent.KEYCODE_SETTINGS || code == KeyEvent.KEYCODE_INFO)) {
             if (!settings.back()) closeSettings();
             return swallow(code);
         }
-        if (first && (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_SETTINGS || code == KeyEvent.KEYCODE_INFO
+        if (ccOpen && HomeKeys.isMenuKey(code) && (!first || cc.expandQuickControls())) return swallow(code);
+        if (first && (HomeKeys.isMenuKey(code) || code == KeyEvent.KEYCODE_SETTINGS || code == KeyEvent.KEYCODE_INFO
                 || code == KeyEvent.KEYCODE_NOTIFICATION || code == KeyEvent.KEYCODE_TV_INPUT || e.getScanCode() == 0xc006b)) {
             if (Profiles.kids(this) && !Profiles.hasPin(this)) return swallow(code);
             boolean inputs = code == KeyEvent.KEYCODE_TV_INPUT || e.getScanCode() == 0xc006b;
@@ -7310,15 +7260,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             openWho();
             return swallow(code);
         }
-        if (first && code == KeyEvent.KEYCODE_ALL_APPS && !Profiles.kids(this)) {
-            if (ccOpen) closeCc(false);
-            if (settings.isOpen()) closeSettings();
-            if (editing) stopEdit();
-            openAllApps();
-            return swallow(code);
-        }
         if (editing) return editKey(code, e);
-        if (ccOpen) return cc.handleKey(code, getCurrentFocus()) ? swallow(code) : super.dispatchKeyEvent(e);
+        if (ccOpen) return cc.handleKey(code, getCurrentFocus(), !first) ? swallow(code) : super.dispatchKeyEvent(e);
         // the settings list focuses and scrolls itself
         if (settings.isOpen()) return super.dispatchKeyEvent(e);
         if (batchMode) {
@@ -7385,10 +7328,9 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (first && (code == KeyEvent.KEYCODE_CHANNEL_UP || code == KeyEvent.KEYCODE_CHANNEL_DOWN
                 || code == KeyEvent.KEYCODE_PAGE_UP || code == KeyEvent.KEYCODE_PAGE_DOWN) && !cells.isEmpty() && !folderPanel.isOpen()) {
             boolean back = code == KeyEvent.KEYCODE_CHANNEL_UP || code == KeyEvent.KEYCODE_PAGE_UP;
-            if (rows && gridAt < rowIdx.length && !rowInfo.isEmpty()) {
-                // on category rows, a row at a time (each is a category), at the same place on screen
-                int r = rowIdx[gridAt], to = Math.max(0, Math.min(rowInfo.size() - 1, r + (back ? -1 : 1)));
-                focusGrid(rowTarget(to, colIdx[gridAt] - rowInfo.get(r).first));
+            if (mixed != null) {
+                int row = Math.max(0, Math.min(mixed.rows() - 1, rowOf(gridAt) + (back ? -2 : 2)));
+                focusGrid(mixed.inRow(row, mixed.lane(gridAt)));
                 return swallow(code);
             }
             int step = paged ? perPage() : COLS * 2;
@@ -7422,27 +7364,33 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     /** Every arrow is routed by hand: rows, columns and zones move exactly where you expect, held or tapped. */
     private boolean homeKey(int code, KeyEvent e) {
         if (!Pad.isArrow(code)) return false;
-        long now = SystemClock.uptimeMillis();
+        if (!arrowDue(code, e)) return true;
+        held = e.getRepeatCount() > 0;
+        View before = getWindow().getCurrentFocus();
+        route(code);
+        // the TV's own tick, once for each move focus really made
+        if (getWindow().getCurrentFocus() != before) navTick(code);
+        return true;
+    }
+
+    /** Pace repeats without queuing a move that could land after the user lets go. */
+    private boolean arrowDue(int code, KeyEvent e) {
+        long now = keyAt;
         if (e.getRepeatCount() > 0) {
             // a held key repeats ~20 times a second: it steps on Ui.holdStep's ladder instead, quicker
             // the longer it's held sideways, and the repeats between go, so focus stops where it's let go
             boolean vertical = code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN;
             long step = Ui.holdStep(now - e.getDownTime(), vertical), gap = now - lastRepeat;
             lastRepeat = now;
-            if (now - lastStep < step) return true;
+            if (now - lastStep < step) return false;
             // on the ladder's beat whatever the remote's repeat rate: a step that came late is made up once
             lastStep = now - lastStep < 2 * step ? lastStep + step : now;
             holdLead = 0.5f + ROW_TRAIL_MS / Math.max(step, gap);
-            held = true;
         } else {
             // a press of its own is never held back: each one is a step, however quickly they come
             lastStep = now;
             lastRepeat = now;
         }
-        View before = getWindow().getCurrentFocus();
-        route(code);
-        // the TV's own tick, once for each move focus really made
-        if (getWindow().getCurrentFocus() != before) navTick(code);
         return true;
     }
 
@@ -7463,7 +7411,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private void route(int code) {
         View f = getCurrentFocus();
         if (zone == SIDE && side.indexOf(f) < 0 || zone == WIDGETS && widgets.indexOf(f) < 0
-                || zone == SHELF && shelf.cards.indexOf(f) < 0 || zone == TOP && !tops.contains(f) && f != miniPill
+                || zone == SHELF && shelf.cards.indexOf(f) < 0 || zone == TOP && !tops.contains(f)
                 || zone == TABS && homeTabs.focused() < 0) zone = contentZone;
         switch (zone) {
             case TABS: {
@@ -7478,7 +7426,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                     // a tab picked a moment ago: its apps come in now, focus on them where it came up from
                     homeTabs.pickNow();
                     if (cells.isEmpty()) landEmpty();
-                    else focusGrid(Math.min(Math.max(0, lastCol), cells.size() - 1));
+                    else focusGrid(firstRow(lastCol));
                 } else if (code == KeyEvent.KEYCODE_DPAD_UP && !held) {
                     // the app's cards kept above the categories, onto the one nearest above; else the widgets
                     if (shelfOfFocusedApp()) shelf.cards.get(Math.min(shelf.cards.size() - 1, Math.max(0, lastCol) * shelf.cards.size() / COLS)).requestFocus();
@@ -7493,15 +7441,9 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                     else if (!widgets.isEmpty()) focusWidget(widgets.size() - 1);
                     else returnToContent();
                 } else if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                    if (f == miniPill) {
-                        if (code == KeyEvent.KEYCODE_DPAD_RIGHT && dock && !tops.isEmpty()) tops.get(0).requestFocus();
-                        else if (code == KeyEvent.KEYCODE_DPAD_LEFT && !held && !scrollingV()) enterSide();
-                    } else {
-                        int at = tops.indexOf(f) + (code == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1);
-                        if (at >= 0 && at < tops.size()) tops.get(at).requestFocus();
-                        else if (at < 0 && miniPill != null && miniPill.getVisibility() == View.VISIBLE && miniPill.isFocusable()) miniPill.requestFocus();
-                        else if (at < 0 && !held && !scrollingV()) enterSide();
-                    }
+                    int at = tops.indexOf(f) + (code == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1);
+                    if (at >= 0 && at < tops.size()) tops.get(at).requestFocus();
+                    else if (at < 0 && !held && !scrollingV()) enterSide();
                 } else if (code == KeyEvent.KEYCODE_DPAD_UP && !held) {
                     setPhoto(true);
                 }
@@ -7540,12 +7482,11 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                         homeTabs.tab(Math.max(0, homeTabIds.indexOf(homeTab))).requestFocus();
                     } else if (!cells.isEmpty()) {
                         int slot = colForWidget(widgetAt);
-                        focusGrid(rows && !rowInfo.isEmpty() ? rowTarget(0, slot) : Math.min(cells.size() - 1, slot));
+                        focusGrid(firstRow(slot));
                     }
                 } else if (code == KeyEvent.KEYCODE_DPAD_UP && !held) {
                     if (widgets.get(widgetAt) == fyW && stack.hasMultiple()) stack.flip();
                     else if (dock) topCc.requestFocus();
-                    else if (miniPill != null && miniPill.getVisibility() == View.VISIBLE && miniPill.isFocusable()) miniPill.requestFocus();
                 }
                 return;
             default: {
@@ -7553,11 +7494,16 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                     landEmpty();
                     return;
                 }
-                if (rows && gridAt < rowIdx.length) {
-                    rowsKey(code);
+                int col = mixed == null ? gridAt % COLS : mixed.lane(gridAt);
+                int row = rowOf(gridAt), page = pageOf(gridAt), n = cells.size();
+                if (mixed != null && !(row == 0 && code == KeyEvent.KEYCODE_DPAD_UP)) {
+                    int next = adjacent(code);
+                    if (next >= 0) focusGrid(next);
+                    else if (code == KeyEvent.KEYCODE_DPAD_LEFT && !held && !scrollingV()) enterSide();
+                    else if (code == KeyEvent.KEYCODE_DPAD_DOWN) downPastEnd();
+                    else if (!held) bounce(false);
                     return;
                 }
-                int col = gridAt % COLS, row = rowOf(gridAt), page = pageOf(gridAt), n = cells.size();
                 switch (code) {
                     case KeyEvent.KEYCODE_DPAD_LEFT:
                         if (col > 0) focusGrid(gridAt - 1);
@@ -7592,8 +7538,6 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                         } else if (!held && dock) {
                             // nothing above the dock but the photograph: up to Control Center, top right
                             topCc.requestFocus();
-                        } else if (!held && miniPill != null && miniPill.getVisibility() == View.VISIBLE && miniPill.isFocusable()) {
-                            miniPill.requestFocus();
                         } else if (!held) {
                             setPhoto(true);
                         }
@@ -7617,30 +7561,44 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         }
     }
 
-    /**
-     * A held key was released: its row, aimed ahead to keep pace, coasts on to the next whole column
-     * (never back) with the tile still in view, and the tile you landed on catches the light.
-     */
+    /** A held key was released: the tile you landed on catches the light. */
     private void settle() {
         held = false;
-        if (rows && zone == GRID && gridAt < rowIdx.length && rowIdx[gridAt] < rowInfo.size()) {
-            RowInfo r = rowInfo.get(rowIdx[gridAt]);
-            if (r.glide != null && r.glide.moving()) {
-                float x = r.glide.value(), aim = r.glide.target();
-                int col = colIdx[gridAt], first = r.first;
-                if (aim > first && x > first) first = (int) Math.ceil(x - 0.01f);
-                else if (aim < first && x < first) first = (int) Math.floor(x + 0.01f);
-                r.first = Math.max(Math.max(0, col - COLS + 1), Math.min(Math.min(col, Math.max(0, r.count - COLS)), first));
-                slideRow(r, r.first);
-                windowMoved();
-            }
-        }
         View f = getCurrentFocus();
         if (f instanceof Card) ((Card) f).glint();
         if (f != null) onFocusMoved(f);
     }
 
+    private int adjacent(int code) {
+        switch (code) {
+            case KeyEvent.KEYCODE_DPAD_LEFT: return mixed.horizontal(gridAt, -1);
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return mixed.horizontal(gridAt, 1);
+            case KeyEvent.KEYCODE_DPAD_UP: return mixed.vertical(gridAt, -1);
+            case KeyEvent.KEYCODE_DPAD_DOWN: return mixed.vertical(gridAt, 1);
+            default: return -1;
+        }
+    }
+
     private boolean editKey(int code, KeyEvent e) {
+        if (Pad.isArrow(code)) {
+            if (!arrowDue(code, e)) return swallow(code);
+            held = e.getRepeatCount() > 0;
+        }
+        if (swapFrom != null) {
+            swapKey(code, e);
+            return swallow(code);
+        }
+        if (mixed != null && code >= KeyEvent.KEYCODE_DPAD_UP && code <= KeyEvent.KEYCODE_DPAD_RIGHT) {
+            int to = adjacent(code);
+            if (to < 0 && (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN))
+                return swallow(code);
+            int step = code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_UP ? -1 : 1;
+            // A tall neighbor can start on the preceding row. In edit mode keep the
+            // direction of the intended change in reading order, including at row ends.
+            if (to < 0 || (to - gridAt) * step <= 0) to = gridAt + step;
+            moveEditing(Math.max(fixedTiles(), to) - gridAt);
+            return swallow(code);
+        }
         switch (code) {
             case KeyEvent.KEYCODE_DPAD_LEFT:
                 moveEditing(-1);
@@ -7649,13 +7607,15 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 moveEditing(1);
                 return swallow(code);
             case KeyEvent.KEYCODE_DPAD_UP:
-                // on category rows an app moves along its row; Hold OK, Add to puts it in another
-                if (!rows && (!paged || rowOf(gridAt) > 0)) moveEditing(-COLS);
+                if (gridAt >= COLS) moveEditing(Math.max(fixedTiles(), gridAt - COLS) - gridAt);
                 return swallow(code);
             case KeyEvent.KEYCODE_DPAD_DOWN:
-                if (!rows && (!paged || rowOf(gridAt) == 0)) moveEditing(COLS);
+                if (gridAt / COLS < (cells.size() - 1) / COLS)
+                    moveEditing(Math.min(COLS, cells.size() - 1 - gridAt));
                 return swallow(code);
             case KeyEvent.KEYCODE_BACK:
+                if (e.getRepeatCount() == 0) backFromEdit();
+                return swallow(code);
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
             case KeyEvent.KEYCODE_NUMPAD_ENTER:
@@ -7712,7 +7672,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             handler.postDelayed(speedCheck, wait);
             return;
         }
-        if (!speedWatch || Ui.light || Trouble.slowBursts() < 3 || !started || overlayOpen() || ccOpen) return;
+        if (!speedWatch || Ui.light || Trouble.slowBursts() < 3 || !started || overlayOpen() || ccOpen || editing || batchMode) return;
         speedWatch = false;
         Prefs.device(this).edit().putLong(SPEED_ASKED, System.currentTimeMillis()).apply();
         speedSheet().offer(() -> {
@@ -7754,13 +7714,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
      */
     private void shelfFor(int i) {
         handler.removeCallbacks(shelfLoad);
-        // the music has the space above the apps to itself
-        if (listening != null) {
-            hideShelf();
-            return;
-        }
         Cell c = cells.get(i);
-        boolean top = rowOf(i) == 0 && !c.tag.startsWith("input:") && Prefs.on(this, Prefs.TOP_SHELF) && !editing;
+        boolean top = rowOf(i) == 0 && !compactHeader && HomeArrangement.widget(c.tag) < 0 && !c.tag.startsWith("input:") && Prefs.on(this, Prefs.TOP_SHELF) && !editing;
         if (!top) {
             hideShelf();
             return;
@@ -7832,7 +7787,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                     }
                     Intent go = TopShelf.launchFor(it, it.pkg != null ? find(it.pkg) : a);
                     int sIdx = Math.max(0, Math.min(shelf.cards.size() - 1, shelfAt));
-                    if (go != null) launch(go, shelf.cards.isEmpty() ? cells.get(gridAt).card : shelf.cards.get(sIdx), it.title);
+                    if (go != null) launch(go, shelf.cards.isEmpty() ? cells.get(gridAt).card : shelf.cards.get(sIdx), it.title,
+                            null, it.pkg != null ? it.pkg : pkg);
                 }, ofWatch ? null : this::openShelfMenu);
                 if (dashboard) {
                     for (Widget w : widgets) {
@@ -7914,9 +7870,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         for (View v : behindCc()) v.setVisibility(View.VISIBLE);
         home.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         syncStackHold();
-        if (listening != null && listenW.isShown()) listenW.requestFocus();
+        if (inlineWidgets[2] != null) focusTag(HomeArrangement.TAG[2]);
         else if (dashboard && tdW.isShown()) tdW.requestFocus();
-        else if (dashboard && hubW.isShown()) hubW.requestFocus();
         else focusGrid(gridAt);
         refreshWidgets(false);
         wake();
@@ -7947,7 +7902,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (settings.isOpen()) closeSettings();
         // recent apps covers the whole screen: nothing stays open beneath it to come back to
         closeOverlays();
-        if (editing) stopEdit();
+        if (editing) cancelEdit();
         stopPreview();
         switcherOver = over;
         // the app just left always goes first: the one opened over, else the last one the Home
@@ -7987,10 +7942,23 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (!switcher.isOpen() && !switcher.isLaunching()) Previews.dropFresh();
     };
 
-    private final Runnable healKeys = () -> HomeKeys.heal(getApplicationContext());
+    private final Runnable healKeys = new Runnable() {
+        @Override
+        public void run() {
+            Context app = getApplicationContext();
+            if (HomeKeys.live) return;
+            long wait = HomeKeys.healWaitMs();
+            if (wait > 0) {
+                handler.removeCallbacks(this);
+                handler.postDelayed(this, wait + 250);
+            } else {
+                HomeKeys.heal(app);
+            }
+        }
+    };
 
     private final Runnable warmRecentsSoon = () -> {
-        if (!apps.isEmpty()) warmRecents(false);
+        if (resumed && !apps.isEmpty()) warmRecents(false);
     };
 
     /** The switcher's list, newest first, read off the main thread and kept for an instant open. */
@@ -7999,61 +7967,68 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private long recentAt, awayAt;
     /** Home twice came while the list was being read: the switcher opens as soon as it's in. */
     private boolean openWhenWarm;
-    private int warming;
-    /** Packages closed from Switcher (pkg -> uptimeMs) so in-flight warmRecents reads never resurrect them. */
-    private final Map<String, Long> closedAt = new HashMap<>();
+    private volatile int recentGeneration;
+    private boolean warming;
+
+    private void cancelRecents() {
+        handler.removeCallbacks(warmRecentsSoon);
+        recentGeneration++;
+        warming = openWhenWarm = false;
+    }
 
     private void warmRecents(boolean thenOpen) {
-        if (thenOpen) openWhenWarm = true;
+        if (isDestroyed() || recentWorker.isShutdown()) return;
+        handler.removeCallbacks(warmRecentsSoon);
+        openWhenWarm |= thenOpen;
+        // Double Home can join a pending read. A pause, close, trim or profile change
+        // invalidates the whole result, including any bitmaps still being decoded.
+        if (warming) return;
+        warming = true;
+        final int gen = ++recentGeneration;
         final Context app = getApplicationContext();
-        final Set<String> launchable = new HashSet<>();
-        // a kids' profile doesn't see (or open) what it hides, here either
-        for (AppRepo.App a : apps) if (watchable(a.pkg) && HomeKeys.allowed(this, a.pkg)) launchable.add(a.pkg);
+        final String profile = Profiles.current(app);
         final long readAt = SystemClock.uptimeMillis();
-        warming++;
-        recentWorker.execute(() -> {
-            final java.util.LinkedHashMap<String, Long> recent = Habits.recentList(app, launchable, 8);
-            final Map<String, Tiles.Painter> f = new java.util.HashMap<>();
-            final Map<String, Long> stamps = new java.util.HashMap<>();
+        final Set<String> launchable = new HashSet<>();
+        for (AppRepo.App a : apps) if (watchable(a.pkg) && HomeKeys.allowed(this, a.pkg)) launchable.add(a.pkg);
+        final Map<String, Tiles.Painter> previous = keptFaces;
+        final Map<String, Long> previousStamps = keptStamps;
+        // Queue behind launch/close notes, without letting image work block the writer.
+        Habits.NOTES.execute(() -> recentWorker.execute(() -> {
+            if (gen != recentGeneration) return;
+            final java.util.LinkedHashMap<String, Long> recent = new java.util.LinkedHashMap<>();
+            final Map<String, Tiles.Painter> f = new HashMap<>();
+            final Map<String, Long> stamps = new HashMap<>();
             // Fast local-only face lookup: never block Switcher opening on Continue.all()'s 12 s network timeout.
             final List<String> missingRemote = new ArrayList<>();
-            faces(app, recent.keySet(), f, stamps, keptFaces, keptStamps, missingRemote);
+            try {
+                recent.putAll(Habits.recentList(app, launchable, 8));
+                if (gen != recentGeneration) return;
+                faces(app, recent.keySet(), f, stamps, previous, previousStamps, missingRemote, gen);
+            } catch (RuntimeException e) {
+                Trouble.caught("recent apps", e);
+            }
             runOnUiThread(() -> {
-                warming--;
-                if (isDestroyed()) return;
-                // Filter out packages killed after this background read started so they never reappear in recentCache.
-                if (!closedAt.isEmpty()) {
-                    java.util.Iterator<Map.Entry<String, Long>> it = closedAt.entrySet().iterator();
-                    while (it.hasNext()) {
-                        Map.Entry<String, Long> e = it.next();
-                        if (e.getValue() >= readAt) {
-                            recent.remove(e.getKey());
-                            f.remove(e.getKey());
-                            stamps.remove(e.getKey());
-                            missingRemote.remove(e.getKey());
-                        } else if (readAt - e.getValue() > 30_000L) {
-                            it.remove();
-                        }
-                    }
-                }
-                recentAt = Math.max(recentAt, readAt);
+                if (gen != recentGeneration || isDestroyed()) return;
+                warming = false;
+                boolean requested = openWhenWarm;
+                openWhenWarm = false;
+                if (!profile.equals(Profiles.current(app))) return;
+                recentAt = readAt;
                 recentCache = withNewest(recent, newest(switcherOver, recent));
                 faces = f;
                 keptFaces = Collections.unmodifiableMap(new HashMap<>(f));
-                keptStamps = Collections.unmodifiableMap(new HashMap<>(stamps));
-                switcher.prepare(recentCache, stamps);
-                // Open Switcher immediately once the fast local list is ready.
-                if (openWhenWarm && (thenOpen || warming == 0)) {
-                    openWhenWarm = false;
-                    if (!overlayOpen() && !ccOpen && (resumed || switcherOver != null)) showSwitcher(recentCache);
+                keptStamps = Collections.unmodifiableMap(stamps);
+                if (resumed || requested) switcher.prepare(recentCache, stamps);
+                if (requested && !overlayOpen() && !ccOpen && (resumed || switcherOver != null)) {
+                    showSwitcher(recentCache);
                 }
-                if (!missingRemote.isEmpty()) enrichRecentFaces(app, missingRemote, readAt);
+                if (!missingRemote.isEmpty()) enrichRecentFaces(app, missingRemote, profile, gen);
             });
-        });
+        }));
     }
 
     /** Off recentWorker: fetches remote Watch Next / MediaWatch art for cards lacking local screenshots and repaints them live. */
-    private void enrichRecentFaces(Context app, List<String> pkgs, long readAt) {
+    private void enrichRecentFaces(Context app, List<String> pkgs, String profile, int gen) {
         worker.execute(() -> {
             final Map<String, Tiles.Painter> extra = new java.util.HashMap<>();
             final Map<String, Long> extraStamps = new java.util.HashMap<>();
@@ -8077,14 +8052,14 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             }
             if (extra.isEmpty()) return;
             runOnUiThread(() -> {
-                if (isDestroyed()) return;
+                if (isDestroyed() || !profile.equals(Profiles.current(app))) return;
+                // let go of since (an app opened, memory short): only a deck on show still wants them
+                if (gen != recentGeneration && !switcher.isOpen()) return;
                 Map<String, Tiles.Painter> mergedFaces = new HashMap<>(keptFaces);
                 Map<String, Long> mergedStamps = new HashMap<>(keptStamps);
                 boolean updated = false;
                 for (Map.Entry<String, Tiles.Painter> e : extra.entrySet()) {
                     String pkg = e.getKey();
-                    Long killed = closedAt.get(pkg);
-                    if (killed != null && killed >= readAt) continue;
                     if (recentCache == null || !recentCache.containsKey(pkg)) continue;
                     // Never overwrite a real screenshot (positive stamp) with slower fallback artwork.
                     Long curStamp = mergedStamps.get(pkg);
@@ -8113,14 +8088,15 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private volatile Map<String, Long> keptStamps = Collections.emptyMap();
 
     /** Off the main thread (local/in-memory only): faces for {@code pkgs}; any needing network go into {@code missingRemote}. */
-    private static void faces(Context c, Set<String> pkgs, Map<String, Tiles.Painter> out, Map<String, Long> stamps,
-                              Map<String, Tiles.Painter> kept, Map<String, Long> keptStamp, List<String> missingRemote) {
+    private void faces(Context c, Set<String> pkgs, Map<String, Tiles.Painter> out, Map<String, Long> stamps,
+                       Map<String, Tiles.Painter> kept, Map<String, Long> keptStamp, List<String> missingRemote, int gen) {
         boolean shots = Previews.on(c);
         // pictures are 640x360; the card paints at 0.6 of its size, which is about that
         int w = 640, h = 360;
         List<Continue.Item> cachedWatch = null;
         boolean checkedCache = false;
         for (String pkg : pkgs) {
+            if (gen != recentGeneration) return;
             long when = shots ? Previews.stamp(c, pkg) : 0;
             if (when > 0 && Long.valueOf(when).equals(keptStamp.get(pkg)) && kept.get(pkg) != null) {
                 out.put(pkg, kept.get(pkg));
@@ -8163,7 +8139,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             }
         }
         // pictures of apps no longer in the list (or uninstalled) go
-        if (shots) Previews.prune(c, pkgs);
+        if (shots && gen == recentGeneration) Previews.prune(c, pkgs);
     }
 
     private void showSwitcher(Map<String, Long> recent) {
@@ -8271,7 +8247,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 }
             }
             Intent go = TopShelf.launchFor(it, a);
-            if (go != null) launch(go, card, it.title);
+            if (go != null) launch(go, card, it.title, null, it.pkg != null ? it.pkg : (a != null ? a.pkg : null));
         }));
         if (it.nowPlaying) {
             items.add(new AppMenu.Item(R.drawable.ic_moon, getString(R.string.screen_off_keep_sound), () -> {
@@ -8281,7 +8257,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             if (Power.canSleep(this)) {
                 items.add(new AppMenu.Item(R.drawable.ic_moon, sleepMenuLabel(), () -> {
                     closeMenu(card);
-                    cc.cycleSleep();
+                    controlCenter().cycleSleep();
                 }));
             }
         } else if (it.title != null && !it.title.isEmpty()) {
@@ -8302,6 +8278,222 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
         menuBack = card;
         menu.show(card, it.title != null ? it.title : "", itemNote(it), items);
+    }
+
+    /** The sizes this tile can take. */
+    private static int[] spansFor(Cell cell) {
+        int wid = HomeArrangement.widget(cell.tag), n = 0;
+        int[] out = new int[3];
+        for (int span : new int[]{HomeGrid.SMALL, HomeGrid.WIDE, HomeGrid.LARGE}) {
+            if (wid >= 0 && span == HomeGrid.SMALL && !HomeArrangement.allowsSmall(wid)) continue;
+            if (wid >= 0 && span == HomeGrid.LARGE && !HomeArrangement.allowsLarge(wid)) continue;
+            out[n++] = span;
+        }
+        return java.util.Arrays.copyOf(out, n);
+    }
+
+    private void resize(Cell cell, int span) {
+        closeMenu(cell.card);
+        if (!supportsSizes() || Profiles.kids(this) || !cells.contains(cell)) return;
+        if (span == cell.span && !paged) return;
+        HomeArrangement.Undo undo = new HomeArrangement.Undo(prefs, cell.tag,
+                Prefs.TILE_SPAN + cell.tag, Prefs.GRID_PAGES);
+        SharedPreferences.Editor change = prefs.edit();
+        if (HomeArrangement.widget(cell.tag) >= 0) {
+            change.putInt(Prefs.TILE_SPAN + cell.tag, span).putBoolean(Prefs.GRID_PAGES, false);
+        } else if (span == HomeGrid.SMALL) {
+            change.remove(Prefs.TILE_SPAN + cell.tag);
+        } else {
+            change.putInt(Prefs.TILE_SPAN + cell.tag, span).putBoolean(Prefs.GRID_PAGES, false);
+        }
+        change.apply();
+        rememberLayout(undo);
+        populate(false);
+        focusTag(cell.tag);
+    }
+
+    private void tileSizes(Cell cell) {
+        List<AppMenu.Item> choices = new ArrayList<>();
+        for (int span : spansFor(cell)) {
+            int name = span == HomeGrid.SMALL ? R.string.tile_small
+                    : span == HomeGrid.WIDE ? R.string.tile_wide : R.string.tile_large;
+            choices.add(new AppMenu.Item(span == cell.span ? R.drawable.ic_check : R.drawable.ic_widgets,
+                    getString(name), () -> resize(cell, span)));
+        }
+        menu.show(cell.card, getString(R.string.tile_size), paged ? getString(R.string.tile_scroll_note) : null, choices);
+    }
+
+    // ---- the widgets' page ---------------------------------------------------------------------
+
+    private WidgetGallery gallery;
+    /** Where in the grid a widget picked on the page goes: after the tile it was opened from; -1 after the other widgets. */
+    private int galleryAt = -1;
+    private boolean galleryOn;
+    /** Widgets came off Home while the page covered it. */
+    private boolean galleryTook;
+    /** Undoes the widget just put on Home, while it's still being placed and after. */
+    private HomeArrangement.Undo added;
+
+    @Override
+    public boolean canAddWidgets() {
+        return supportsSizes() && !Profiles.kids(this);
+    }
+
+    @Override
+    public void addWidgets() {
+        if (ccOpen) closeCc(false);
+        openGallery(null);
+    }
+
+    private WidgetGallery gallery() {
+        if (gallery != null) return gallery;
+        gallery = new WidgetGallery(this, backdrop, new WidgetGallery.Host() {
+            @Override
+            public boolean onHome(int id) {
+                return HomeArrangement.isDaily(id) ? prefs.contains(HomeArrangement.posKeyOf(id))
+                        : !Prefs.hiddenWidgets(HomeActivity.this).contains(WIDGET_IDS[id]);
+            }
+
+            @Override
+            public Tiles.Painter face(int id, int span) {
+                return HomeArrangement.isDaily(id) ? dailySnapshot(id, span) : inlineSnapshot(id);
+            }
+
+            @Override
+            public void add(int id, int span) {
+                addWidget(id, span);
+            }
+
+            @Override
+            public void remove(int id) {
+                String tag = HomeArrangement.tagOf(id);
+                HomeArrangement.Undo undo = HomeArrangement.undo(prefs, tag, Prefs.WIDGETS_HIDDEN);
+                prefs.edit().remove(HomeArrangement.posKeyOf(id)).apply();
+                if (!HomeArrangement.isDaily(id)) Prefs.hideWidget(HomeActivity.this, WIDGET_IDS[id], true);
+                rememberLayout(undo);
+                galleryTook = true;
+            }
+
+            @Override
+            public void close() {
+                closeGallery();
+            }
+        });
+        root.addView(gallery, root.indexOfChild(newsSheet) + 1, match());
+        return gallery;
+    }
+
+    /** {@code from}: the tile it was asked for at, which the new widget goes beside; null for none. */
+    private void openGallery(String from) {
+        if (Profiles.kids(this) || ccOpen) return;
+        if (!supportsSizes()) {
+            openSettings("widgets");
+            return;
+        }
+        if (editing) cancelEdit();
+        // these stand on Home alone
+        if (categoryTab()) pickHomeTab(0);
+        galleryAt = -1;
+        for (int i = fixedTiles(); from != null && i < cells.size(); i++) if (cells.get(i).tag.equals(from)) galleryAt = i + 1 - fixedTiles();
+        galleryTook = false;
+        handler.removeCallbacks(rack);
+        handler.removeCallbacks(goPhoto);
+        stopPreview();
+        // what the widgets off Home had put off filling in
+        galleryOn = true;
+        catchUp.run();
+        gallery().open();
+        headlines().check();
+        syncTvosAerial();
+        home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        stack.hold(true);
+        handler.postDelayed(() -> {
+            if (gallery.isOpen()) for (View v : behindCc()) v.setVisibility(View.INVISIBLE);
+        }, 300);
+    }
+
+    private void closeGallery() {
+        if (!leaveGallery()) return;
+        if (galleryTook) {
+            layoutWidgets(true);
+            populate(false);
+        }
+        focusGrid(Math.max(0, Math.min(gridAt, cells.size() - 1)));
+        wake();
+        syncBackdrop();
+    }
+
+    private boolean leaveGallery() {
+        if (gallery == null || !gallery.isOpen()) return false;
+        galleryOn = false;
+        gallery.close();
+        for (View v : behindCc()) v.setVisibility(View.VISIBLE);
+        home.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        syncStackHold();
+        turnNews();
+        return true;
+    }
+
+    /** On Home at the size picked, beside the tile it was asked for at, and in hand: the arrows move it, OK leaves it there, Back takes it off again. */
+    private void addWidget(int id, int span) {
+        if (!supportsSizes() || Profiles.kids(this)) return;
+        String tag = HomeArrangement.tagOf(id), pos = HomeArrangement.posKeyOf(id);
+        HomeArrangement.Undo undo = HomeArrangement.undo(prefs, tag, "dock", Prefs.TILE_SPAN + tag, Prefs.GRID_PAGES, Prefs.WIDGETS_HIDDEN);
+        boolean daily = HomeArrangement.isDaily(id);
+        if (!daily) Prefs.hideWidget(this, WIDGET_IDS[id], false);
+        SharedPreferences.Editor edit = prefs.edit();
+        if (span == WidgetGallery.TOP) {
+            edit.remove(pos).apply();
+        } else {
+            int index = galleryAt;
+            if (index < 0) {
+                index = 0;
+                for (int i = fixedTiles(); i < cells.size(); i++) if (HomeArrangement.widget(cells.get(i).tag) >= 0) index = i + 1 - fixedTiles();
+            }
+            // the widgets after it make room, so each stays by the apps it's among
+            for (int other = 0; other < HomeArrangement.TOTAL_WIDGETS; other++) {
+                if (other == id || !prefs.contains(HomeArrangement.posKeyOf(other))) continue;
+                int at = HomeArrangement.position(prefs, other);
+                if (at >= index) edit.putInt(HomeArrangement.posKeyOf(other), at + 1);
+            }
+            edit.putInt(pos, index).putInt(Prefs.TILE_SPAN + tag, span).putBoolean(Prefs.GRID_PAGES, false).apply();
+        }
+        rememberLayout(undo);
+        leaveGallery();
+        if (!daily || galleryTook) layoutWidgets(true);
+        populate(false);
+        if (!daily) refreshWidgets(true);
+        wake();
+        syncBackdrop();
+        String name = getString(daily ? HomeArrangement.DAILY_NAMES[id - HomeArrangement.HEADER_COUNT] : WIDGET_NAMES[id]);
+        if (span == WidgetGallery.TOP) {
+            if (widgets.contains(allWidgets[id])) focusWidget(widgets.indexOf(allWidgets[id]));
+            hud(R.drawable.ic_check, getString(R.string.widget_added_home, name));
+            return;
+        }
+        focusTag(tag);
+        if (gridAt < cells.size() && cells.get(gridAt).tag.equals(tag)) {
+            startEdit(tag);
+            added = undo;
+        }
+        checkNews();
+        if (id == HomeArrangement.DAILY_AUDIO) pollBluetooth();
+    }
+
+    /** Back while a tile is in hand: it goes back where it was; a widget only just added goes altogether. */
+    private void backFromEdit() {
+        HomeArrangement.Undo undo = added;
+        if (undo == null || !undo.valid(prefs)) {
+            cancelEdit();
+            return;
+        }
+        int at = gridAt;
+        cancelEdit();
+        undo.restore();
+        layoutUndo = null;
+        layoutWidgets(true);
+        populate(false);
+        focusGrid(Math.max(0, Math.min(at - 1, cells.size() - 1)));
     }
 
     /** Hold OK on an app: move it, hide it, see its details in Android's settings, or uninstall it. */
@@ -8365,13 +8557,118 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             closeMenu(card);
             startEdit();
         }));
+        // a clean category tab keeps its apps one size: a size picked there would seem to do nothing
+        if (supportsSizes() && !pkg.startsWith("folder:") && !Profiles.kids(this) && !cleanTab()) {
+            AppMenu.Item size = new AppMenu.Item(R.drawable.ic_size, getString(R.string.tile_size), () -> tileSizes(c));
+            items.add(size.shapes(spansFor(c), c.span, span -> {
+                // a paged Home becomes a scrolling one for this, and says so
+                boolean pages = paged;
+                resize(c, span);
+                if (pages && !paged) hud(R.drawable.ic_check, getString(R.string.tile_scroll_note));
+            }));
+        }
+        // these stand on Home alone, so a category tab doesn't offer them
+        if (canAddWidgets() && !categoryTab()) {
+            items.add(new AppMenu.Item(R.drawable.ic_add, getString(R.string.gallery_open), () -> {
+                closeMenu(card);
+                openGallery(pkg);
+            }));
+        }
+        if (supportsSizes() && !Profiles.kids(this)) {
+            if (cells.size() - fixedTiles() > 1) {
+                items.add(new AppMenu.Item(R.drawable.ic_move, getString(R.string.swap_tiles), () -> {
+                    closeMenu(card);
+                    if (cells.contains(c)) startSwap(c);
+                }).later());
+            }
+            addUndo(items, card);
+        }
+        final int inlineId = HomeArrangement.widget(pkg);
+        if (inlineId >= 0) {
+            if (HomeArrangement.isDaily(inlineId)) {
+                if (inlineId == HomeArrangement.DAILY_AUDIO) {
+                    MediaWatch.Playing mp = song();
+                    if (mp != null) {
+                        items.add(new AppMenu.Item(R.drawable.ic_play, getString(R.string.now_playing), () -> {
+                            closeMenu(card);
+                            openNowPlaying();
+                        }));
+                        items.add(new AppMenu.Item(R.drawable.ic_chevron, getString(R.string.quick_next_song), () -> {
+                            closeMenu(card);
+                            try { mp.controller.getTransportControls().skipToNext(); } catch (RuntimeException ignored) { }
+                            handler.postDelayed(() -> refreshDaily(HomeArrangement.DAILY_AUDIO), 300);
+                        }));
+                        items.add(new AppMenu.Item(R.drawable.ic_moon, getString(R.string.screen_off_keep_sound), () -> {
+                            closeMenu(card);
+                            quietScreen();
+                        }));
+                    }
+                    items.add(new AppMenu.Item(R.drawable.ic_bluetooth, getString(R.string.widget_audio_idle), () -> {
+                        closeMenu(card);
+                        openBluetooth();
+                    }));
+                }
+                if (inlineId == HomeArrangement.DAILY_NEWS) {
+                    if (headlines().stories().size() > 1) {
+                        items.add(new AppMenu.Item(R.drawable.ic_chevron, getString(R.string.news_next), () -> {
+                            closeMenu(card);
+                            headlines().move(1);
+                        }));
+                    }
+                    items.add(new AppMenu.Item(R.drawable.ic_place, getString(R.string.news_region), () -> {
+                        closeMenu(card);
+                        openSettings("news");
+                    }));
+                }
+                items.add(new AppMenu.Item(R.drawable.ic_hide, getString(R.string.remove_widget), () -> {
+                    closeMenu(card);
+                    if (Profiles.kids(this)) return;
+                    String pos = HomeArrangement.posKeyOf(inlineId);
+                    HomeArrangement.Undo undo = new HomeArrangement.Undo(prefs, pkg, pos);
+                    prefs.edit().remove(pos).apply();
+                    rememberLayout(undo);
+                    populate(false);
+                    focusGrid(Math.max(0, Math.min(gridAt, cells.size() - 1)));
+                    hud(R.drawable.ic_hide, getString(R.string.widget_removed_home, label));
+                }));
+                home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+                menuBack = card;
+                menu.show(card, label, items);
+                return;
+            }
+            if (inlineId == 1 && stackReady && stack.canFlip()) {
+                items.add(new AppMenu.Item(R.drawable.ic_chevron, getString(R.string.inline_next), () -> {
+                    closeMenu(card);
+                    stack.flip();
+                }));
+            }
+            if (inlineId == 1) items.add(new AppMenu.Item(R.drawable.ic_tune, getString(R.string.choose_cards), () -> {
+                closeMenu(card);
+                openSettings("widgets");
+            }));
+            items.add(new AppMenu.Item(R.drawable.ic_widgets, getString(R.string.sky_to_header), () -> {
+                closeMenu(card);
+                if (Profiles.kids(this)) return;
+                String position = HomeArrangement.POSITION[inlineId];
+                HomeArrangement.Undo undo = new HomeArrangement.Undo(prefs, pkg, position);
+                prefs.edit().remove(position).apply();
+                rememberLayout(undo);
+                populate(false);
+                Widget restored = allWidgets[inlineId];
+                if (widgets.contains(restored)) focusWidget(widgets.indexOf(restored));
+            }));
+            home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            menuBack = card;
+            menu.show(card, label, items);
+            return;
+        }
         if (pkg.startsWith("folder:")) {
             final String id = pkg.substring(7);
             items.add(new AppMenu.Item(R.drawable.ic_settings, getString(R.string.rename), () -> {
                 closeMenu(card);
                 nameFolder(id, false);
             }));
-            items.add(new AppMenu.Item(R.drawable.ic_apps, getString(R.string.remove_folder), () -> {
+            items.add(new AppMenu.Item(R.drawable.ic_folder, getString(R.string.remove_folder), () -> {
                 closeMenu(card);
                 // its apps return to where the folder stood, in the folder's order
                 Folders.Folder gone = Folders.all(this).get(id);
@@ -8385,32 +8682,32 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 }
                 Folders.dissolve(this, id);
                 populate();
-                hud(R.drawable.ic_apps, getString(R.string.folder_removed, label));
+                hud(R.drawable.ic_folder, getString(R.string.folder_removed, label));
             }));
             home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
             menuBack = card;
             menu.show(card, label, items);
             return;
         }
-        items.add(new AppMenu.Item(R.drawable.ic_apps, getString(R.string.add_to_folder), () -> {
+        items.add(new AppMenu.Item(R.drawable.ic_folder, getString(R.string.add_to_folder), () -> {
             closeMenu(card);
             chooseFolder(pkg, label, card);
         }));
         items.add(new AppMenu.Item(R.drawable.ic_add, getString(R.string.add_to_category), () -> {
             closeMenu(card);
             chooseCategory(pkg, label, card);
-        }));
+        }).later());
         // a kids' profile can move apps and make folders, nothing more
         if (!Profiles.kids(this)) {
             items.add(new AppMenu.Item(R.drawable.ic_check, getString(R.string.organize_multiple), () -> {
                 closeMenu(card);
                 startHomeBatch(pkg);
-            }));
+            }).later());
             items.add(new AppMenu.Item(R.drawable.ic_picture, getString(R.string.change_its_picture), () -> {
                 closeMenu(card);
                 openSettings();
                 if (settings.isOpen()) settings.art(pkg, label);
-            }));
+            }).later());
             items.add(new AppMenu.Item(R.drawable.ic_hide, getString(R.string.hide_from_home), () -> {
                 closeMenu(card);
                 Prefs.hide(this, pkg, true);
@@ -8420,17 +8717,17 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             items.add(new AppMenu.Item(R.drawable.ic_info, getString(R.string.app_info), () -> {
                 closeMenu(card);
                 open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + pkg)), card);
-            }));
+            }).later());
             if (removable(this, pkg)) items.add(new AppMenu.Item(R.drawable.ic_trash, getString(R.string.uninstall), () -> {
                 closeMenu(card);
                 // Android asks to confirm; the grid updates itself once the app is gone
                 open(new Intent(Intent.ACTION_DELETE, android.net.Uri.parse("package:" + pkg)), card);
-            }));
+            }).later());
             if (Power.canSleep(this)) {
                 items.add(new AppMenu.Item(R.drawable.ic_moon, sleepMenuLabel(), () -> {
                     closeMenu(card);
-                    cc.cycleSleep();
-                }));
+                    controlCenter().cycleSleep();
+                }).later());
             }
         }
         home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
@@ -8447,14 +8744,27 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     /** Hold OK on a widget: move it along the row, customize cards, or hide it (the others widen to fill its place). */
     private void openWidgetMenu(Widget w) {
-        int n = widgets.indexOf(w), id = -1;
-        for (int i = 0; i < allWidgets.length; i++) if (allWidgets[i] == w) id = i;
+        int n = widgets.indexOf(w), id = idOf(w);
         if (editing || ccOpen || menu.isOpen() || n < 0 || id < 0) return;
         final String name = getString(WIDGET_NAMES[id]), key = WIDGET_IDS[id];
         swallow(heldConfirm);
         List<AppMenu.Item> items = new ArrayList<>();
         // the card on show first: leave it out of the stack from now on
-        final SmartStack.Slide card = w == fyW ? stack.current() : null;
+        final SmartStack.Slide card = cardOn(w);
+        final boolean cards = w == fyW || id == 3;
+        if (cards && !Profiles.kids(this)) {
+            items.add(new AppMenu.Item(R.drawable.ic_play, getString(R.string.shows_name), () -> {
+                closeMenu(w);
+                startActivity(new Intent(this, MyShows.class));
+            }).later());
+            if (card != null && card.title != null && Continue.key(card.title).equals(card.key)) {
+                items.add(new AppMenu.Item(R.drawable.ic_star, getString(R.string.shows_save), () -> {
+                    closeMenu(w);
+                    Shows.save(this, card.title, card.programmePackage);
+                    hud(R.drawable.ic_star, getString(R.string.shows_saved));
+                }));
+            }
+        }
         if (card != null && card.key != null && card.decline != null) {
             items.add(new AppMenu.Item(R.drawable.ic_hide, card.decline, () -> {
                 closeMenu(w);
@@ -8463,22 +8773,50 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 refreshWidgets(true);
             }));
         }
-        if (n > 0) items.add(new AppMenu.Item(R.drawable.ic_move, getString(R.string.move_left), () -> moveWidget(w, -1)));
-        if (n < widgets.size() - 1) items.add(new AppMenu.Item(R.drawable.ic_move, getString(R.string.move_right), () -> moveWidget(w, 1)));
+        if (supportsSizes() && !Profiles.kids(this) && !cleanTab()) {
+            final int moving = id;
+            items.add(new AppMenu.Item(R.drawable.ic_widgets,
+                    getString(paged ? R.string.sky_to_scroll : R.string.sky_to_grid), () -> {
+                closeMenu(w);
+                if (!supportsSizes() || Profiles.kids(this)) return;
+                String pos = HomeArrangement.POSITION[moving];
+                HomeArrangement.Undo undo = new HomeArrangement.Undo(prefs, HomeArrangement.TAG[moving],
+                        pos, Prefs.GRID_PAGES);
+                int index = prefs.contains(pos) ? HomeArrangement.position(prefs, moving) : 0;
+                if (!prefs.contains(pos)) {
+                    for (int i = fixedTiles(); i < cells.size(); i++)
+                        if (HomeArrangement.widget(cells.get(i).tag) >= 0) index = i + 1 - fixedTiles();
+                }
+                prefs.edit().putInt(pos, index).putBoolean(Prefs.GRID_PAGES, false).apply();
+                rememberLayout(undo);
+                populate(false);
+                focusTag(HomeArrangement.TAG[moving]);
+            }));
+            addUndo(items, w);
+        }
+        if (besideOf(w, -1) >= 0) items.add(new AppMenu.Item(R.drawable.ic_move, getString(R.string.move_left), () -> moveWidget(w, -1)));
+        if (besideOf(w, 1) >= 0) items.add(new AppMenu.Item(R.drawable.ic_move, getString(R.string.move_right), () -> moveWidget(w, 1)));
         boolean kids = Profiles.kids(this);
+        if (canAddWidgets() && !categoryTab()) {
+            items.add(new AppMenu.Item(R.drawable.ic_add, getString(R.string.gallery_open), () -> {
+                closeMenu(w);
+                openGallery(null);
+            }));
+        }
         // Any non-kids widget offers 1-click access to swap/add hidden widgets or choose Smart Stack cards
         if (!kids) {
-            items.add(new AppMenu.Item(R.drawable.ic_tune, getString(w == fyW ? R.string.choose_cards : R.string.widgets), () -> {
+            items.add(new AppMenu.Item(R.drawable.ic_tune, getString(cards ? R.string.choose_cards : R.string.widgets), () -> {
                 closeMenu(w);
                 openSettings("widgets");
-            }));
+            }).later());
         }
         // a kids' profile can move its widgets, nothing more (as with its apps): hiding one, or all of
         // them for the tvOS style, is undone in Settings, behind the parents' PIN
-        if (!kids && widgets.size() > 1) items.add(new AppMenu.Item(R.drawable.ic_hide, getString(R.string.hide), () -> {
+        if (!kids && (widgets.size() > 1 || inlineMask() != 0)) items.add(new AppMenu.Item(R.drawable.ic_hide, getString(R.string.hide), () -> {
             closeMenu(w);
             Prefs.hideWidget(this, key, true);
             layoutWidgets(true);
+            if (inlineMask() != 0) populate(false);
             focusWidget(Math.min(n, widgets.size() - 1));
             hud(R.drawable.ic_hide, getString(R.string.name_is_hidden_settings, name));
         }));
@@ -8500,28 +8838,33 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     /** Swaps a widget with its neighbour on screen; hidden widgets keep their place in the order. */
     private void moveWidget(Widget w, int d) {
         closeMenu(w);
-        int n = widgets.indexOf(w), m = n + d;
-        if (n < 0 || m < 0 || m >= widgets.size()) return;
         List<Integer> order = Prefs.widgetOrder(this);
-        int a = -1, b = -1;
-        for (int i = 0; i < allWidgets.length; i++) {
-            if (allWidgets[i] == w) a = i;
-            if (allWidgets[i] == widgets.get(m)) b = i;
-        }
+        int a = idOf(w), b = besideOf(w, d);
+        if (a < 0 || b < 0) return;
         int pa = order.indexOf(a), pb = order.indexOf(b);
         if (pa < 0 || pb < 0) return;
         order.set(pa, b);
         order.set(pb, a);
         Prefs.setWidgetOrder(this, order);
         layoutWidgets(true);
-        focusWidget(m);
+        focusWidget(widgets.indexOf(w));
+    }
+
+    /** The widget to the left ({@code d} -1) or right of this one, Recent's two cards being one; -1 at the end of the row. */
+    private int besideOf(Widget w, int d) {
+        int id = idOf(w);
+        for (int i = widgets.indexOf(w); i >= 0 && i < widgets.size(); i += d) {
+            int other = idOf(widgets.get(i));
+            if (other != id) return other;
+        }
+        return -1;
     }
 
     private void closeMenu(View back) {
         if (!menu.isOpen()) return;
         menu.hide();
         // over All Apps, home stays out of reach and the focus stays in All Apps
-        boolean over = allApps.isOpen() || watchOpen() || news != null;
+        boolean over = allApps.isOpen() || watchOpen();
         home.setDescendantFocusability(over ? ViewGroup.FOCUS_BLOCK_DESCENDANTS : ViewGroup.FOCUS_AFTER_DESCENDANTS);
         if (back != null && back.isShown() && back.requestFocus()) return;
         if (!over) focusGrid(gridAt);
@@ -8581,7 +8924,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private void chooseFolder(String pkg, String label, Card card) {
         List<AppMenu.Item> items = new ArrayList<>();
         for (Folders.Folder f : Folders.all(this).values()) {
-            items.add(new AppMenu.Item(R.drawable.ic_apps, f.name, () -> {
+            items.add(new AppMenu.Item(R.drawable.ic_folder, f.name, () -> {
                 closeMenu(card);
                 Folders.add(this, f.id, pkg);
                 populate();
@@ -8671,7 +9014,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private final Runnable showNews = new Runnable() {
         @Override
         public void run() {
-            if (!resumed || news != null) return;
+            if (!resumed || welcome != null) return;
             if (splash != null || introPending || ccOpen || photo || overlayOpen()) {
                 handler.postDelayed(this, 2000);
                 return;
@@ -8681,55 +9024,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     };
 
     private void openNews() {
-        if (news != null || !resumed || welcome != null) return;
-        if (ccOpen) closeCc(false);
-        if (settings.isOpen()) closeSettings();
-        closeOverlays();
-        handler.removeCallbacks(rack);
-        handler.removeCallbacks(goPhoto);
-        stopPreview();
+        if (!resumed || welcome != null || Profiles.kids(this)) return;
         hideShelf();
-        news = new WhatsNew(this, new WhatsNew.Host() {
-            @Override
-            public Backdrop backdrop() {
-                return backdrop;
-            }
-
-            @Override
-            public void startSaver() {
-                closeNews();
-                openSaverPreview();
-            }
-
-            @Override
-            public void done() {
-                closeNews();
-            }
-        });
-        // over All Apps and Watch, under everything that opens over home (the switcher, Control Center, Settings)
-        root.addView(news, root.indexOfChild(watch != null ? watch : allApps) + 1, match());
-        NightGlass.raise(root);
-        home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-        stack.hold(true);
         WhatsNew.seen(this);
-        news.open();
-        // its glass covers the screen: home under it is drawn for nothing once it's in (at once on LOW, which doesn't fade)
-        handler.postDelayed(() -> {
-            if (news != null) for (View v : behindCc()) v.setVisibility(View.INVISIBLE);
-        }, Perf.light(this) ? 32 : 300);
-    }
-
-    /** What's new put away: it leaves the window and is forgotten, and home has the remote again. */
-    private void closeNews() {
-        if (news == null) return;
-        final WhatsNew gone = news;
-        news = null;
-        gone.close(() -> root.removeView(gone));
-        for (View v : behindCc()) v.setVisibility(View.VISIBLE);
-        home.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
-        syncStackHold();
-        focusGrid(gridAt);
-        wake();
+        openWelcome(WhatsNew.PAGE);
     }
 
     /** The Watch tile's tag among the home screen's tiles: not an app, as an input's ("input:…") isn't. */
@@ -8840,6 +9138,13 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         final String pkg = a.pkg, label = a.label;
         swallow(heldConfirm);
         List<AppMenu.Item> items = new ArrayList<>();
+        if (dock && !Profiles.kids(this) && Folders.of(this, pkg) == null && !Prefs.hidden(this).contains(pkg)) {
+            items.add(new AppMenu.Item(R.drawable.ic_move, getString(R.string.move), () -> {
+                closeMenu(card);
+                closeAllApps();
+                startEdit(pkg);
+            }));
+        }
         items.add(new AppMenu.Item(R.drawable.ic_add, getString(R.string.add_to_category), () -> {
             closeMenu(card);
             chooseCategory(pkg, label, card);
@@ -8861,13 +9166,13 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             items.add(new AppMenu.Item(R.drawable.ic_check, getString(R.string.organize_multiple), () -> {
                 closeMenu(card);
                 allApps.startBatch(pkg);
-            }));
+            }).later());
             items.add(new AppMenu.Item(R.drawable.ic_picture, getString(R.string.change_its_picture), () -> {
                 closeMenu(card);
                 closeAllApps();
                 openSettings();
                 if (settings.isOpen()) settings.art(pkg, label);
-            }));
+            }).later());
             items.add(new AppMenu.Item(R.drawable.ic_hide, getString(R.string.hide_from_home), () -> {
                 closeMenu(card);
                 Prefs.hide(this, pkg, true);
@@ -8878,11 +9183,11 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             items.add(new AppMenu.Item(R.drawable.ic_info, getString(R.string.app_info), () -> {
                 closeMenu(card);
                 open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + pkg)), card);
-            }));
+            }).later());
             if (removable(this, pkg)) items.add(new AppMenu.Item(R.drawable.ic_trash, getString(R.string.uninstall), () -> {
                 closeMenu(card);
                 open(new Intent(Intent.ACTION_DELETE, android.net.Uri.parse("package:" + pkg)), card);
-            }));
+            }).later());
         }
         menuBack = card;
         menu.show(card, label, items);
@@ -8912,7 +9217,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             closeMenu(anchor);
             askTab = id;
             ask.onCancel = this::onAskCancelled;
-            ask.show(getString(R.string.rename_name, name.toUpperCase(Locale.getDefault())), name,
+            ask.show(getString(R.string.rename_name, name), name,
                     getString(R.string.type_a_name_then_ok), Folders.suggestions(this), typed -> {
                         ask.onCancel = null;
                         Categories.rename(this, id, typed);
@@ -8952,6 +9257,23 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 hud(R.drawable.ic_trash, getString(R.string.category_deleted, name));
             }));
         }
+        if (!kids && !allApps.isOpen()) {
+            boolean clean = "clean".equals(Prefs.homeTabs(this));
+            items.add(new AppMenu.Item(R.drawable.ic_widgets,
+                    getString(clean ? R.string.home_tabs_toggle_with_widgets : R.string.home_tabs_toggle_clean), () -> {
+                Prefs.setHomeTabs(this, clean ? "tabs" : "clean");
+                closeMenu(anchor);
+                populate();
+                if (!clean) hud(R.drawable.ic_check, getString(R.string.home_tabs_clean_hud));
+            }));
+            items.add(new AppMenu.Item(R.drawable.ic_hide, getString(R.string.home_tabs_hide_on_home), () -> {
+                Prefs.setHomeTabs(this, "off");
+                closeMenu(anchor);
+                populate();
+                focusGrid(0);
+                hud(R.drawable.ic_check, getString(R.string.home_tabs_off_hud));
+            }));
+        }
         if (!id.equals(deleting)) swallow(heldConfirm);
         menuBack = anchor;
         menu.show(anchor, name, items);
@@ -8971,7 +9293,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     }
 
     /** dp: the Aura home's centered category capsule height, its rest row above the grid, and its sticky scrolled dock Y. */
-    private static final int TABS_REST_Y = 254, TABS_DOCK_Y = 26;
+    private static final int TABS_REST_Y = 252, TABS_DOCK_Y = 26;
     private TabStrip homeTabs;
     /** The Aura home's tabs (category ids, in order), and the one whose apps the grid shows: null with no tabs up. */
     private final List<String> homeTabIds = new ArrayList<>();
@@ -8983,7 +9305,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
      * the tab the grid should show alone, or null for every app (All apps).
      */
     private AllApps.Tab refreshHomeTabs() {
-        List<AllApps.Tab> list = dock ? java.util.Collections.<AllApps.Tab>emptyList() : allAppsTabs();
+        boolean off = "off".equals(Prefs.homeTabs(this));
+        List<AllApps.Tab> list = dock || off ? java.util.Collections.<AllApps.Tab>emptyList() : allAppsTabs();
         if (list.size() < 2) {
             homeTabs.setVisibility(View.GONE);
             if (homeTabBar != null) homeTabBar.setVisibility(View.GONE);
@@ -9028,18 +9351,9 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private final Runnable tabWidgets = () -> refreshWidgets(true);
 
     private void syncGridMoving() {
-        boolean rowMoving = false;
-        for (int i = 0; i < rowInfo.size(); i++) {
-            Spring.Glide g = rowInfo.get(i).glide;
-            if (g != null && g.moving()) {
-                rowMoving = true;
-                break;
-            }
-        }
         Card.gridMoving = (scroll != null && scroll.moving())
                 || (give != null && give.moving())
                 || (pageGlide != null && pageGlide.moving())
-                || rowMoving
                 || tabSliding;
     }
 
@@ -9070,10 +9384,12 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         boolean rich = AllApps.rich(this);
         // the rows on screen (the first few: the page sits at its top on a tab); those below are simply there
         int animRows = light ? Math.min(2, AllApps.STAGGERED_ROWS) : AllApps.STAGGERED_ROWS;
-        for (int i = 0; i < cells.size() && rowOf(i) < animRows; i++) {
+        for (int i = 0; i < cells.size(); i++) {
+            // a later small tile can fill a gap in an earlier row, so every tile is asked
+            if (rowOf(i) >= animRows) continue;
             Cell c = cells.get(i);
             float x = cellX(i), y = cellY(i);
-            int row = rowOf(i), col = i % Math.max(1, COLS);
+            int row = rowOf(i), col = columnOf(i);
             c.animate().cancel();
             c.setTranslationX(x + dx);
             c.setTranslationY(y + (rich ? Ui.dpf(5) : 0f));
@@ -9107,7 +9423,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (ccOpen) closeCc(false);
         if (settings.isOpen()) closeSettings();
         closeOverlays();
-        if (editing) stopEdit();
+        if (editing) cancelEdit();
         if (batchMode) endHomeBatch();
         wake();
         if (Profiles.kids(this) || wasAllApps) {
@@ -9206,19 +9522,17 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         syncTvosAerial();
         final boolean kids = Profiles.kids(this);
         final Context app = getApplicationContext();
+        final int generation = profileGeneration;
         worker.execute(() -> {
-            cachedInputs = allKnownInputs();
-            if (!kids) {
-                List<Continue.Item> cont = Continue.all(app, 6);
-                List<Picks.Pick> saved = Watch.mine(app);
+            List<String[]> inputs = allKnownInputs();
+            List<Continue.Item> cont = kids ? null : Continue.all(app, 6);
+            List<Picks.Pick> saved = kids ? null : Watch.mine(app);
+            runOnUiThread(() -> {
+                if (isDestroyed() || generation != profileGeneration) return;
+                cachedInputs = inputs;
                 cachedContinue = cont != null ? new ArrayList<>(cont) : Collections.emptyList();
                 cachedWatchMine = saved != null ? new ArrayList<>(saved) : Collections.emptyList();
-            } else {
-                cachedContinue = Collections.emptyList();
-                cachedWatchMine = Collections.emptyList();
-            }
-            runOnUiThread(() -> {
-                if (!isDestroyed() && findPanel.isOpen()) findPanel.refresh();
+                if (findPanel.isOpen()) findPanel.refresh();
             });
         });
         handler.postDelayed(() -> {
@@ -9257,7 +9571,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         List<String> names = Folders.suggestions(this);
         names.remove(f.name);
         ask.onCancel = this::onAskCancelled;
-        ask.show(fresh ? getString(R.string.name_your_new_folder) : getString(R.string.rename_name, f.name.toUpperCase(Locale.getDefault())), f.name,
+        ask.show(fresh ? getString(R.string.name_your_new_folder) : getString(R.string.rename_name, f.name), f.name,
                 getString(R.string.type_a_name_then_ok), names, name -> {
                     ask.onCancel = null;
                     Folders.rename(this, id, name);
@@ -9268,14 +9582,16 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     /** Every small overlay closed: the hold-OK menu, a folder, Now Playing, finding an app, the name or PIN card, Who's watching. */
     private void closeOverlays() {
+        if (speedSheet != null) speedSheet.dismiss();
         if (batchMode) endHomeBatch();
         if (menu.isOpen()) closeMenu(null);
         if (folderPanel.isOpen()) closeFolder();
         if (allApps.isOpen()) closeAllApps();
         closeWatch();
-        closeNews();
         if (nowPlaying.isOpen()) closeNowPlaying();
         if (weatherSheet.isOpen()) closeWeather();
+        closeHeadlines();
+        closeGallery();
         if (findPanel.isOpen()) closeFind();
         if (ask.isOpen()) closeAsk();
         if (who.isOpen()) closeWho(true);
@@ -9308,7 +9624,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     /** The home screen takes focus again, unless something still covers it. */
     private void unblockHome() {
-        if (!ccOpen && !settings.isOpen() && !switcher.isOpen() && news == null) home.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        if (!ccOpen && !settings.isOpen() && !switcher.isOpen()) home.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
     }
 
     private void afterAsk() {
@@ -9352,6 +9668,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     private boolean menuKey(int code, KeyEvent e) {
         if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_MENU) {
+            if (menu.back()) return swallow(code);
             View back = menuBack != null ? menuBack : (cells.isEmpty() ? null : cells.get(Math.min(gridAt, cells.size() - 1)).card);
             menuBack = null;
             closeMenu(back);
@@ -9359,7 +9676,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         }
         // the opening press repeating, or a sideways step out of the list: nothing to do
         if (Pad.isConfirm(code) && e.getRepeatCount() > 0) return true;
-        if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) return true;
+        if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN) menu.sideways(code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1);
+            return true;
+        }
         return super.dispatchKeyEvent(e);
     }
 
@@ -9376,7 +9696,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     private void startHomeBatch(String initialPkg) {
         if (Profiles.kids(this)) return;
-        if (editing) stopEdit();
+        if (editing) cancelEdit();
         batchMode = true;
         batchSelected.clear();
         if (initialPkg != null && !initialPkg.isEmpty()) batchSelected.add(initialPkg);
@@ -9472,7 +9792,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         List<AppMenu.Item> items = new ArrayList<>();
         for (Folders.Folder f : existing.values()) {
             final Folders.Folder target = f;
-            items.add(new AppMenu.Item(R.drawable.ic_apps, target.name, () -> {
+            items.add(new AppMenu.Item(R.drawable.ic_folder, target.name, () -> {
                 closeMenu(null);
                 Folders.addAll(this, target.id, chosen);
                 ensureFolderInOrder(target.tag(), chosen);
@@ -9564,81 +9884,213 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     // ---- rearranging -------------------------------------------------------------------------
 
-    /** Move, from an app's menu: it wiggles, the arrows carry it through the grid and the others make room. */
-    private void startEdit() {
-        if (editing || ccOpen || zone != GRID || cells.isEmpty()) return;
-        Cell c = cells.get(gridAt);
-        if (fixedTile(c.tag)) return;
+    private void rememberLayout(HomeArrangement.Undo next) {
+        if (next.changed()) layoutUndo = next;
+    }
+
+    private void addUndo(List<AppMenu.Item> items, View from) {
+        HomeArrangement.Undo undo = layoutUndo;
+        if (undo == null || !undo.valid(prefs)) return;
+        items.add(new AppMenu.Item(R.drawable.ic_move, getString(R.string.undo_layout), () -> {
+            closeMenu(from);
+            if (Profiles.kids(this) || undo != layoutUndo || !undo.valid(prefs)) return;
+            layoutUndo = null;
+            undo.restore();
+            populate(false);
+            int id = HomeArrangement.widget(undo.focus);
+            if (id >= 0 && !HomeArrangement.isDaily(id) && widgets.contains(allWidgets[id])) focusWidget(widgets.indexOf(allWidgets[id]));
+            else focusTag(undo.focus);
+            hud(R.drawable.ic_check, getString(R.string.layout_restored));
+        }));
+    }
+
+    private void startSwap(Cell from) {
+        if (editing || !supportsSizes() || Profiles.kids(this) || fixedTile(from.tag)) return;
         editing = true;
+        swapFrom = from;
+        from.setSelectedBadge(true);
+        hideShelf();
+        handler.removeCallbacks(rack);
+        handler.removeCallbacks(goPhoto);
+        showHud(R.drawable.ic_move, getString(R.string.swap_hint), 0);
+    }
+
+    private void swapKey(int code, KeyEvent e) {
+        int source = cells.indexOf(swapFrom);
+        if (source < 0 || code == KeyEvent.KEYCODE_BACK) {
+            endMove();
+            hideHud();
+            if (source >= 0) focusGrid(source);
+            wake();
+            return;
+        }
+        if (Pad.isConfirm(code)) {
+            if (e.getRepeatCount() != 0 || gridAt == source) return;
+            if (gridAt < fixedTiles() || gridAt >= cells.size()) return;
+            java.util.Collections.swap(cells, source, gridAt);
+            packGrid();
+            stopEdit();
+            populate(false);
+            focusGrid(gridAt);
+            return;
+        }
+        if (code < KeyEvent.KEYCODE_DPAD_UP || code > KeyEvent.KEYCODE_DPAD_RIGHT) return;
+        int step = code == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1
+                : code == KeyEvent.KEYCODE_DPAD_UP ? -COLS : COLS;
+        int target = mixed == null ? gridAt + step : adjacent(code);
+        if (mixed == null && step == COLS && target >= cells.size()
+                && gridAt / COLS < (cells.size() - 1) / COLS) target = cells.size() - 1;
+        if (target >= fixedTiles() && target < cells.size()) focusGrid(target);
+    }
+
+    private void startEdit() {
+        if (zone == GRID && gridAt >= 0 && gridAt < cells.size()) startEdit(cells.get(gridAt).tag);
+    }
+
+    private void startEdit(String tag) {
+        if (editing || ccOpen || fixedTile(tag)) return;
+        editing = true;
+        if (dock) {
+            hideShelf();
+            populate(false);
+            focusTag(tag);
+            // The app may have disappeared while its menu was open.
+            if (cells.isEmpty() || !tag.equals(cells.get(gridAt).tag)) {
+                editing = false;
+                populate(false);
+                return;
+            }
+        }
+        Cell c = cells.get(gridAt);
         handler.removeCallbacks(rack);
         handler.removeCallbacks(goPhoto);
         focusLayer.hide();
-        final Card card = c.card;
-        wiggle = ValueAnimator.ofFloat(-1f, 1f);
-        wiggle.setDuration(150);
-        wiggle.setRepeatCount(ValueAnimator.INFINITE);
-        wiggle.setRepeatMode(ValueAnimator.REVERSE);
-        wiggle.addUpdateListener(a -> card.setRotation(1.4f * (float) a.getAnimatedValue()));
-        wiggle.start();
+        if (!Ui.calm()) {
+            final Card card = c.card;
+            wiggle = ValueAnimator.ofFloat(-1f, 1f);
+            wiggle.setDuration(150);
+            wiggle.setRepeatCount(ValueAnimator.INFINITE);
+            wiggle.setRepeatMode(ValueAnimator.REVERSE);
+            wiggle.addUpdateListener(a -> card.setRotation(1.4f * (float) a.getAnimatedValue()));
+            wiggle.start();
+        }
         showHud(R.drawable.ic_move, getString(R.string.move_with_the_arrows, c.label.getText()), 0);
+    }
+
+    private void cancelEdit() {
+        // Back may come through Android's back dispatcher before editKey.
+        if (swapFrom != null && cells.contains(swapFrom)) gridAt = cells.indexOf(swapFrom);
+        endMove();
+        hideHud();
+        populate(false);
+        if (resumed) {
+            focusGrid(gridAt);
+            wake();
+        }
+    }
+
+    private void endMove() {
+        if (swapFrom != null) swapFrom.setSelectedBadge(false);
+        swapFrom = null;
+        added = null;
+        editing = false;
+        if (wiggle != null) wiggle.cancel();
+        wiggle = null;
+        for (Cell c : cells) {
+            c.animate().cancel();
+            c.card.setRotation(0f);
+        }
     }
 
     private void stopEdit() {
         if (!editing) return;
-        editing = false;
-        if (wiggle != null) wiggle.cancel();
-        for (Cell c : cells) c.card.setRotation(0f);
+        HomeArrangement.Undo fresh = added;
+        endMove();
         List<String> order = new ArrayList<>();
-        String row = rows && gridAt < cells.size() ? cells.get(gridAt).row : null;
-        for (Cell c : cells) if (!fixedTile(c.tag) && (row == null || row.equals(c.row))) order.add(c.tag);
-        // what's on show: a category row, an Aura home tab, or every app (null, or All apps)
-        String scope = row != null ? row : homeTab;
+        for (Cell c : cells) {
+            if (HomeArrangement.widget(c.tag) < 0 && !fixedTile(c.tag)) order.add(c.tag);
+        }
+        // what's on show: an Aura home tab, or every app (null, or All apps)
+        String scope = homeTab;
         boolean main = scope == null || scope.equals(Categories.ALL);
-        // the tvOS home shows only its first two rows: the apps after them keep their places
-        if (main) {
+        // A fresh profile has suggested packages, including apps never installed.
+        // Reserve missing slots only in an order the owner actually saved.
+        HomeArrangement.Undo undo = main && supportsSizes() && !Profiles.kids(this) && gridAt < cells.size()
+                ? HomeArrangement.undo(prefs, cells.get(gridAt).tag, "dock") : null;
+        if (main && !prefs.contains("dock")) {
+            HomeArrangement.save(prefs, order, cells, fixedTiles());
+        } else if (main) {
             Set<String> shown = new HashSet<>(order);
-            for (String tag : AppRepo.order(prefs)) if (shown.add(tag)) order.add(tag);
-            AppRepo.saveDock(prefs, order);
+            List<String> merged = new ArrayList<>();
+            int slot = 0;
+            Set<String> seen = new HashSet<>();
+            for (String tag : AppRepo.order(prefs)) {
+                if (!seen.add(tag)) continue;
+                merged.add(shown.contains(tag) ? order.get(slot++) : tag);
+            }
+            merged.addAll(order.subList(slot, order.size()));
+            HomeArrangement.save(prefs, merged, cells, fixedTiles());
         } else {
             Categories.reorder(this, scope, order);
+            if (inlineMask() != 0) HomeArrangement.saveTab(prefs, cells, fixedTiles(), scope);
+            // an older change isn't what Undo would be taken to mean now
+            layoutUndo = null;
         }
-        hud(R.drawable.ic_check, getString(R.string.your_apps_are_arranged));
+        // a widget just added: undoing takes it off again, not only back to where it first stood
+        if (fresh != null) rememberLayout(fresh);
+        else if (undo != null) rememberLayout(undo);
+        if (dock) {
+            populate(false);
+            focusGrid(gridAt);
+        } else {
+            for (int k = 0; k < cells.size(); k++) {
+                cells.get(k).setTranslationX(cellX(k));
+                cells.get(k).setTranslationY(cellY(k));
+            }
+        }
+        hud(R.drawable.ic_check, getString(fresh != null || undo != null && undo == layoutUndo
+                ? R.string.layout_action_done : R.string.your_apps_are_arranged));
         wake();
     }
 
     private void moveEditing(int d) {
         int i = gridAt, j = i + d;
         // the live inputs and Watch always open the grid
-        if (j < fixedTiles() || j >= cells.size()) return;
-        // on category rows, only along its own row; the row slides first so the move lands in view
-        if (rows && (j >= rowIdx.length || rowIdx[j] != rowIdx[i])) return;
-        if (rows) {
-            cells.add(j, cells.remove(i));
-            gridAt = j;
-            RowInfo row = rowInfo.get(rowIdx[j]);
-            // its next slide starts afresh from where the tiles are put now
-            if (row.glide != null) row.glide.stop();
-            row.glide = null;
-            int first = row.first, col = colIdx[j];
-            if (col < first) first = col;
-            else if (col >= first + COLS) first = col - COLS + 1;
-            row.first = first;
-            row.shift = first;
-            for (int k = row.start; k < row.start + row.count && k < cells.size(); k++) {
-                Cell c = cells.get(k);
-                c.animate().translationX(cellX(k)).translationY(cellY(k)).alpha(rowAlpha(k)).setDuration(k == j ? 420 : 360)
-                        .setStartDelay(0).setInterpolator(k == j ? Ui.SPRING : Ui.EMPHASIZED).start();
+        if (d == 0 || j < fixedTiles() || j >= cells.size()) return;
+        cells.add(j, cells.remove(i));
+        if (mixed != null) {
+            int x = mixed.column(i), y = mixed.row(i), step = d > 0 ? 1 : -1;
+            packGrid();
+            // it fills the same gap from here too: on until the press shows
+            while (mixed.column(j) == x && mixed.row(j) == y && j + step >= fixedTiles() && j + step < cells.size()) {
+                cells.add(j + step, cells.remove(j));
+                j += step;
+                packGrid();
             }
-            scrollTo(scrollFor(rowIdx[j]));
+            page.getLayoutParams().height = Ui.dp(gridY() + gridLines() * ROW_H + 40);
+            page.requestLayout();
+            for (int k = Math.min(i, j); k < cells.size(); k++) {
+                Cell moved = cells.get(k);
+                moved.animate().cancel();
+                if (Ui.calm() || held) {
+                    moved.setTranslationX(cellX(k));
+                    moved.setTranslationY(cellY(k));
+                } else if (moved.getTranslationX() != cellX(k) || moved.getTranslationY() != cellY(k)) {
+                    moved.animate().translationX(cellX(k)).translationY(cellY(k))
+                            .setDuration(k == j ? 160 : 210).setStartDelay(0).setInterpolator(Ui.EMPHASIZED).start();
+                }
+            }
+            gridAt = j;
+            reveal(j);
             glideToCell();
             return;
         }
-        cells.add(j, cells.remove(i));
         boolean cross = paged && pageOf(j) != gridPage;
         for (int k = Math.min(i, j); k <= Math.max(i, j); k++) {
             cells.get(k).setNameMode(Prefs.nameMode(this), dock && rowOf(k) == 0);
             if (cross) {
                 cells.get(k).animate().cancel();
+                cells.get(k).setTranslationX(cellX(k));
                 cells.get(k).setTranslationY(cellY(k));
             } else cells.get(k).animate().translationX(cellX(k)).translationY(cellY(k)).setDuration(k == j ? 420 : 360)
                     .setStartDelay(0).setInterpolator(k == j ? Ui.SPRING : Ui.EMPHASIZED).start();
@@ -9665,14 +10117,20 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     }
 
     private void readInputs(List<String[]> out) {
-        for (TvInputInfo info : tim.getTvInputList()) {
+        readInputsFrom(tim.getTvInputList(), out);
+    }
+
+    private void readInputsFrom(List<TvInputInfo> list, List<String[]> out) {
+        if (list == null) return;
+        Set<String> hidden = Prefs.hidden(this);
+        for (TvInputInfo info : list) {
             // digital sources only: composite (AV) ports report "connected" even with nothing playing
             int type = info.getType();
             boolean digital = type == TvInputInfo.TYPE_HDMI || type == TvInputInfo.TYPE_DVI
                     || type == TvInputInfo.TYPE_DISPLAY_PORT || type == TvInputInfo.TYPE_COMPONENT;
             if (!digital || Build.VERSION.SDK_INT >= 24 && info.isHidden(this)) continue;
             // hidden from home (hold OK on its tile); Settings, Hidden apps brings it back
-            if (Prefs.hidden(this).contains("input:" + info.getId())) continue;
+            if (hidden.contains("input:" + info.getId())) continue;
             if (tim.getInputState(info.getId()) != TvInputManager.INPUT_STATE_CONNECTED) continue;
             CharSequence custom = Build.VERSION.SDK_INT >= 24 ? info.loadCustomLabel(this) : null;
             String port = String.valueOf(info.loadLabel(this)).replaceAll("(?i)^hdmi\\s*(\\d)", "HDMI $1");
@@ -9694,32 +10152,52 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         List<String[]> out = new ArrayList<>();
         if (tim == null) return out;
         try {
-            for (TvInputInfo info : tim.getTvInputList()) {
-                if (Build.VERSION.SDK_INT >= 24 && info.isHidden(this)) continue;
-                if (!HomeKeys.allowed(this, "input:" + info.getId())) continue;
-                if (!info.isPassthroughInput()) continue;
-                CharSequence custom = Build.VERSION.SDK_INT >= 24 ? info.loadCustomLabel(this) : null;
-                String port = String.valueOf(info.loadLabel(this)).replaceAll("(?i)^hdmi\\s*(\\d)", "HDMI $1");
-                String label = custom != null && custom.length() > 0 ? String.valueOf(custom) : Cec.name(this, port);
-                out.add(new String[]{info.getId(), label, port});
-            }
+            collectKnownInputs(tim.getTvInputList(), out);
         } catch (RuntimeException ignored) {
         }
         return out;
     }
 
+    private void collectKnownInputs(List<TvInputInfo> list, List<String[]> out) {
+        if (list == null) return;
+        for (TvInputInfo info : list) {
+            if (Build.VERSION.SDK_INT >= 24 && info.isHidden(this)) continue;
+            if (!HomeKeys.allowed(this, "input:" + info.getId())) continue;
+            if (!info.isPassthroughInput()) {
+                if (ControlCenter.builtInTuner(info))
+                    out.add(new String[]{info.getId(), getString(R.string.input_channels), String.valueOf(info.loadLabel(this))});
+                continue;
+            }
+            CharSequence custom = Build.VERSION.SDK_INT >= 24 ? info.loadCustomLabel(this) : null;
+            String port = String.valueOf(info.loadLabel(this)).replaceAll("(?i)^hdmi\\s*(\\d)", "HDMI $1");
+            String label = custom != null && custom.length() > 0 ? String.valueOf(custom) : Cec.name(this, port);
+            out.add(new String[]{info.getId(), label, port});
+        }
+    }
+
     private void refreshLive(boolean announce) {
         final int gen = liveGen;
         worker.execute(() -> {
-            final List<String[]> now = liveInputs();
-            cachedInputs = allKnownInputs();
+            final List<String[]> now = new ArrayList<>();
+            final List<String[]> inputs = new ArrayList<>();
+            if (tim != null) {
+                try {
+                    List<TvInputInfo> list = tim.getTvInputList();
+                    readInputsFrom(list, now);
+                    collectKnownInputs(list, inputs);
+                } catch (RuntimeException ignored) {
+                    now.clear();
+                }
+            }
             runOnUiThread(() -> {
-                if (gen == liveGen && !isDestroyed()) applyLive(now, announce);
+                if (gen != liveGen || isDestroyed()) return;
+                cachedInputs = inputs;
+                applyLive(now, announce);
             });
         });
     }
 
-    /** A set-top box or console just woke up: it takes the first tile and says so. */
+    /** Never redirect a pending OK when a source appears. */
     private void applyLive(List<String[]> now, boolean announce) {
         StringBuilder a = new StringBuilder(), b = new StringBuilder();
         for (String[] x : live) a.append(x[0]).append('|');
@@ -9729,21 +10207,36 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         for (String[] x : now) if (a.indexOf(x[0] + "|") < 0) fresh = x[1];
         live.clear();
         live.addAll(now);
-        if (apps.isEmpty() || editing) return;
-        populate();
-        if (settings.isOpen()) home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-        if (announce && fresh != null) {
-            hud(R.drawable.ic_hdmi, getString(R.string.input_is_on, fresh));
-            if (!ccOpen && zone == GRID) focusGrid(0);
+        if (apps.isEmpty()) return;
+        if (editing || batchMode || resumed && !cells.isEmpty() && !introPending && splash == null) {
+            gridChanges = true;
+        } else {
+            populate();
         }
+        if (announce && fresh != null && !ccOpen && !overlayOpen())
+            hud(R.drawable.ic_hdmi, getString(R.string.input_ready_now, fresh));
     }
 
     // ---- Control Center ----------------------------------------------------------------------
 
     private final Runnable delayedCloseCc = () -> closeCc(false);
 
+    /** Keep the board and its sheets off the cold path. Insert at the original layer,
+     * below Settings and dialogs, even if another overlay was added since startup. */
+    ControlCenter controlCenter() {
+        if (cc == null) {
+            cc = new ControlCenter(this, this);
+            root.addView(cc.panel, root.indexOfChild(settings.panel), match());
+            cc.top(dock);
+            MediaWatch.Playing current = MediaWatch.now(this);
+            if (current != null && current.controller != null) cc.music(current);
+        }
+        return cc;
+    }
+
     private void openCc(boolean inputs) {
         handler.removeCallbacks(delayedCloseCc);
+        handler.removeCallbacks(warmCc);
         if (ccOpen) return;
         if (Profiles.kids(this)) {
             if (Profiles.hasPin(this)) guarded(() -> openCcNow(inputs));
@@ -9754,53 +10247,43 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     private void openCcNow(boolean inputs) {
         handler.removeCallbacks(delayedCloseCc);
+        handler.removeCallbacks(warmCc);
         if (ccOpen) return;
         // close any open overlays/settings so Control Center never opens behind them
         if (settings.isOpen()) closeSettings();
         closeOverlays();
-        if (editing) stopEdit();
+        if (editing) cancelEdit();
         stopPreview();
         beforeCc = getCurrentFocus();
         ccOpen = true;
         handler.removeCallbacks(rack);
         handler.removeCallbacks(goPhoto);
         home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-        // the frost settles over a still home screen (scaling it would re-rasterise all its text
-        // every frame); once the frost is opaque the home screen stops drawing altogether
-        // (Light mode has the frost whole on the first frame, and the home screen stops with it)
-        if (Perf.light(this)) hideHome.run();
-        else handler.postDelayed(hideHome, ControlCenter.FROST_MS + 30);
-        bloom.setStrength(0.3f * glow(), 460);
-        cc.open(inputs);
+        backdrop.stop();
+        stack.hold(true);
+        // the short card is for over an app: on Home it's the whole Control Center at once
+        if (inputs || ccOver != null) controlCenter().open(inputs);
+        else controlCenter().openFull();
         syncTvosAerial();
     }
 
-    /** The app Control Center was opened over (Home held inside it), and its last picture beneath. */
-    private String ccOver;
-    private ImageView ccShot;
+    @Override
+    public void controlsExpanded(boolean full) {
+        handler.removeCallbacks(hideHome);
+        // Control Center is a pane at the side: Home stays in sight beside it, still, whichever is open
+        for (View v : behindCc()) v.setVisibility(View.VISIBLE);
+    }
 
-    /** Control Center over an app: the frost settles over the app's picture, never the home screen. */
+    /** Fallback when the translucent LivePanel could not open: return to the app on Back. */
+    private String ccOver;
+
     private void openCcOver(String pkg) {
         openCcOver(pkg, false);
     }
 
     private void openCcOver(String pkg, boolean inputs) {
-        if (settings.isOpen()) closeSettings();
-        closeOverlays();
-        releaseTvosAerial();
-        for (View v : behindCc()) v.setVisibility(View.INVISIBLE);
-        android.graphics.Bitmap shot = Previews.fresh(pkg);
-        if (shot != null) {
-            if (ccShot == null) {
-                ccShot = new ImageView(this);
-                ccShot.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                root.addView(ccShot, root.indexOfChild(cc.panel), match());
-            }
-            ccShot.setImageBitmap(shot);
-            ccShot.setVisibility(View.VISIBLE);
-        }
-        openCc(inputs);
         ccOver = pkg;
+        openCc(inputs);
     }
 
     /** Control Center put away as Back does it: opened over an app, that app comes straight back. */
@@ -9813,6 +10296,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private void backToCcApp() {
         String over = ccOver;
         ccOver = null;
+        if (over == null || !HomeKeys.allowed(this, over)) {
+            closeCc(true);
+            return;
+        }
         Intent again = getPackageManager().getLeanbackLaunchIntentForPackage(over);
         if (again == null) again = getPackageManager().getLaunchIntentForPackage(over);
         if (again != null) {
@@ -9836,15 +10323,11 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         ccOpen = false;
         ccOver = null;
         unlockedUntil = 0;
-        if (ccShot != null) {
-            ccShot.setImageDrawable(null);
-            ccShot.setVisibility(View.GONE);
-        }
         handler.removeCallbacks(hideHome);
         for (View v : behindCc()) v.setVisibility(View.VISIBLE);
         home.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         cc.close(animate, null);
-        bloom.setStrength(glow(), animate ? 560 : 0);
+        syncStackHold();
         if (beforeCc == null || !beforeCc.isShown() || !beforeCc.requestFocus()) focusGrid(gridAt);
         beforeCc = null;
         wake();
@@ -9860,10 +10343,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     @Override
     public void nowPlaying() {
         closeCc(false);
-        // the tile asks for the music back too, if it was minimised
-        minimisedPkg = null;
         openNowPlaying();
-        updateListening();
     }
 
     @Override
@@ -9903,7 +10383,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (ccOpen) closeCc(false);
         if (switcher != null && switcher.isOpen()) closeSwitcher();
         closeOverlays();
-        if (editing) stopEdit();
+        if (editing) cancelEdit();
         if (batchMode) endHomeBatch();
         if (quietScreen) wakeQuietScreen();
         if (photo) setPhoto(false);
@@ -9940,6 +10420,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         st.stop();
         root.removeView(st);
+        st.release();
         for (View v : behindCc()) v.setVisibility(View.VISIBLE);
         home.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         backdrop.restoreLiveState();
@@ -9951,6 +10432,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         View ret = beforeSaver;
         beforeSaver = null;
         if (ret == null || !ret.isShown() || !ret.requestFocus()) focusGrid(gridAt);
+        if (tickMissed && resumed && !photo && !quietScreen) tick();
         wake();
     }
 
@@ -9963,11 +10445,13 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         av.release();
         root.removeView(av);
         syncWallLogo();
+        if (story != null) story.overVideo(false);
         if (story != null && backdrop != null && backdrop.wallpaper() != null) story.set(backdrop.wallpaper(), false);
     }
 
     private void syncTvosAerial() {
         if (isDestroyed() || root == null || backdrop == null) return;
+        if (tvosAerial == null && !Prefs.tvosLiveAerial(this)) return;
         boolean switcherBusy = switcher != null && (switcher.isOpen() || switcher.isClosing() || switcher.isLaunching());
         boolean want = Prefs.tvosLiveAerial(this) && resumed
                 && (allApps == null || !allApps.isOpen()) && !watchOpen()
@@ -9999,12 +10483,14 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                     if (story != null && v != null) {
                         story.set(getString(R.string.aerial_by_apple), v.label, "", "", 0, photo);
                     }
+                    if (story != null) story.overVideo(true);
                 }
 
                 @Override
                 public void lost() {
                     if (tvosAerial != ref[0]) return;
                     syncWallLogo();
+                    if (story != null) story.overVideo(false);
                     if (story != null && backdrop != null && backdrop.wallpaper() != null) {
                         story.set(backdrop.wallpaper(), photo);
                     }
@@ -10105,7 +10591,8 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (resumed) {
             backdrop.start();
             syncTvosAerial();
-            if (Prefs.on(this, Prefs.STACK_AUTO) && fyW.getVisibility() == View.VISIBLE) stack.start();
+            if (Prefs.on(this, Prefs.STACK_AUTO) && stackOnHome()) stack.start();
+            if (tickMissed && !photo && saverPreview == null) tick();
             wake();
         }
     }
@@ -10117,7 +10604,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     @Override
     public void requestPermission(String permission, int code) {
-        if (Build.VERSION.SDK_INT >= 23) requestPermissions(new String[]{permission}, code);
+        if (Build.VERSION.SDK_INT >= 23) requestPermissions(WifiApproval.permissions(permission), code);
     }
 
     @Override
@@ -10147,9 +10634,32 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
     private boolean clockFmt24;
     private Locale clockFmtLocale;
     private String[] clockAmPm;
+    private boolean tickMissed;
 
     private void tick() {
+        // while the full-screen screensaver preview or screen-off curtain covers Home, leave hidden Home widgets quiet
+        if (saverPreview != null || quietScreen) {
+            tickMissed = true;
+            return;
+        }
         Calendar now = Calendar.getInstance();
+        if (photo) {
+            tickMissed = true;
+            story.tick(now);
+            if (tvosAerial != null) tvosAerial.setRest(Sun.phase(System.currentTimeMillis()) == Sun.Phase.NIGHT ? 0.18f : 0f);
+            watchSky();
+            if (resumed && Prefs.on(this, Prefs.WEATHER) && Weather.due(this)) {
+                final Context app = getApplicationContext();
+                weatherWorker.execute(() -> {
+                    if (Weather.refresh(app)) runOnUiThread(() -> {
+                        if (isDestroyed()) return;
+                        showWeather();
+                    });
+                });
+            }
+            return;
+        }
+        tickMissed = false;
         boolean h24 = DateFormat.is24HourFormat(this);
         Locale curLocale = Locale.getDefault();
         if (clockFmt == null || clockFmt24 != h24 || !curLocale.equals(clockFmtLocale)) {
@@ -10158,6 +10668,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             clockFmt = new SimpleDateFormat(h24 ? "H:mm" : "h:mm", curLocale);
             clockAmPm = new java.text.DateFormatSymbols(curLocale).getAmPmStrings();
         }
+        clockFmt.setTimeZone(now.getTimeZone());
         String t = clockFmt.format(now.getTime());
         setIfChanged(stTime, h24 ? t : t + " " + clockAmPm[now.get(Calendar.AM_PM)]);
         int hour = now.get(Calendar.HOUR_OF_DAY);
@@ -10169,19 +10680,23 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         boolean showName = !pname.isEmpty() && !getString(R.string.me).equalsIgnoreCase(pname);
         setIfChanged(hello, showName ? greet + ", " + pname : greet);
         refreshProfileIdentity();
-        setIfChanged(dateLine, Words.date("EEEE, d MMMM", now.getTimeInMillis()));
+        setIfChanged(dateLine, Words.date("EEE d MMM", now.getTimeInMillis()));
         if (ccOpen) cc.tick(now);
-        if (photo) story.tick(now);
         if (tvosAerial != null) tvosAerial.setRest(Sun.phase(System.currentTimeMillis()) == Sun.Phase.NIGHT ? 0.18f : 0f);
         // the sky and your day every minute; habits only when the hour turns. Not while home is
         // behind something: coming back, onResume reads them all (it used to be done twice in a row)
         if (resumed) {
             refreshStatus();
             refreshWidgets(lastHour != -1 && hour != lastHour);
+            refreshDaily(HomeArrangement.DAILY_DATE);
+            refreshDaily(HomeArrangement.DAILY_AUDIO);
+            refreshDaily(HomeArrangement.DAILY_NEWS);
+            checkNews();
+            pollBluetooth();
         }
         watchSky();
         showWeather();
-        if (resumed && Prefs.on(this, Prefs.WEATHER)) {
+        if (resumed && Prefs.on(this, Prefs.WEATHER) && Weather.due(this)) {
             final Context app = getApplicationContext();
             weatherWorker.execute(() -> {
                 if (Weather.refresh(app)) runOnUiThread(() -> {
@@ -10252,7 +10767,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             settings.go(page != null ? page : "");
             return;
         }
-        if (editing) stopEdit();
+        if (editing) cancelEdit();
         if (batchMode) endHomeBatch();
         stopPreview();
         beforeSettings = getCurrentFocus();
@@ -10260,12 +10775,12 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         handler.removeCallbacks(goPhoto);
         home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
         stack.hold(true);
+        backdrop.stop();
         if (page != null) settings.open(page);
         else settings.open();
         syncTvosAerial();
-        // as with Control Center, nothing under the frost keeps drawing
-        if (Perf.light(this)) hideHome.run();
-        else handler.postDelayed(hideHome, 300);
+        if (Ui.calm()) hideHome.run();
+        else handler.postDelayed(hideHome, 180);
     }
 
     private void closeSettings() {
@@ -10279,12 +10794,13 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         for (View v : behindCc()) v.setVisibility(View.VISIBLE);
         home.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         syncStackHold();
-        if (beforeSettings == null || !beforeSettings.isShown() || !beforeSettings.requestFocus()) focusGrid(gridAt);
+        if (!(shortcutChosen && focusShortcut()) &&
+                (beforeSettings == null || !beforeSettings.isShown() || !beforeSettings.requestFocus())) focusGrid(gridAt);
+        shortcutChosen = false;
         wake();
         syncBackdrop();
     }
 
-    /** A setting just changed: put it into effect straight away. */
     /**
      * The photograph's steady softness for its pre-mixed resting copy: sharp (0) in tvOS Ultra 4K
      * so Top Shelf dimming never remakes the bitmap on every dock hop.
@@ -10305,6 +10821,20 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         return Prefs.on(this, Prefs.PHOTO_SHARP) ? 0.12f : 0.38f;
     }
 
+    /** The shading, glow and softness that go with the wallpaper chosen. */
+    private void syncWallLook() {
+        if (scrim != null) {
+            scrim.setCinemaMode(tvosCinema());
+            scrim.setPureBlack(Prefs.on(this, Prefs.BLACK));
+        }
+        syncBloomVisibility();
+        backdrop.setSteadyDefocus(steadyHomeDefocus());
+        if (!racked) backdrop.setDefocus(homeDefocus(), 400);
+    }
+
+    /** A setting just changed: put it into effect straight away. */
+    private boolean shortcutChosen;
+
     private void applySetting(String what) {
         switch (what) {
             case "home_appearance":
@@ -10317,20 +10847,21 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 if (!racked) backdrop.setDefocus(homeDefocus(), 400);
                 break;
             case "tiles":
-                switcher.forget();
-                if (allApps != null) allApps.trim();
-                // falls through: the grid is rebuilt too
             case "inputs":
-                // an input shown again (or its live picture switched): the switched-on list read afresh off-thread
-                stopPreview();
-                liveGen++;
-                refreshLive(false);
-                // falls through: the grid is rebuilt
             case "names":
             case "apps":
+                if ("tiles".equals(what)) {
+                    switcher.forget();
+                    if (allApps != null) allApps.trim();
+                }
+                if ("inputs".equals(what)) {
+                    stopPreview();
+                    liveGen++;
+                    refreshLive(false);
+                }
                 populate();
-                // populate() refocuses the grid; the settings list keeps focus while it's open
-                if (settings.isOpen()) home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+                // populate() refocuses the grid; settings and welcome keep focus while open
+                if (settings.isOpen() || (welcome != null && welcome.isOpen())) home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
                 break;
             case "tint":
                 backdrop.syncAmbientTint();
@@ -10340,17 +10871,13 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 if (settings != null && settings.panel != null) invalidateGlass(settings.panel);
                 break;
             case "a11y":
-                Ui.syncPrefs(this);
-                backdrop.syncAmbientTint();
                 applyLight();
                 for (Cell c : cells) c.sig = null;
                 clearCellPool();
                 if (allApps != null) allApps.trim();
                 populate();
-                if (settings.isOpen()) {
-                    settings.refresh();
-                    home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-                }
+                // The row that changed the preset rebuilds Settings and restores its own focus.
+                if (settings.isOpen()) home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
                 invalidateGlass(root);
                 break;
             case "actions":
@@ -10367,15 +10894,37 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 // its tile comes or goes; switched off, the screen and everything it fetched go with it
                 if (!Prefs.watch(this)) watchOff();
                 populate();
-                if (settings.isOpen()) home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+                if (settings.isOpen() || (welcome != null && welcome.isOpen())) home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+                break;
+            case "news":
+                if (newsCell() != null) headlines().check();
+                turnNews();
                 break;
             case "stack":
-                if (Prefs.on(this, Prefs.STACK_AUTO) && fyW.getVisibility() == View.VISIBLE) stack.start();
+                if (Prefs.on(this, Prefs.STACK_AUTO) && stackOnHome()) stack.start();
                 else stack.stop();
+                break;
+            case HomeShortcut.KEY:
+                shortcutChosen = true;
+                stack.pinned = false;
+                stackReady = false;
+                stack.setSlides(Collections.emptyList());
+                applyLayout();
+                populate();
+                if (!HomeShortcut.id(this).isEmpty()) {
+                    stackReady = stack.pinned = true;
+                    stack.setSlides(Collections.singletonList(shortcutCard()));
+                }
+                refreshWidgets(true);
+                break;
+            case "home_tabs":
+                populate();
+                if (settings.isOpen() || (welcome != null && welcome.isOpen())) home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
                 break;
             case "widgets":
                 TopShelf.clearCache();
                 hideShelf();
+                if (inlineMask() != 0 || hasDailyWidget() || HomeArrangement.any(prefs)) populate(false);
                 layoutWidgets(true);
                 for (Widget w : widgets) w.setAlpha(dashboard ? 1f : 0f);
                 if (!widgets.isEmpty()) refreshWidgets(true);
@@ -10391,7 +10940,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 populate();
                 // widgets back: the stack is dealt again, now that its pages have a size to draw at
                 if (!widgets.isEmpty()) refreshWidgets(true);
-                if (settings.isOpen()) home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+                if (settings.isOpen() || (welcome != null && welcome.isOpen())) home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
                 break;
             case "sources":
                 // Keep Pure Black / aerial / logo state in sync when sources and black change together (e.g. Drop)
@@ -10416,13 +10965,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 syncTvosAerial();
                 break;
             case "tvos_wall":
-                if (scrim != null) {
-                    scrim.setCinemaMode(tvosCinema());
-                    scrim.setPureBlack(Prefs.on(this, Prefs.BLACK));
-                }
-                syncBloomVisibility();
-                backdrop.setSteadyDefocus(steadyHomeDefocus());
-                if (!racked) backdrop.setDefocus(homeDefocus(), 400);
+                syncWallLook();
                 syncTvosAerial();
                 break;
             case "dlna":
@@ -10440,6 +10983,19 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 break;
             case "profile":
                 // another person's home screen: rebuilt from their own settings
+                profileGeneration++;
+                layoutUndo = null;
+                stackReady = todayReady = todayKnown = false;
+                // the other profile's day isn't this one's
+                late[2] = late[3] = null;
+                lately = null;
+                for (SmartStack s : beside) s.setSlides(Collections.emptyList());
+                stack.setSlides(Collections.emptyList());
+                for (Cell cell : cells) if (cell.span != HomeGrid.SMALL) {
+                    cell.sig = null;
+                    cell.card.release();
+                }
+                clearCellPool();
                 prefs = Prefs.of(this);
                 unlockedUntil = 0;
                 beforeSettings = null;
@@ -10484,21 +11040,26 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                     }
                 }
                 backdrop.reload();
-                cc.picksChanged();
-                cc.refresh();
+                if (cc != null) {
+                    cc.picksChanged();
+                    cc.refresh();
+                }
                 showWeather();
                 // their own Smart Stack (what they watch, what they turned down) and Top Shelf, not
                 // the last person's until the next press of Home
                 TopShelf.clearCache();
                 hideShelf();
                 if (!widgets.isEmpty()) refreshWidgets(true);
-                // the music card read again for this person: a kids' profile doesn't see what it hides
-                minimisedPkg = null;
+                // what plays, read again for this person: a kids' profile doesn't see what it hides
                 updateListening();
                 // and their own recent apps, read afresh (a kids' profile without what it hides)
                 recentCache = null;
                 recentAt = 0;
-                openWhenWarm = false;
+                cancelRecents();
+                faces.clear();
+                keptFaces = Collections.emptyMap();
+                keptStamps = Collections.emptyMap();
+                switcher.forget();
                 if (!apps.isEmpty()) warmRecents(false);
                 break;
             case "shelf":
@@ -10507,10 +11068,12 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 if (Prefs.on(this, Prefs.TOP_SHELF) && zone == GRID && rowOf(gridAt) == 0 && !cells.isEmpty()) shelfFor(gridAt);
                 break;
             case "parallax":
+                Card.parallax = !Ui.calm() && Prefs.on(this, Prefs.PARALLAX);
+                break;
             case "light":
                 applyLight();
                 if (allApps != null) allApps.trim();
-                // tiles sway or stay still with it, and the banners are read again at the size this mode keeps
+                // Banners are read again at the size this mode keeps.
                 populate();
                 reloadApps(true);
                 invalidateGlass(root);
@@ -10523,7 +11086,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             case "photos":
             case "daily":
                 // pure black, your own photos only, Picture of the Day, or one removed: the wall moves on to the new set
-                if (scrim != null) scrim.setPureBlack(Prefs.on(this, Prefs.BLACK));
+                syncWallLook();
                 syncTvosAerial();
                 syncWallLogo();
                 backdrop.reload();
@@ -10540,7 +11103,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 TopShelf.clearCache();
                 hideShelf();
                 if (Prefs.on(this, Prefs.TOP_SHELF) && zone == GRID && rowOf(gridAt) == 0 && !cells.isEmpty()) shelfFor(gridAt);
-                cc.picksChanged();
+                if (cc != null) cc.picksChanged();
                 refreshWidgets(true);
                 break;
             case "weather":
@@ -10620,27 +11183,39 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         }
     }
 
+    /** The weather pictures now in the status bar and in the sky widget. */
+    private int wxIcon, skyIcon;
+
     private void showWeather() {
         if (isDestroyed()) return;
-        Weather.Now w = Prefs.on(this, Prefs.WEATHER) ? Weather.now(this) : null;
+        Weather.Now w = Weather.visible(this);
         if (w == null) {
             stWx.setVisibility(View.GONE);
             stTemp.setVisibility(View.GONE);
-            skyWx.setVisibility(View.GONE);
-            skyTemp.setVisibility(View.GONE);
+            showSkyWeather(null);
             story.weather(null);
             return;
         }
-        stWx.setImageResource(w.icon());
-        stTemp.setText(w.temp + "°");
+        // the same picture set again would be read again and laid out again
+        if (wxIcon != w.icon()) stWx.setImageResource(wxIcon = w.icon());
+        setIfChanged(stTemp, w.temp + "°");
         stWx.setVisibility(View.VISIBLE);
         stTemp.setVisibility(View.VISIBLE);
-        skyWx.setImageResource(w.icon());
-        skyTemp.setText(w.temp + "°");
-        skyWx.setVisibility(View.VISIBLE);
-        skyTemp.setVisibility(View.VISIBLE);
+        showSkyWeather(w);
         if (weatherSheet.isOpen()) weatherSheet.show(true);
         story.weather(w);
+    }
+
+    private void showSkyWeather(Weather.Now w) {
+        late[1] = widgetOnHome(0) ? null : () -> showSkyWeather(w);
+        if (late[1] != null) return;
+        if (w != null) {
+            if (skyIcon != w.icon()) skyWx.setImageResource(skyIcon = w.icon());
+            setIfChanged(skyTemp, w.temp + "°");
+        }
+        skyWx.setVisibility(w != null ? View.VISIBLE : View.GONE);
+        skyTemp.setVisibility(w != null ? View.VISIBLE : View.GONE);
+        refreshGridSky();
     }
 
     private int statusGen;
@@ -10667,9 +11242,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             final boolean fOnline = online, fBt = btOn, fVpn = vpnOn;
             runOnUiThread(() -> {
                 if (gen != statusGen || isDestroyed()) return;
-                stWifi.setImageAlpha(fOnline ? 255 : 80);
-                stBt.setImageAlpha(fBt ? 255 : 80);
-                stVpn.setVisibility(fVpn ? View.VISIBLE : View.GONE);
+                int wa = fOnline ? 255 : 80, ba = fBt ? 255 : 80, vv = fVpn ? View.VISIBLE : View.GONE;
+                if (stWifi.getImageAlpha() != wa) stWifi.setImageAlpha(wa);
+                if (stBt.getImageAlpha() != ba) stBt.setImageAlpha(ba);
+                if (stVpn.getVisibility() != vv) stVpn.setVisibility(vv);
             });
         });
     }
@@ -10779,23 +11355,29 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     /** Moves the boot bar on real milestones: photograph decoded, apps and artwork built, first frame drawn. */
     private void progressSplash() {
-        if (splash == null) return;
+        if (splash == null || splashFinishing || revealQueued) return;
         if (!wallReady && !appsReady) {
             splash.setProgress(0.2f, getString(R.string.waking_up));
         } else if (!appsReady) {
             splash.setProgress(0.48f, getString(R.string.arranging_your_apps));
-        } else if (!wallReady) {
-            splash.setProgress(0.52f, getString(R.string.developing_the_photographs));
         } else {
+            revealQueued = true;
             splash.setProgress(0.8f, getString(R.string.polishing_the_glass));
-            // after the next layout, while the tiles on screen are painted behind it; then reveal
+            // On the fast path draw Home in the first laid-out frame. Painting
+            // a full-screen splash over it would cost another traversal and a
+            // second frame before the viewer can see the focused tile.
+            if (quickReveal(splash)) {
+                introPending = false;
+                backdrop.setDefocus(homeDefocus(), 0);
+                restoreChrome();
+                splash.setVisibility(View.INVISIBLE);
+            }
+            // Keep completion, launch intents and the timing report after layout.
             page.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
                 @Override
                 public boolean onPreDraw() {
                     page.getViewTreeObserver().removeOnPreDrawListener(this);
-                    long held = SystemClock.uptimeMillis() - splashAt;
-                    // a moment for the sun to be seen rising, no more: ready means home
-                    handler.postDelayed(HomeActivity.this::finishSplash, Math.max(0, (splash != null && splash.quick ? 0 : 600) - held));
+                    handler.post(HomeActivity.this::finishSplash);
                     return true;
                 }
             });
@@ -10803,10 +11385,35 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         }
     }
 
+    private boolean quickReveal(Splash s) {
+        return appsReady && !cells.isEmpty() && (s.quick || Ui.reduceMotion || Ui.light) && !Welcome.due(this);
+    }
+
+    private void restoreChrome() {
+        // the landing never played (no frames came): the home screen its intro would fade in, shown now
+        if ((dock ? dockGlass : status).getAlpha() == 0f) {
+            for (View v : new View[]{sidebar, status, greeting, skyW, fyW, tdW, hubW, moreW, homeTabs, topCc, topFind, topApps, topSettings, dockGlass}) if (v != null) v.setAlpha(1f);
+            if (dock) {
+                sideShown(false, false);
+                topShown(false, false);
+            }
+            bloom.setStrength(glow(), 0);
+        }
+    }
+
     private void finishSplash() {
-        if (splash == null || splashFinishing) return;
+        if (isDestroyed() || splash == null || splashFinishing) return;
         splashFinishing = true;
         final Splash s = splash;
+        // Replaying the landing after process reclamation hides usable tiles and eats the first press.
+        if (s.getVisibility() == View.INVISIBLE || quickReveal(s)) {
+            if (introPending) {
+                introPending = false;
+                backdrop.setDefocus(homeDefocus(), 0);
+            }
+            splashGone(s);
+            return;
+        }
         s.finish(getString(R.string.welcome_home_2), this::startIntro, () -> splashGone(s));
         // its landing animation needs frames; should none come (Aura started under an app, a busy
         // TV), the loading screen still goes, so it can never hold the remote
@@ -10824,20 +11431,13 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         splash = null;
         long now = SystemClock.uptimeMillis();
         homeAt = now;
+        if (savedApps != null) handler.postDelayed(validateApps, 350);
         // Android's own "Fully drawn" line in its log, for the same moment
         reportFullyDrawn();
         Trouble.started(this, now - createdAt, appsAt > 0 ? appsAt - createdAt : -1, appsLoadMs, appsCount,
                 wallAt > 0 ? wallAt - createdAt : -1);
-        // the landing never played (no frames came): the home screen its intro would fade in, shown now
-        if ((dock ? dockGlass : status).getAlpha() == 0f) {
-            for (View v : new View[]{sidebar, status, miniPill, greeting, skyW, fyW, tdW, hubW, gridLabel, homeTabs, topCc, topFind, topApps, topSettings, dockGlass, listenW}) if (v != null) v.setAlpha(1f);
-            if (dock) {
-                sideShown(false, false);
-                topShown(false, false);
-            }
-            bloom.setStrength(glow(), 0);
-        }
-        if (Welcome.due(this)) openWelcome();
+        restoreChrome();
+        if (Welcome.due(this) || Welcome.resuming(this)) openWelcome();
         else {
             wake();
             // started with a specific action while Aura wasn't running (screensaver settings, Apps key, Control Center over an app)
@@ -10856,9 +11456,13 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     private Welcome welcome;
 
-    /** The one-time welcome over the frosted wall; built now, dropped when done. */
+    /** The one-time welcome; built now, dropped when done. */
     private void openWelcome() {
         openWelcome(0);
+    }
+
+    void openComputerSetup() {
+        if (!Profiles.kids(this)) openWelcome(6);
     }
 
     private void openWelcome(int start) {
@@ -10874,25 +11478,32 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         stack.hold(true);
         welcome = new Welcome(this, backdrop, new Welcome.Host() {
             @Override
-            public List<AppRepo.App> sample() {
+            public List<AppRepo.App> sample(int n) {
                 List<AppRepo.App> out = new ArrayList<>();
                 // apps nearly everyone knows show the looks best, then whatever is first on this TV
                 for (String pkg : new String[]{"com.netflix.ninja", "com.google.android.youtube.tv", "com.amazon.firetv.youtube",
                         "com.amazon.amazonvideo.livingroom", "com.amazon.avod.thirdpartyclient", "com.amazon.avod", "in.startv.hotstar"}) {
                     AppRepo.App a = find(pkg);
-                    if (a != null && out.size() < 4 && !out.contains(a)) out.add(a);
+                    if (a != null && out.size() < n && !out.contains(a)) out.add(a);
                 }
                 for (String tag : AppRepo.order(prefs)) {
                     AppRepo.App a = find(tag);
-                    if (a != null && out.size() < 4 && !out.contains(a)) out.add(a);
+                    if (a != null && out.size() < n && !out.contains(a)) out.add(a);
                 }
-                for (AppRepo.App a : apps) if (out.size() < 4 && !out.contains(a)) out.add(a);
+                for (AppRepo.App a : apps) if (out.size() < n && !out.contains(a)) out.add(a);
                 return out;
             }
 
             @Override
             public void applied(String what) {
                 applySetting(what);
+                // a new layout shows Home's background again: not while the welcome covers it
+                if (welcome != null && welcome.isOpen()) for (View v : behindCc()) v.setVisibility(View.INVISIBLE);
+            }
+
+            @Override
+            public void leaving() {
+                for (View v : behindCc()) v.setVisibility(View.VISIBLE);
             }
 
             @Override
@@ -10902,7 +11513,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
                 for (View v : behindCc()) v.setVisibility(View.VISIBLE);
                 home.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
                 syncStackHold();
-                focusGrid(0);
+                focusGrid(start == WhatsNew.PAGE ? gridAt : 0);
                 wake();
             }
 
@@ -10922,7 +11533,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
 
     /** Keeps the interface invisible under the boot screen so nothing pops as it dissolves. */
     private void hideForIntro() {
-        for (View v : new View[]{sidebar, status, miniPill, greeting, skyW, fyW, tdW, hubW, gridLabel, homeTabs, topCc, topFind, topApps, topSettings, dockGlass, listenW}) if (v != null) v.setAlpha(0f);
+        for (View v : new View[]{sidebar, status, greeting, skyW, fyW, tdW, hubW, moreW, homeTabs, topCc, topFind, topApps, topSettings, dockGlass}) if (v != null) v.setAlpha(0f);
         bloom.setStrength(0f, 0);
     }
 
@@ -10951,11 +11562,10 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             if (zone == GRID && !cells.isEmpty()) shelfFor(gridAt);
         }
         if (quiet) {
-            for (View v : new View[]{greeting, gridLabel, homeTabs, dockGlass}) if (v != null) enter(v, 0, 0, 200, 540);
+            for (View v : new View[]{greeting, homeTabs, dockGlass}) if (v != null) enter(v, 0, 0, 200, 540);
             if (!dock) {
                 enter(sidebar, 0, 0, 200, 540);
                 enter(status, 0, 0, 200, 540);
-                if (miniPill != null) enter(miniPill, 0, 0, 200, 540);
             }
             for (Widget w : widgets) enter(w, 0, 0, 200, 540);
             backdrop.setDefocus(homeDefocus(), 700);
@@ -10965,13 +11575,11 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
         if (!dock) {
             enter(sidebar, -Ui.dp(24), 0, 180, 620);
             enter(status, 0, -Ui.dp(10), 220, 580);
-            if (miniPill != null) enter(miniPill, 0, -Ui.dp(10), 220, 580);
         } else {
             enter(dockGlass, 0, Ui.dp(16), 200, 600);
         }
         enter(greeting, 0, Ui.dp(14), 200, 640);
         for (int i = 0; i < widgets.size(); i++) enter(widgets.get(i), 0, Ui.dp(18), 260 + i * 65L, 640);
-        enter(gridLabel, 0, Ui.dp(8), 360, 540);
         // the categories stand centered over the grid: they rise smoothly into place
         enter(homeTabs, 0, Ui.dp(8), 360, 540);
         handler.postDelayed(() -> {
@@ -11013,7 +11621,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             c.setScaleY(1f);
             // tiles below the screen are simply there: animating what can't be seen only costs frames
             if (cellY(i) > screen) {
-                c.setAlpha(risenAlpha(i));
+                c.setAlpha(1f);
                 continue;
             }
             c.setAlpha(0f);
@@ -11036,7 +11644,7 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             for (int n = 0; n < goingCount; n++) {
                 Cell c = going[n];
                 float f = ease.getInterpolation(Math.max(0f, Math.min(1f, (t - wait - order[n] * step) / dur)));
-                c.setAlpha(f * risenAlpha(goingIdx[n]));
+                c.setAlpha(f);
                 if (quiet) continue;
                 float s = 0.94f + 0.06f * f;
                 c.setScaleX(s);
@@ -11044,11 +11652,6 @@ public class HomeActivity extends Activity implements Backdrop.Listener, Control
             }
         });
         rise.start();
-    }
-
-    /** A tile's light once risen: on category rows, its row's light now (tiles slid out of sight stay out of sight). */
-    private float risenAlpha(int idx) {
-        return rows && idx >= 0 && idx < colIdx.length ? rowAlpha(idx) : 1f;
     }
 
     // ---- misc --------------------------------------------------------------------------------

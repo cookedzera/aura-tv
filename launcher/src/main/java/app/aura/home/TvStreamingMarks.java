@@ -45,23 +45,23 @@ final class TvStreamingMarks {
     }
 
     private static final class Marks {
-        static final Tiles.Painter NETFLIX = GlassAppMark.centered(netflix(), 0.66f);
-        static final Tiles.Painter PRIME_VIDEO = GlassAppMark.centered(primeVideo(), 0.92f);
-        static final Tiles.Painter YOUTUBE = GlassAppMark.centered(youtube(), 0.76f);
-        static final Tiles.Painter YOUTUBE_MUSIC = GlassAppMark.centered(youtubeMusic(), 0.61f);
-        static final Tiles.Painter YOUTUBE_KIDS = GlassAppMark.centered(youtubeKids(), 0.92f);
-        static final Tiles.Painter YOUTUBE_TV = GlassAppMark.centered(youtubeTv(), 0.86f);
-        static final Tiles.Painter DISNEY_PLUS = GlassAppMark.centered(disneyPlus(), 0.89f);
+        static final Tiles.Painter NETFLIX = GlassAppMark.centered(TvStreamingMarks::netflix, 0.66f);
+        static final Tiles.Painter PRIME_VIDEO = GlassAppMark.lettering(TvStreamingMarks::primeVideo, 0.92f);
+        static final Tiles.Painter YOUTUBE = GlassAppMark.centered(TvStreamingMarks::youtube, 0.76f);
+        static final Tiles.Painter YOUTUBE_MUSIC = GlassAppMark.centered(TvStreamingMarks::youtubeMusic, 0.61f);
+        static final Tiles.Painter YOUTUBE_KIDS = GlassAppMark.lettering(TvStreamingMarks::youtubeKids, 0.92f);
+        static final Tiles.Painter YOUTUBE_TV = GlassAppMark.lettering(TvStreamingMarks::youtubeTv, 0.86f);
+        static final Tiles.Painter DISNEY_PLUS = GlassAppMark.lettering(TvStreamingMarks::disneyPlus, 0.89f);
         static final Tiles.Painter HULU = GlassAppMark.wordmark("hulu", "sans-serif-black", Typeface.NORMAL, 0.34f);
-        static final Tiles.Painter HBO_MAX = GlassAppMark.centered(hboMax(), 0.75f);
-        static final Tiles.Painter APPLE_TV = GlassAppMark.centered(appleTv(), 0.77f);
-        static final Tiles.Painter CRUNCHYROLL = GlassAppMark.centered(crunchyroll(), 0.60f);
+        static final Tiles.Painter HBO_MAX = GlassAppMark.lettering(TvStreamingMarks::hboMax, 0.75f);
+        static final Tiles.Painter APPLE_TV = GlassAppMark.lettering(TvStreamingMarks::appleTv, 0.77f);
+        static final Tiles.Painter CRUNCHYROLL = GlassAppMark.centered(TvStreamingMarks::crunchyroll, 0.60f);
         static final Tiles.Painter TUBI = GlassAppMark.wordmark("tubi", "sans-serif-black", Typeface.NORMAL, 0.34f);
-        static final Tiles.Painter PLUTO_TV = GlassAppMark.centered(plutoTv(), 0.91f);
-        static final Tiles.Painter PEACOCK = GlassAppMark.centered(peacock(), 0.91f);
-        static final Tiles.Painter PARAMOUNT_PLUS = GlassAppMark.centered(paramountPlus(), 0.83f);
-        static final Tiles.Painter ROKU_CHANNEL = GlassAppMark.centered(rokuChannel(), 0.86f);
-        static final Tiles.Painter MX_PLAYER = GlassAppMark.centered(mxPlayer(), 0.90f);
+        static final Tiles.Painter PLUTO_TV = GlassAppMark.lettering(TvStreamingMarks::plutoTv, 0.91f);
+        static final Tiles.Painter PEACOCK = GlassAppMark.lettering(TvStreamingMarks::peacock, 0.91f);
+        static final Tiles.Painter PARAMOUNT_PLUS = GlassAppMark.lettering(TvStreamingMarks::paramountPlus, 0.83f);
+        static final Tiles.Painter ROKU_CHANNEL = GlassAppMark.lettering(TvStreamingMarks::rokuChannel, 0.86f);
+        static final Tiles.Painter MX_PLAYER = GlassAppMark.lettering(TvStreamingMarks::mxPlayer, 0.90f);
     }
 
     private static Path netflix() {

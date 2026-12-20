@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recents_clear_all">Tümünü temizle</string>
+    <string name="recents_browse">"◀ ▶ Göz at  ·  OK Aç"</string>
+    <string name="recents_close">"▲ Uygulamayı kapat  ·  ▼ Tümünü temizle"</string>
+    <string name="recents_remove">"▲ Son uygulamalardan kaldır  ·  ▼ Tümünü temizle"</string>
+    <string name="recents_clear_hint">"▲ Uygulamalara dön  ·  OK Tümünü temizle"</string>
+</resources>

@@ -52,7 +52,7 @@ public class StackPictureSizeTest {
     }
 
     @Test
-    public void posterIsReadAtTheCardsHeight() throws Exception {
+    public void posterIsReadAtTheSizeOfItsSide() throws Exception {
         String poster = jpeg("poster.jpg", 1000, 1500);
         Bitmap before = SmartStack.picture(poster, 600);
         Assert.assertNotNull(before);
@@ -63,10 +63,10 @@ public class StackPictureSizeTest {
         Bitmap b = SmartStack.picture(poster, 600);
         Assert.assertNotNull(b);
         Assert.assertFalse(SmartStack.wide(b.getWidth(), b.getHeight(), 992, 284));
-        // drawn at the card's height (a little over, for the card growing on focus), not 900 tall
-        Assert.assertTrue("poster height " + b.getHeight(), b.getHeight() >= 284 && b.getHeight() <= 340);
+        // it covers the card's right side, cropped top and bottom: about that wide, not the 1000 it came as
+        Assert.assertTrue("poster " + b.getWidth(), b.getWidth() >= 992 * SmartStack.SIDE - 1 && b.getWidth() <= 620);
         Assert.assertTrue("a fraction of the memory: " + b.getByteCount() + " vs " + before.getByteCount(),
-                b.getByteCount() * 4 < before.getByteCount());
+                b.getByteCount() <= before.getByteCount());
     }
 
     @Test

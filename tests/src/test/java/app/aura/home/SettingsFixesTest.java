@@ -94,6 +94,80 @@ public class SettingsFixesTest {
     }
 
     @Test
+    @Config(qualifiers = "w960dp-h540dp-xhdpi")
+    public void widgetLayoutActionCanRestorePagingWithoutChangingVisibility() throws Exception {
+        android.content.SharedPreferences p = Prefs.of(c);
+        p.edit().putBoolean(Prefs.GRID_PAGES, true).commit();
+        Prefs.hideWidget(c, "sky", true);
+        ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
+        HomeActivity a = ac.get();
+        run(1500);
+        SettingsPanel s = field(a, "settings");
+        call(a, "openSettingsNow", new Class<?>[]{String.class}, "widgets");
+        run(300);
+        ViewGroup rows = field(s, "rows");
+        assertTrue(rows.findViewWithTag("w:layout").performClick());
+        assertFalse(p.contains(Prefs.SKY_AT));
+        assertTrue(p.contains(HomeArrangement.POSITION[1]));
+        // a new home shows Quick Hub and keeps Today hidden: only what's shown moves
+        assertTrue(p.contains(HomeArrangement.POSITION[3]));
+        assertFalse(p.contains(HomeArrangement.POSITION[2]));
+        assertFalse(p.getBoolean(Prefs.GRID_PAGES, true));
+        HomeArrangement.Undo undo = field(a, "layoutUndo");
+        assertTrue(undo.valid(p));
+        undo.restore();
+        assertFalse(HomeArrangement.any(p));
+        assertTrue(p.getBoolean(Prefs.GRID_PAGES, false));
+        assertTrue(Prefs.hiddenWidgets(c).contains("sky"));
+    }
+
+    @Test
+    public void focusedTileResizedBeforeLayoutStaysInsideItsGap() throws Exception {
+        Card card = new Card(c, (canvas, w, h) -> {}, 0xff334455, 14);
+        card.setGrowRoom(9);
+        set(card, "risen", 1f);
+        card.layout(0, 0, 640, 420);
+        assertEquals(card.focusedScale(), card.getScaleX(), .0001f);
+        assertEquals(card.getScaleX(), card.getScaleY(), .0001f);
+        assertTrue((card.getScaleX() - 1f) * 320 < Ui.dpf(9));
+    }
+
+    @Test
+    public void cachedStackArtChangesTheSnapshotAndCanBeDiscarded() {
+        android.graphics.Bitmap art = android.graphics.Bitmap.createBitmap(40, 30, android.graphics.Bitmap.Config.ARGB_8888);
+        art.eraseColor(0xff00ff00);
+        LiveTile tile = new LiveTile(null, "Film", "Sample", "", 0xff559911, .25f, art);
+        assertTrue(tile.sameAs(new LiveTile(null, "Film", "Sample", "", 0xff559911, .25f, art)));
+        assertFalse(tile.sameAs(new LiveTile(null, "Film", "Sample", "", 0xff559911, .25f)));
+        android.graphics.Bitmap dst = android.graphics.Bitmap.createBitmap(300, 200, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas canvas = new android.graphics.Canvas(dst);
+        tile.paint(canvas, 300, 200);
+        int pixel = dst.getPixel(280, 10);
+        assertTrue(android.graphics.Color.green(pixel) > 100);
+        art.recycle();
+        tile.paint(canvas, 300, 200);
+        assertNotEquals(pixel, dst.getPixel(280, 10));
+    }
+
+    @Test
+    public void clearingStackForProfileChangeDropsActionAndSpokenTitle() {
+        SmartStack stack = new SmartStack(c, 26);
+        SmartStack.Slide s = new SmartStack.Slide();
+        s.kicker = "Watch";
+        s.title = "Previous profile";
+        s.sub = "Continue";
+        stack.setSlides(java.util.Collections.singletonList(s));
+        assertSame(s, stack.current());
+        stack.setSlides(java.util.Collections.emptyList());
+        assertNull(stack.current());
+        assertNull(stack.getContentDescription());
+        assertFalse(stack.coversOpaque());
+        stack.setSlides(java.util.Collections.singletonList(s));
+        assertTrue(stack.getContentDescription().toString().contains(s.title));
+    }
+
+    @Test
     public void stylePreviewFollowsFocusAndUpdatesWhenStyleChanges() throws Exception {
         ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
         controllers.add(ac);
@@ -127,6 +201,144 @@ public class SettingsFixesTest {
         newTiles.setFocusableInTouchMode(true);
         assertTrue(newTiles.requestFocus());
         assertEquals(View.GONE, preview.getVisibility());
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-xhdpi")
+    public void railEntersRemembersAndReturnsToTheSameOption() throws Exception {
+        ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
+        HomeActivity a = ac.get();
+        run(1500);
+        SettingsPanel s = field(a, "settings");
+        call(a, "openSettingsNow", new Class<?>[]{String.class}, (Object) null);
+        run(300);
+        SettingsRail rail = field(s, "categories");
+        ViewGroup rows = field(s, "rows");
+        View home = rail.findViewWithTag(SettingsRail.Group.HOME);
+        View apps = rail.findViewWithTag(SettingsRail.Group.APPS);
+        home.setFocusableInTouchMode(true);
+        apps.setFocusableInTouchMode(true);
+        assertTrue(home.requestFocus());
+        assertNotNull(rows.findViewWithTag("layout"));
+        assertNull(rows.findViewWithTag("remove"));
+        assertTrue(s.panel.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN)));
+        assertTrue(apps.isFocused());
+        assertNull(rows.findViewWithTag("layout"));
+        View widgets = rows.findViewWithTag("widgets");
+        View cats = rows.findViewWithTag("cats");
+        widgets.setFocusableInTouchMode(true);
+        cats.setFocusableInTouchMode(true);
+        assertTrue(s.panel.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT)));
+        assertTrue(widgets.isFocused());
+        assertTrue(s.panel.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN)));
+        assertTrue(cats.isFocused());
+        assertTrue(s.back());
+        assertTrue(apps.isFocused());
+        assertTrue(apps.performClick());
+        assertTrue(cats.isFocused());
+        assertTrue(s.back());
+        assertFalse(s.back());
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-xhdpi")
+    public void homeOptionsFitAndLongDetailTitlesWrapWithoutLosingFocus() throws Exception {
+        ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
+        HomeActivity a = ac.get();
+        run(1500);
+        SettingsPanel s = field(a, "settings");
+        call(a, "openSettingsNow", new Class<?>[]{String.class}, (Object) null);
+        run(300);
+        ViewGroup rows = field(s, "rows");
+        View last = rows.findViewWithTag("names");
+        assertEquals("App names is a usable option, not a faded hint", 1f, last.getAlpha(), 0f);
+        assertFalse(((View) field(s, "scroll")).canScrollVertically(1));
+        s.select(SettingsRail.Group.DISPLAY);
+        View parallax = rows.findViewWithTag(Prefs.PARALLAX);
+        boolean previous = Prefs.on(a, Prefs.PARALLAX);
+        assertTrue(parallax.performClick());
+        assertSame(parallax, rows.findViewWithTag(Prefs.PARALLAX));
+        assertEquals(!previous, parallax.createAccessibilityNodeInfo().isChecked());
+        assertTrue(rows.findViewWithTag("a11y").performClick());
+        run(400);
+        TextView title = field(s, "heading");
+        assertEquals(View.VISIBLE, title.getVisibility());
+        android.text.Layout text = title.getLayout();
+        assertNotNull(text);
+        assertTrue(text.getLineCount() <= 2);
+        for (int i = 0; i < text.getLineCount(); i++) {
+            assertEquals(0, text.getEllipsisCount(i));
+            assertTrue(text.getLineWidth(i) <= title.getWidth() + 1);
+        }
+        assertTrue(s.back());
+        assertEquals(SettingsRail.Group.DISPLAY, field(s, "group"));
+        assertNotNull(rows.findViewWithTag("a11y"));
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-xhdpi")
+    public void tilePreviewIsLocalUntilConfirmedAndNeverRunsAheadOnAHold() throws Exception {
+        Prefs.of(c).edit().putString(Prefs.TILE_STYLE, "original").commit();
+        ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
+        HomeActivity a = ac.get();
+        run(1500);
+        SettingsPanel s = field(a, "settings");
+        call(a, "openSettingsNow", new Class<?>[]{String.class}, "home");
+        run(300);
+        ViewGroup rows = field(s, "rows");
+        View tiles = rows.findViewWithTag("tiles");
+        tiles.setFocusableInTouchMode(true);
+        assertTrue(tiles.requestFocus());
+        KeyEvent right = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT);
+        assertTrue(s.panel.dispatchKeyEvent(right));
+        assertTrue(s.panel.dispatchKeyEvent(KeyEvent.changeTimeRepeat(right, right.getEventTime() + 120, 1)));
+        assertTrue(row(s, "tiles").contains(a.getString(R.string.tile_apple_tv)));
+        assertEquals("original", Prefs.tileStyle(a));
+        assertTrue(s.back());
+        assertTrue(tiles.isFocused());
+        assertTrue(row(s, "tiles").contains(a.getString(R.string.tile_original)));
+        assertTrue(s.panel.dispatchKeyEvent(right));
+        View wallpaper = rows.findViewWithTag("wallpaper");
+        wallpaper.setFocusableInTouchMode(true);
+        assertTrue(wallpaper.requestFocus());
+        assertTrue(tiles.requestFocus());
+        assertTrue(row(s, "tiles").contains(a.getString(R.string.tile_original)));
+        assertTrue(s.panel.dispatchKeyEvent(right));
+        assertTrue(tiles.performClick());
+        assertEquals("tvos", Prefs.tileStyle(a));
+        assertTrue(tiles.isFocused());
+        assertFalse("deep link returns to its caller", s.back());
+    }
+
+    @Test
+    public void ownerReportsThePhysicalHomeResultAndCanClearIt() throws Exception {
+        ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        controllers.add(ac);
+        HomeActivity a = ac.get();
+        run(1500);
+        shadowOf(a.getApplication()).grantPermissions(android.Manifest.permission.WRITE_SECURE_SETTINGS);
+        assertTrue(HomeRole.enableRedirect(a));
+        HomeKeys.live = true;
+        try {
+            SettingsPanel s = field(a, "settings");
+            call(a, "openSettingsNow", new Class<?>[]{String.class}, (Object) null);
+            run(300);
+            s.select(SettingsRail.Group.TV);
+            ViewGroup list = field(s, "rows");
+            assertTrue(list.findViewWithTag("role").performClick());
+            assertTrue(list.findViewWithTag("role:refresh").performClick());
+            assertFalse(HomeRole.confirmed(a, HomeRole.route(a)));
+            assertTrue(list.findViewWithTag("role:yes").performClick());
+            assertTrue(row(s, "role").contains(a.getString(R.string.home_confirmed)));
+            assertTrue(list.findViewWithTag("role").performClick());
+            assertTrue(list.findViewWithTag("role:no").performClick());
+            assertFalse(HomeRole.confirmed(a, HomeRole.route(a)));
+        } finally {
+            HomeKeys.live = false;
+        }
     }
 
     @Test
@@ -225,9 +437,10 @@ public class SettingsFixesTest {
         controllers.add(ac);
         HomeActivity a = ac.get();
         run(1500);
-        Object s = field(a, "settings");
+        SettingsPanel s = field(a, "settings");
         call(a, "openSettings", new Class<?>[]{});
         run(800);
+        s.select(SettingsRail.Group.AURA);
         // the sentence beside the list ends in an ellipsis rather than mid-word
         TextView help = field(s, "help");
         assertEquals(TextUtils.TruncateAt.END, help.getEllipsize());

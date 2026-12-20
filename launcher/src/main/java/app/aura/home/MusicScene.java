@@ -456,7 +456,7 @@ final class MusicScene extends FrameLayout {
             }
         }
         String app = cachedAppLabel != null ? cachedAppLabel : "";
-        kicker.setText((getContext().getString(R.string.now_playing) + (app.isEmpty() ? "" : "  ·  " + app)).toUpperCase(Locale.getDefault()));
+        kicker.setText((getContext().getString(R.string.now_playing) + (app.isEmpty() ? "" : "  ·  " + app)));
         boolean on = st != null && st.getState() == PlaybackState.STATE_PLAYING;
         play.setIcon(on ? R.drawable.ic_pause : R.drawable.ic_play);
         art();

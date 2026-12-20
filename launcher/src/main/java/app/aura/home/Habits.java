@@ -23,7 +23,7 @@ final class Habits {
             "com.amazon.venezia", "com.amazon.vizzini", "com.amazon.tv.launcher", "com.amazon.firehomestarter",
             "com.amazon.tv.leanbacklauncher", "com.amazon.tv.settings", "com.amazon.tv.settings.v2",
             "com.amazon.tv.quicksettings.ui", "com.amazon.ssm", "com.amazon.device.settings",
-            "com.amazon.ags.app", "com.amazon.avls.experience", "com.amazon.ftv.profilepicker",
+            "com.amazon.ags.app", "com.amazon.cost.androidtvoobe", "com.amazon.avls.experience", "com.amazon.ftv.profilepicker",
             "com.google.android.apps.tv.launcherx",
             "com.google.android.tvlauncher", "com.google.android.tungsten.setupwraith",
             "com.google.android.katniss", "com.android.tv.settings", "com.android.settings",
@@ -60,11 +60,13 @@ final class Habits {
     }
 
     /**
-     * Lightweight lock for in-memory caches and quick local prefs ({@link #opened}, {@link #lastOpened},
-     * {@link #close}); {@link #QUERY_LOCK} serializes background {@link UsageStatsManager} IPC so
-     * main-thread callers never stall on usage-stats queries. Lock order: QUERY_LOCK -> CACHE_LOCK.
+     * Lightweight lock for in-memory caches; {@link #QUERY_LOCK} serializes background
+     * {@link UsageStatsManager} IPC so main-thread callers never stall on usage-stats queries. Lock order:
+     * QUERY_LOCK -> CACHE_LOCK. {@link #STORE_LOCK} is for the list of opened apps kept on the TV
+     * ({@link #opened}, {@link #recent}, {@link #close}): held while it's written to storage, so never
+     * taken on the main thread.
      */
-    private static final Object CACHE_LOCK = new Object(), QUERY_LOCK = new Object();
+    private static final Object CACHE_LOCK = new Object(), QUERY_LOCK = new Object(), STORE_LOCK = new Object();
 
     /** The last scores worked out, for which hour and when: four weeks of history isn't read on every press of Home. */
     private static Map<String, Float> keptScore;
@@ -198,36 +200,27 @@ final class Habits {
                 }
             }
             // Android's history on some TVs only reaches back to the last power-on: Aura's own list
-            // of what it opened fills in the rest, and learns from what Android still remembers.
-            // Never strip apps outside {@code allowed} from the shared TV store: a Kids profile or
-            // watchable-only widget pass must not erase other profiles' or utility apps' history.
+            // of what it opened fills in the rest, and learns from what Android still remembers
             Map<String, Long> closed;
-            synchronized (CACHE_LOCK) {
+            synchronized (STORE_LOCK) {
                 android.content.SharedPreferences p = c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE);
                 Map<String, Long> kept = read(p.getString("recent", "{}"));
-                boolean updated = false;
-                for (Map.Entry<String, Long> e2 : last.entrySet()) {
-                    Long prev = kept.get(e2.getKey());
-                    if (prev == null || e2.getValue() > prev) {
-                        kept.put(e2.getKey(), e2.getValue());
-                        updated = true;
-                    }
-                }
-                while (kept.size() > 30) {
-                    String oldest = null;
-                    for (Map.Entry<String, Long> e2 : kept.entrySet()) {
-                        if (oldest == null || e2.getValue() < kept.get(oldest)) oldest = e2.getKey();
-                    }
-                    if (oldest == null) break;
-                    kept.remove(oldest);
-                    updated = true;
-                }
-                if (updated) p.edit().putString("recent", write(kept)).apply();
                 for (Map.Entry<String, Long> k : kept.entrySet()) {
                     if (allowed.contains(k.getKey()) && !isSystemNoise(k.getKey()) && (!last.containsKey(k.getKey()) || last.get(k.getKey()) < k.getValue())) last.put(k.getKey(), k.getValue());
                 }
-                // closed in the switcher: gone until it's used again
+                // A restricted profile or a partially loaded grid is only a view of
+                // the history. Never discard other profiles' entries while reading it.
                 closed = read(p.getString("closed", "{}"));
+                boolean changed = false;
+                for (Map.Entry<String, Long> event : last.entrySet()) {
+                    Long hiddenAt = closed.get(event.getKey());
+                    if (hiddenAt != null && event.getValue() <= hiddenAt) continue;
+                    if (!event.getValue().equals(kept.put(event.getKey(), event.getValue()))) changed = true;
+                }
+                if (changed) {
+                    limitHistory(kept);
+                    p.edit().putString("recent", write(kept)).commit();
+                }
             }
             for (Map.Entry<String, Long> k : closed.entrySet()) {
                 Long t = last.get(k.getKey());
@@ -245,38 +238,91 @@ final class Habits {
 
     /** When each app was last opened from Aura, for a category row sorted by Recently used. */
     static Map<String, Long> lastOpened(Context c) {
-        synchronized (CACHE_LOCK) {
-            return read(c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE).getString("recent", "{}"));
+        return read(c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE).getString("recent", "{}"));
+    }
+
+    /**
+     * Small notes made as an app opens, written here. Android finishes every apply() still waiting on
+     * the main thread as home stops, and with Aura's button service on, the remote's presses for the
+     * app that just opened wait behind that write. These are committed on this thread instead.
+     */
+    static final java.util.concurrent.ExecutorService NOTES =
+            Compat.background("notes", android.os.Process.THREAD_PRIORITY_BACKGROUND);
+
+    /** An app was just opened: noted for the switcher, and for the rows sorted by use, off the main thread. */
+    static void noteOpened(Context c, String pkg) {
+        if (pkg == null) return;
+        Context app = c.getApplicationContext();
+        final String profile = Profiles.current(c);
+        final long openedAt = System.currentTimeMillis();
+        NOTES.execute(() -> {
+            opened(app, pkg, openedAt);
+            Categories.launched(app, pkg, profile, openedAt);
+        });
+    }
+
+    /** An app was just opened from Aura: remembered for the switcher even across restarts. Writes: see {@link #noteOpened}. */
+    static void opened(Context c, String pkg) {
+        opened(c, pkg, System.currentTimeMillis());
+    }
+
+    private static void opened(Context c, String pkg, long openedAt) {
+        if (pkg == null || isSystemNoise(pkg)) return;
+        synchronized (STORE_LOCK) {
+            android.content.SharedPreferences p = c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE);
+            Map<String, Long> kept = read(p.getString("recent", "{}"));
+            kept.put(pkg, openedAt);
+            // A close followed immediately by a launch can share the same millisecond.
+            Map<String, Long> closed = read(p.getString("closed", "{}"));
+            android.content.SharedPreferences.Editor edit = p.edit();
+            if (closed.remove(pkg) != null) edit.putString("closed", write(closed));
+            limitHistory(kept);
+            edit.putString("recent", write(kept)).commit();
         }
     }
 
-    /** An app was just opened from Aura: remembered for the switcher even across restarts. */
-    static void opened(Context c, String pkg) {
-        if (pkg == null || isSystemNoise(pkg)) return;
-        synchronized (CACHE_LOCK) {
-            android.content.SharedPreferences p = c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE);
-            Map<String, Long> kept = read(p.getString("recent", "{}"));
-            kept.put(pkg, System.currentTimeMillis());
-            // the newest few dozen are plenty
-            if (kept.size() > 30) {
-                String oldest = null;
-                for (Map.Entry<String, Long> e : kept.entrySet()) if (oldest == null || e.getValue() < kept.get(oldest)) oldest = e.getKey();
-                kept.remove(oldest);
+    private static void limitHistory(Map<String, Long> kept) {
+        while (kept.size() > 30) {
+            String oldest = null;
+            for (Map.Entry<String, Long> e : kept.entrySet()) {
+                if (oldest == null || e.getValue() < kept.get(oldest)) oldest = e.getKey();
             }
-            p.edit().putString("recent", write(kept)).apply();
+            kept.remove(oldest);
         }
+    }
+
+    /** Preserve user action order even if a launch is still being written when Close is pressed. */
+    static void noteClosed(Context c, String... packages) {
+        Context app = c.getApplicationContext();
+        NOTES.execute(() -> close(app, packages));
     }
 
     /** Closed from the switcher: out of the list until it's next opened. */
-    static void close(Context c, String pkg) {
-        synchronized (CACHE_LOCK) {
+    static void close(Context c, String... packages) {
+        synchronized (STORE_LOCK) {
             android.content.SharedPreferences p = c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE);
             Map<String, Long> closed = read(p.getString("closed", "{}"));
-            closed.put(pkg, System.currentTimeMillis());
             Map<String, Long> kept = read(p.getString("recent", "{}"));
-            kept.remove(pkg);
-            p.edit().putString("closed", write(closed)).putString("recent", write(kept)).apply();
+            long now = System.currentTimeMillis();
+            for (String pkg : packages) {
+                closed.put(pkg, now);
+                kept.remove(pkg);
+            }
+            p.edit().putString("closed", write(closed)).putString("recent", write(kept)).commit();
         }
+    }
+
+    /** Apps closed from the switcher and not opened since, by Aura or anything else. Off the main thread. */
+    static java.util.Set<String> stillClosed(Context c) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        synchronized (STORE_LOCK) {
+            for (String pkg : read(c.getSharedPreferences("aura_usage", Context.MODE_PRIVATE).getString("closed", "{}")).keySet()) {
+                if (!isSystemNoise(pkg)) out.add(pkg);
+            }
+        }
+        // an app opened after it was closed is back in the list of recent ones
+        if (!out.isEmpty()) out.removeAll(recentList(c, new java.util.HashSet<>(out), Integer.MAX_VALUE).keySet());
+        return out;
     }
 
     static String ago(long ms) {

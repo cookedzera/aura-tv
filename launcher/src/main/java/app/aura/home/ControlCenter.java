@@ -1,6 +1,5 @@
 package app.aura.home;
 
-import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.bluetooth.BluetoothAdapter;
@@ -11,9 +10,7 @@ import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.Rect;
-import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
@@ -21,14 +18,10 @@ import android.media.tv.TvContract;
 import android.media.tv.TvInputInfo;
 import android.media.tv.TvInputManager;
 import android.net.ConnectivityManager;
-import android.net.Network;
-import android.net.NetworkCapabilities;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.format.DateFormat;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -52,18 +45,39 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * Control Center as a modular board on frosted glass, iOS 18 style: round toggles, a tall volume
- * slider, the inputs (all of them on a sheet), memory and your day, with the time set large beside it.
+ * Control Center: one slim pane at the right with Home still in sight beside it, and a four-action
+ * panel for over a playing app, the pane one level deeper.
  */
 final class ControlCenter {
     interface Host {
         Backdrop backdrop();
 
+        /** Over another app: only the quick controls are built, and nothing is drawn or moved around them. */
+        default boolean lean() {
+            return false;
+        }
+
+        /** Takes the full board (or its Inputs) somewhere else than this panel; false to show it here. */
+        default boolean expand(boolean inputs) {
+            return false;
+        }
+
         void hud(int icon, String text);
 
         void closeCc(boolean animate);
 
+        /** The whole pane, rather than the four quick controls, is on show. */
+        default void controlsExpanded(boolean full) { }
+
         void photoMode();
+
+        /** The page of widgets to put on Home; false over another app, or where Home takes none. */
+        default boolean canAddWidgets() {
+            return false;
+        }
+
+        default void addWidgets() {
+        }
 
         void open(Intent intent, View from);
 
@@ -89,19 +103,9 @@ final class ControlCenter {
         default void gameModeChanged(boolean on) { }
     }
 
-    private static final int U = 84, G = 14;
-    /** The Settings and Standby capsules: shorter than a tile, so the board ends on a lighter note. */
-    private static final int PILL_H = 58;
-    /** Slim Quick Actions / Game Mode capsule tucked cleanly beneath Settings and Standby. */
-    private static final int ACTIONS_H = 44;
-    /** The time in the Aura style's column. */
-    private static final int TIME_SP = 56;
-    /** How long the frost takes to turn opaque; after that the home screen beneath stops drawing. */
-    static final long FROST_MS = 240;
-    /** HIGH: each module of the board this many ms after the last, as Control Center opens. */
-    private static final int CASCADE = 40;
-    private static final int BLUE = 0xFF2F7BFF, ORANGE = 0xFFFF9F0A, GREEN = 0xFF30D158, VIOLET = 0xFF8E6CFF;
-    private static final int MODULE = 0x1FFFFFFF;
+    /** How long Home takes to dim behind the pane. */
+    static final long FROST_MS = 140;
+    private static final int BLUE = 0xff3474da, VIOLET = 0xff7756ce;
     private static final int[] SLEEP_STEPS = {0, 15, 30, 60, 90, 120};
 
     final FrameLayout panel;
@@ -109,7 +113,6 @@ final class ControlCenter {
     private final Host host;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final boolean overlay;
-    private final int moduleColor;
     private volatile boolean released;
     /**
      * One thread for every reading (the toggles, the inputs, the day line, the notifications), just
@@ -117,11 +120,21 @@ final class ControlCenter {
      * board's own frames on a four-core TV. One worker also lands results in the order they were asked.
      */
     private final java.util.concurrent.ExecutorService reader = Compat.background("cc", android.os.Process.THREAD_PRIORITY_DEFAULT + 4);
-    private final GlassFrame veil;
-    private final LinearLayout header;
-    private final FrameLayout board;
-    private final WifiSheet wifiSheet;
-    private final BtSheet btSheet;
+    /** Home, a little darker behind the pane. */
+    private View veil;
+    private LinearLayout header;
+    private FrameLayout board;
+    private SidePane.Scroller boardScroll;
+    private GlassFrame.Way boardWay;
+    private HorizonPanel quick;
+    private GradientDrawable quickBg;
+    private boolean expanded;
+    private Pad returnStop;
+    private boolean directInput;
+    private int timerChoice;
+    private boolean timerEdited, endChanged;
+    private WifiSheet wifiSheet;
+    private BtSheet btSheet;
     private final List<View> focusables = new ArrayList<>();
 
     /**
@@ -129,17 +142,31 @@ final class ControlCenter {
      * there's a song, and gives it back when the music stops. Focus on the card as it goes moves to Wi-Fi.
      */
     void music(MediaWatch.Playing p) {
-        if (nowCard == null) return;
+        boolean timed = p != null && p.playing;
+        String title = p == null ? null : p.title;
+        // the compact panel needs the title and deadline only: no package icons or covers decoded over a video
+        if (isOpen && !released && (timed != timedPlayback
+                || timed && !android.text.TextUtils.equals(compactTitle, title))) {
+            if (timerEdited && timerChoice < 0) endChanged = true;
+            finishAt = 0;
+            refreshSleep();
+            if (timed) readHorizon();
+            else horizonRead++;
+        }
+        compactTitle = title;
+        timedPlayback = timed;
+        nowOn = p;
+        if (quick != null && isOpen && !expanded) quick.film(p);
+        if (board == null) return;
         boolean on = p != null;
         if (on) {
             nowTitle.setText(p.title);
-            nowBy.setText(p.by != null ? p.by : "");
             // the app's name and icon from the same store as the notification rows: looked up once, not on every song
             Object[] f = p.pkg != null ? face(p.pkg) : null;
-            String app = f != null && f[1] != null ? "  ·  " + ((String) f[0]).toUpperCase(Locale.getDefault()) : "";
-            nowState.setText((p.playing ? ctx.getString(R.string.now_playing_caps) : ctx.getString(R.string.paused)) + app);
+            nowBy.setText(p.by != null && !p.by.isEmpty() ? p.by : f != null && f[1] != null ? (String) f[0] : "");
+            nowCard.setContentDescription(ctx.getString(p.playing ? R.string.now_playing : R.string.paused) + ", " + p.title + ", " + nowBy.getText());
             nowBar.set(p.progress);
-            nowBar.setVisibility(p.progress > 0f ? View.VISIBLE : View.INVISIBLE);
+            nowBar.setVisibility(p.progress > 0f ? View.VISIBLE : View.GONE);
             if (p.art != null) {
                 if (p.art != nowShown) {
                     nowShown = p.art;
@@ -156,78 +183,46 @@ final class ControlCenter {
         if (on == (nowCard.getVisibility() == View.VISIBLE)) return;
         if (!on && nowCard.hasFocus()) focusBoard();
         nowCard.setVisibility(on ? View.VISIBLE : View.GONE);
-        // Tonight's pick steps aside for the song, and comes back when it ends
-        if (on) {
-            if (pick.hasFocus()) nowCard.requestFocus();
-            pick.setVisibility(View.GONE);
-        } else if (shownPick != null && Prefs.picks(ctx) && !top) {
-            pick.setVisibility(View.VISIBLE);
-        }
     }
 
-    /** The column's own title: shown in the Aura style, where the column has the clock. */
-    private TextView headTitle;
-    private final TextView time, date, info, todayValue, boostValue, inName, inState;
-    private final ImageView inIcon;
-    private final Dots inDots;
-    private final Pad vpnPill, nowCard;
-    private final TextView vpnText, nowState, nowTitle, nowBy;
-    private final ImageView nowArt;
-    private final HomeActivity.Meter nowBar;
+    private long finishAt;
+    private int horizonRead;
+    private boolean timedPlayback;
+    private final TextView time, date;
+    /** The day in one quiet line at the foot: time in apps, and the weather where it's on. */
+    private TextView info;
+    /** The weather may be in that line. */
+    private boolean dayWeather = true;
+    /** The date in full, for the compact panel. */
+    private String fullDate = "";
+    private SidePane.Row vpnPill, sound, picture, boost, settings, actionsBtn, pick, widgetsBtn;
+    /** In the list while Aura may not read the TV's notifications: OK lets it, where Aura can. */
+    private SidePane.Row notesOff;
+    private Pad nowCard, standby;
+    private TextView nowTitle, nowBy;
+    private ImageView nowArt;
+    private HomeActivity.Meter nowBar;
     private Bitmap nowShown;
-    private final LinearLayout notesBox;
-    private final TextView notesCap;
-    /** In the rows' place while Aura may not read the TV's notifications: OK lets it, where Aura can. */
-    private final Pad notesOff;
-    private final TextView notesOffText;
-    private final Pad[] noteRows = new Pad[3];
-    private final ImageView[] noteIcons = new ImageView[3];
-    private final TextView[] noteKicks = new TextView[3], noteTitles = new TextView[3], noteBodies = new TextView[3];
+    /** The newest notification, just under the clock; the rest are a press away in {@link #notesSheet}. */
+    private Pad noteCard;
     private final List<MediaWatch.Note> notesShown = new ArrayList<>();
-    /** How many rows are on show: only as many as the column has room for (see its onMeasure). */
-    private int noteRoom;
-    private final TextView wifiCap, btCap, sleepCap, screenOffCap;
-    private final Round wifi, bt, sleep, screenOff;
+    private NotesSheet notesSheet;
+    private SidePane.Toggle wifi, bt;
+    private TextView sleepCap;
+    private Round sleep, screenOff, inputs, saverBtn;
     private final Slider volume;
-    /** The inputs tile: the source that's live, large; OK lays every source out on a sheet. */
-    private final Pad inputs;
-    /** 1x2 Night Glass tile occupying (3,0..1) on streaming boxes with no TV inputs. */
-    private final Pad nightTile;
-    private final TextView nightState, nightSub;
-    private final View nightDot;
-    private final GradientDrawable nightDotBg;
-    private final InputSheet inputSheet;
-    private final QuickActionsSheet actionsSheet;
+    private SidePane.Bar night;
+    /** The live source's name, as the last scan found it. */
+    private CharSequence inputName = "";
+    private InputSheet inputSheet;
+    private QuickActionsSheet actionsSheet;
     private final List<InputSheet.Source> sources = new ArrayList<>();
-    private final Pad picture, sound, boost, settings, standby, actionsBtn, saverBtn;
-    private final TextView actionsLabel;
-    private final View actionsDot;
-    private final GradientDrawable actionsDotBg;
-    private int actionsDotRestColor = GREEN;
-    private final Ring ring;
     private final AudioManager audio;
     private SimpleDateFormat clockFmt;
     private boolean clockFmt24;
     private Locale clockFmtLocale;
     private String[] amPmStrings;
-    private final Pad pick;
-    private final ImageView pickPoster;
-    /** Tonight's pick's poster on the board, in dp. */
-    static final int POSTER_W = 64, POSTER_H = 92;
-    private final TextView pickName, pickLine, pickAbout, pickKicker;
-    private static final class PreparedPick {
-        final Picks.Pick pick;
-        final Bitmap poster;
-
-        PreparedPick(Picks.Pick pick, Bitmap poster) {
-            this.pick = pick;
-            this.poster = poster;
-        }
-    }
-
-    /** The pick and poster prepared together in the background for the next time the board opens. */
-    private volatile PreparedPick preparedPick;
-    /** Kept for reflection in tests that stage a pick directly; production publishes via {@link #preparedPick}. */
+    /** The next pick, read in the background for the next time the pane opens. */
     private volatile Picks.Pick nextPick;
     private Picks.Pick shownPick;
 
@@ -239,291 +234,214 @@ final class ControlCenter {
         ctx = a;
         host = h;
         overlay = backdrop == null;
-        moduleColor = overlay ? Ui.GLASS_OVERLAY : MODULE;
         audio = Compat.svc(a, AudioManager.class);
         panel = HomeActivity.flat(a);
         panel.setClipChildren(false);
         panel.setContentDescription(a.getString(R.string.control_center_2));
-        veil = new GlassFrame(a, backdrop, 0, 0.5f);
-        syncOverlayVeil();
-        veil.edgeLight = false;
-        veil.setOnClickListener(v -> {
-            if (!isOpen) return;
-            if (!back()) host.closeCc(true);
+        time = Ui.text(a, 23, Ui.bold, 0xFFFFFFFF);
+        date = Ui.text(a, 13, Ui.regular, 0xB3FFFFFF);
+        volume = new Slider(a);
+        panel.setOnClickListener(v -> {
+            if (isOpen && !back()) host.closeCc(true);
         });
-        veil.setFocusable(false);
+        panel.setFocusable(false);
+        panel.setVisibility(View.GONE);
+        // Home keeps its prewarmed board. The short-lived over-video window
+        // normally needs only the four quick controls.
+        if (!h.lean()) buildBoard(a, backdrop);
+    }
+
+    private String compactTitle;
+    private MediaWatch.Playing nowOn;
+    /** This TV has inputs to switch to, as the last scan found: known to a panel that hasn't scanned. */
+    private static volatile boolean inputsKnown;
+
+    private void ensureBoard() {
+        if (board != null) return;
+        buildBoard(ctx, null);
+        top(top);
+        music(MediaWatch.now(ctx));
+    }
+
+    private void buildBoard(Context a, Backdrop backdrop) {
+        // Home stays in sight beside the pane, a little darker; OK or a tap out there closes it
+        veil = new View(a);
+        veil.setBackgroundColor(overlay ? 0x59000000 : 0x73000000);
         panel.addView(veil, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // the time, set large on the left
-        header = new LinearLayout(a) {
+        GlassFrame pane = pane(new GlassFrame(a, backdrop, SidePane.RADIUS, SidePane.DARK) {
+            /** Its fade goes straight onto each control's draws, never through an offscreen copy. */
             @Override
             public boolean hasOverlappingRendering() {
                 return false;
             }
+        });
+        // the list ends at the pane's own edge; the corners are round enough to need no round clip
+        pane.setClipToOutline(false);
+        pane.setClickable(true);
+        pane.setFocusable(false);
+        board = pane;
+        boardScroll = new SidePane.Scroller(a);
+        LinearLayout col = new LinearLayout(a);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setClipChildren(false);
+        col.setClipToPadding(false);
+        col.setPadding(Ui.dp(SidePane.PAD), Ui.dp(8), Ui.dp(SidePane.PAD), Ui.dp(10));
+        boardScroll.addView(col, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        FrameLayout.LayoutParams scl = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        scl.topMargin = scl.bottomMargin = Ui.dp(7);
+        board.addView(boardScroll, scl);
+        panel.addView(board, SidePane.docked());
+        boardWay = new GlassFrame.Way(board, SidePane.slideAt(board));
 
-            /**
-             * The notifications get only the rows there's room for above the screen's foot: a row past
-             * it would be drawn off the screen yet still take the focus. The rest are counted instead.
-             */
-            @Override
-            protected void onMeasure(int w, int h) {
-                super.onMeasure(w, h);
-                int filled = notesFilled(), was = noteRoom;
-                if (MeasureSpec.getMode(h) != MeasureSpec.AT_MOST || filled == 0) return;
-                // as tall as its room, it may be holding back: the height it's given is all it reports, its
-                // last child squeezed into what's left (never flagged too small): measured again, unbounded
-                boolean over = getMeasuredHeight() >= MeasureSpec.getSize(h);
-                if (over) super.onMeasure(w, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
-                LinearLayout.LayoutParams p = (LinearLayout.LayoutParams) noteRows[0].getLayoutParams();
-                int row = p.topMargin + p.height, room = MeasureSpec.getSize(h), height = getMeasuredHeight(), fit = was;
-                while (fit > 0 && height > room) {
-                    fit--;
-                    height -= row;
-                }
-                while (fit < filled && height + row <= room) {
-                    fit++;
-                    height += row;
-                }
-                if (fit != was) fitNotes(fit);
-                if (fit != was || over) super.onMeasure(w, h);
-            }
-        };
-        header.setOrientation(LinearLayout.VERTICAL);
-        TextView title = Ui.caps(a, 8, 0x99FFFFFF, 0.3f);
-        headTitle = title;
-        title.setText(ctx.getString(R.string.control_center));
-        header.addView(title);
-        // semibold, not heavy: the time is read at a glance, the board beside it is where the eye works
-        time = Ui.text(a, TIME_SP, Ui.semibold, 0xFFFFFFFF);
-        time.setIncludeFontPadding(true);
-        time.setLetterSpacing(-0.045f);
-        Ui.tabular(time);
-        header.addView(time, lp(0, 4));
-        date = Ui.text(a, 16, Ui.medium, 0xE6FFFFFF);
-        header.addView(date, lp(0, 0));
-        info = Ui.text(a, 12, Ui.regular, 0x8CFFFFFF);
-        info.setSingleLine(false);
-        info.setMaxLines(3);
-        info.setLineSpacing(Ui.dpf(3), 1f);
-        info.setMaxWidth(Ui.dp(300));
-        header.addView(info, lp(0, 14));
+        // the time, the date, and the TV's own power
+        header = new LinearLayout(a);
+        header.setGravity(Gravity.CENTER_VERTICAL);
         header.setClipChildren(false);
         header.setClipToPadding(false);
-        header.setClickable(true);
-        header.setFocusable(false);
+        header.setPadding(Ui.dp(4), 0, 0, 0);
+        time.setIncludeFontPadding(false);
+        time.setLetterSpacing(-0.04f);
+        Ui.tabular(time);
+        header.addView(time);
+        date.setSingleLine(true);
+        date.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        dl.leftMargin = Ui.dp(10);
+        dl.rightMargin = Ui.dp(8);
+        header.addView(date, dl);
+        standby = new Pad(a, null, 19, 0f);
+        standby.plainColor = SidePane.TILE;
+        standby.edgeLight = false;
+        standby.focusScale = 1.1f;
+        standby.setContentDescription(ctx.getString(R.string.standby));
+        standby.addView(standby.tint(icon(a, R.drawable.ic_power), 1f), new FrameLayout.LayoutParams(Ui.dp(17), Ui.dp(17), Gravity.CENTER));
+        header.addView(standby, new LinearLayout.LayoutParams(Ui.dp(38), Ui.dp(38)));
+        col.addView(header, row(0, 42));
 
-        // a VPN at a glance: on or off, and OK opens yours (hold OK picks which, with several)
-        vpnPill = new Pad(a, null, 16, 0f);
-        vpnPill.plainColor = moduleColor;
-        vpnPill.row = true;
-        LinearLayout vr = new LinearLayout(a);
-        vr.setGravity(Gravity.CENTER_VERTICAL);
-        vr.setPadding(Ui.dp(12), 0, Ui.dp(14), 0);
-        vr.addView(vpnPill.tint(icon(a, R.drawable.ic_vpn), 1f), new LinearLayout.LayoutParams(Ui.dp(15), Ui.dp(15)));
-        vpnText = vpnPill.tint(Ui.text(a, 10.5f, Ui.medium, 0xFFFFFFFF), 0.9f);
-        vpnText.setSingleLine(true);
-        vpnText.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        vpnText.setMaxWidth(Ui.dp(240));
-        LinearLayout.LayoutParams vtl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        vtl.leftMargin = Ui.dp(8);
-        vr.addView(vpnText, vtl);
-        vpnPill.addView(vr, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        vpnPill.onClick = () -> host.guarded(this::openVpn);
-        vpnPill.onLongClick = () -> host.guarded(this::nextVpn);
-        vpnPill.setVisibility(View.GONE);
-        LinearLayout.LayoutParams vpl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(32));
-        vpl.topMargin = Ui.dp(12);
-        header.addView(vpnPill, vpl);
-
-        // Tonight's pick: from TVmaze, or TMDB with your own key, to your taste; OK plays its trailer
-        pick = new Pad(a, null, 18, 0f);
-        pick.plainColor = moduleColor;
-        pick.row = true;
-        LinearLayout pr = new LinearLayout(a);
-        pr.setGravity(Gravity.CENTER_VERTICAL);
-        pr.setPadding(Ui.dp(9), Ui.dp(9), Ui.dp(14), Ui.dp(9));
-        pickPoster = new ImageView(a);
-        pickPoster.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        pickPoster.setOutlineProvider(new android.view.ViewOutlineProvider() {
-            @Override
-            public void getOutline(View v, android.graphics.Outline o) {
-                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), Ui.dpf(9));
-            }
-        });
-        pickPoster.setClipToOutline(true);
-        pr.addView(pickPoster, new LinearLayout.LayoutParams(Ui.dp(POSTER_W), Ui.dp(POSTER_H)));
-        LinearLayout pc = new LinearLayout(a);
-        pc.setOrientation(LinearLayout.VERTICAL);
-        TextView pk = pick.tint(Ui.caps(a, 6.5f, 0xFFFFFFFF, 0.24f), 0.6f);
-        pk.setShadowLayer(0, 0, 0, 0);
-        pk.setText(a.getString(R.string.tonights_pick_caps) + "  ·  TVMAZE");
-        pickKicker = pk;
-        pc.addView(pk, lp(0, 0));
-        pickName = pick.tint(Ui.text(a, 15, Ui.heavy, 0xFFFFFFFF), 1f);
-        pickName.setIncludeFontPadding(true);
-        pickName.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        pc.addView(pickName, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        pickLine = pick.tint(Ui.text(a, 10.5f, Ui.semibold, 0xFFFFFFFF), 0.85f);
-        pickLine.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        pc.addView(pickLine, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        pickAbout = pick.tint(Ui.text(a, 10, Ui.regular, 0xFFFFFFFF), 0.65f);
-        pickAbout.setSingleLine(false);
-        pickAbout.setMaxLines(2);
-        pickAbout.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams al2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        al2.topMargin = Ui.dp(4);
-        pc.addView(pickAbout, al2);
-        LinearLayout.LayoutParams pcl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        pcl.leftMargin = Ui.dp(12);
-        pr.addView(pc, pcl);
-        pick.addView(pr, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        pick.onClick = this::watchTrailer;
-        pick.setVisibility(View.GONE);
-        LinearLayout.LayoutParams pl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(110));
-        pl.topMargin = Ui.dp(22);
-        header.addView(pick, pl);
-
-        // while music plays it takes Tonight's pick's place: a real cover, the song, how far in
-        nowCard = new Pad(a, null, 18, 0f);
-        nowCard.plainColor = moduleColor;
-        nowCard.row = true;
+        // what's playing, small: the cover, the song, how far in
+        nowCard = new Pad(a, null, 20, 0f);
+        nowCard.plainColor = SidePane.TILE;
+        nowCard.edgeLight = false;
+        nowCard.focusScale = 1.03f;
         LinearLayout nr = new LinearLayout(a);
         nr.setGravity(Gravity.CENTER_VERTICAL);
-        nr.setPadding(Ui.dp(9), Ui.dp(9), Ui.dp(14), Ui.dp(9));
+        nr.setPadding(Ui.dp(9), 0, Ui.dp(14), 0);
         nowArt = new ImageView(a);
         nowArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
         nowArt.setOutlineProvider(new android.view.ViewOutlineProvider() {
             @Override
             public void getOutline(View v, android.graphics.Outline o) {
-                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), Ui.dpf(10));
+                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), Ui.dpf(11));
             }
         });
         nowArt.setClipToOutline(true);
-        nr.addView(nowArt, new LinearLayout.LayoutParams(Ui.dp(92), Ui.dp(92)));
+        nr.addView(nowArt, new LinearLayout.LayoutParams(Ui.dp(40), Ui.dp(40)));
         LinearLayout nc = new LinearLayout(a);
         nc.setOrientation(LinearLayout.VERTICAL);
-        nowState = nowCard.tint(Ui.caps(a, 6.5f, 0xFFFFFFFF, 0.24f), 0.6f);
-        nowState.setShadowLayer(0, 0, 0, 0);
-        nc.addView(nowState, lp(0, 0));
-        nowTitle = nowCard.tint(Ui.text(a, 15, Ui.heavy, 0xFFFFFFFF), 1f);
-        nowTitle.setIncludeFontPadding(true);
-        nowTitle.setSingleLine(false);
-        nowTitle.setMaxLines(2);
+        nowTitle = nowCard.tint(Ui.text(a, 13, Ui.semibold, 0xFFFFFFFF), 1f);
+        nowTitle.setSingleLine(true);
         nowTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        nc.addView(nowTitle, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        nowBy = nowCard.tint(Ui.text(a, 10.5f, Ui.semibold, 0xFFFFFFFF), 0.8f);
+        nc.addView(nowTitle, row(0, 0));
+        nowBy = nowCard.tint(Ui.text(a, 11, Ui.regular, 0xFFFFFFFF), 0.7f);
         nowBy.setSingleLine(true);
         nowBy.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        nc.addView(nowBy, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        nc.addView(nowBy, row(1, 0));
         nowBar = new HomeActivity.Meter(a);
-        LinearLayout.LayoutParams nbl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(3));
-        nbl.topMargin = Ui.dp(10);
-        nc.addView(nowBar, nbl);
+        nc.addView(nowBar, row(6, 3));
         LinearLayout.LayoutParams ncl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        ncl.leftMargin = Ui.dp(12);
+        ncl.leftMargin = Ui.dp(11);
         nr.addView(nc, ncl);
         nowCard.addView(nr, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        nowCard.onClick = () -> host.nowPlaying();
+        nowCard.onClick = host::nowPlaying;
         nowCard.setVisibility(View.GONE);
-        LinearLayout.LayoutParams ncp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(110));
-        ncp.topMargin = Ui.dp(22);
-        header.addView(nowCard, ncp);
+        col.addView(nowCard, row(8, NotesSheet.CARD_H));
 
-        // the TV's notifications, the newest few, quietly: OK opens one, hold OK dismisses it
-        notesBox = new LinearLayout(a);
-        notesBox.setOrientation(LinearLayout.VERTICAL);
-        notesBox.setClipChildren(false);
-        notesCap = Ui.caps(a, 7, 0x8CFFFFFF, 0.24f);
-        notesCap.setText(ctx.getString(R.string.notifications));
-        notesBox.addView(notesCap);
-        notesOff = new Pad(a, null, 16, 0f);
-        notesOff.plainColor = moduleColor;
-        notesOff.edgeLight = false;
-        notesOff.row = true;
-        notesOffText = notesOff.tint(Ui.text(a, 10.5f, Ui.medium, 0xFFFFFFFF), 0.8f);
-        notesOffText.setSingleLine(false);
-        notesOffText.setMaxLines(2);
-        notesOffText.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        notesOffText.setPadding(Ui.dp(14), Ui.dp(10), Ui.dp(14), Ui.dp(10));
-        notesOff.addView(notesOffText, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        notesOff.onClick = () -> host.guarded(this::allowNotes);
+        // the newest notification; OK shows them all in this same pane, holding OK dismisses this one
+        noteCard = NotesSheet.card(a);
+        noteCard.onClick = this::showNotesSheet;
+        noteCard.onLongClick = () -> {
+            if (!notesShown.isEmpty()) dismissNote(notesShown.get(0));
+        };
+        noteCard.setVisibility(View.GONE);
+        col.addView(noteCard, row(8, NotesSheet.CARD_H));
+
+        LinearLayout links = new LinearLayout(a);
+        links.setClipChildren(false);
+        wifi = new SidePane.Toggle(a, R.drawable.ic_wifi, ctx.getString(R.string.wi_fi));
+        bt = new SidePane.Toggle(a, R.drawable.ic_bluetooth, ctx.getString(R.string.bluetooth));
+        links.addView(wifi, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        LinearLayout.LayoutParams btl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        btl.leftMargin = Ui.dp(10);
+        links.addView(bt, btl);
+        col.addView(links, row(8, 54));
+
+        col.addView(volume, row(10, 46));
+        night = new SidePane.Bar(a, 0xFFF2C083) {
+            @Override
+            void step(int by, boolean repeat) {
+                stepNight(by);
+            }
+
+            @Override
+            void press() {
+                cycleNightGlass();
+            }
+
+            @Override
+            void held() {
+                turnNightGlassOff();
+            }
+
+            @Override
+            void drag(float level) {
+                setNight(Math.round(level * NightGlass.MAX_DIM / 5f) * 5);
+            }
+        };
+        col.addView(night, row(8, 46));
+
+        // four quick ones, round; a stick or box with no inputs has three
+        LinearLayout quickRow = new LinearLayout(a);
+        quickRow.setClipChildren(false);
+        quickRow.setPadding(0, 0, 0, 0);
+        sleep = new Round(a, R.drawable.ic_timer, VIOLET);
+        screenOff = new Round(a, R.drawable.ic_screen_off, 0xff647085);
+        inputs = new Round(a, R.drawable.ic_hdmi, BLUE);
+        saverBtn = new Round(a, R.drawable.ic_photo, BLUE);
+        sleepCap = under(quickRow, sleep, ctx.getString(R.string.sleep_timer));
+        under(quickRow, screenOff, ctx.getString(R.string.screen_off));
+        under(quickRow, inputs, ctx.getString(R.string.inputs_2));
+        under(quickRow, saverBtn, ctx.getString(R.string.control_center_screensaver));
+        // until the inputs have been read their place is kept empty, so nothing moves under the thumb
+        inputs.setVisibility(View.INVISIBLE);
+        col.addView(quickRow, row(10, 0));
+
+        SidePane.Group more = new SidePane.Group(a);
+        sound = listRow(more, R.string.sound, true);
+        picture = listRow(more, R.string.picture, true);
+        boost = listRow(more, R.string.key_action_switcher, true);
+        actionsBtn = listRow(more, R.string.quick_actions, true);
+        vpnPill = listRow(more, 0, true);
+        vpnPill.label.setText("VPN");
+        vpnPill.setVisibility(View.GONE);
+        pick = listRow(more, R.string.tonights_pick, true);
+        pick.setVisibility(View.GONE);
+        notesOff = listRow(more, R.string.notifications_title, true);
+        notesOff.value(ctx.getString(R.string.off));
+        notesOff.setContentDescription(ctx.getString(R.string.cant_read_notifications_ok));
         notesOff.setVisibility(View.GONE);
-        LinearLayout.LayoutParams nol = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        nol.topMargin = Ui.dp(8);
-        notesBox.addView(notesOff, nol);
-        for (int k = 0; k < noteRows.length; k++) {
-            // a card as on Apple TV: the app's round icon, its name and how long ago in a quiet line,
-            // then the title and the text in clear type
-            Pad row = new Pad(a, null, 20, 0f);
-            row.plainColor = moduleColor;
-            row.edgeLight = false;
-            row.row = true;
-            LinearLayout rr = new LinearLayout(a);
-            rr.setGravity(Gravity.CENTER_VERTICAL);
-            rr.setPadding(Ui.dp(14), 0, Ui.dp(16), 0);
-            ImageView ic = new ImageView(a);
-            ic.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            ic.setClipToOutline(true);
-            ic.setOutlineProvider(new android.view.ViewOutlineProvider() {
-                @Override
-                public void getOutline(View v, android.graphics.Outline o) {
-                    o.setOval(0, 0, v.getWidth(), v.getHeight());
-                }
-            });
-            rr.addView(ic, new LinearLayout.LayoutParams(Ui.dp(34), Ui.dp(34)));
-            LinearLayout col = new LinearLayout(a);
-            col.setOrientation(LinearLayout.VERTICAL);
-            TextView kick = row.tint(Ui.text(a, 9.5f, Ui.medium, 0xFFFFFFFF), 0.6f);
-            kick.setSingleLine(true);
-            kick.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            col.addView(kick);
-            TextView t = row.tint(Ui.text(a, 12.5f, Ui.semibold, 0xFFFFFFFF), 1f);
-            t.setSingleLine(true);
-            t.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            col.addView(t, lp(0, 1));
-            TextView b = row.tint(Ui.text(a, 10.5f, Ui.regular, 0xFFFFFFFF), 0.75f);
-            b.setSingleLine(true);
-            b.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            col.addView(b);
-            LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            cl.leftMargin = Ui.dp(12);
-            rr.addView(col, cl);
-            row.addView(rr, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            row.setVisibility(View.GONE);
-            final int at = k;
-            row.onClick = () -> openNote(at);
-            row.onLongClick = () -> dismissNote(at);
-            noteRows[k] = row;
-            noteIcons[k] = ic;
-            noteKicks[k] = kick;
-            noteTitles[k] = t;
-            noteBodies[k] = b;
-            LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(64));
-            rl.topMargin = Ui.dp(8);
-            notesBox.addView(row, rl);
-        }
-        notesBox.setVisibility(View.GONE);
-        LinearLayout.LayoutParams nbx = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        nbx.topMargin = Ui.dp(18);
-        header.addView(notesBox, nbx);
-        FrameLayout.LayoutParams hl = new FrameLayout.LayoutParams(Ui.dp(300), ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.START | Gravity.CENTER_VERTICAL);
-        hl.leftMargin = Ui.dp(112);
-        // inside the TV's title-safe area: a set that overscans crops what's nearer the edge
-        hl.topMargin = hl.bottomMargin = Ui.dp(Ui.TEXT_SAFE_Y);
-        panel.addView(header, hl);
+        widgetsBtn = listRow(more, R.string.gallery_open, true);
+        widgetsBtn.setVisibility(host.canAddWidgets() ? View.VISIBLE : View.GONE);
+        settings = listRow(more, R.string.android_settings, true);
+        col.addView(more, row(12, 0));
+        info = Ui.text(a, 11, Ui.regular, 0x99FFFFFF);
+        info.setGravity(Gravity.CENTER);
+        info.setSingleLine(false);
+        info.setMaxLines(2);
+        info.setVisibility(View.GONE);
+        col.addView(info, row(10, 0));
 
-        int side = 4 * U + 3 * G;
-        int boardH = 3 * (U + G) + PILL_H + G + ACTIONS_H;
-        // its fades go straight onto each control's draws, never through an offscreen copy
-        board = HomeActivity.flat(a);
-        board.setClipChildren(false);
-        board.setClickable(true);
-        board.setFocusable(false);
-        FrameLayout.LayoutParams bl = new FrameLayout.LayoutParams(Ui.dp(side), Ui.dp(boardH), Gravity.END | Gravity.CENTER_VERTICAL);
-        bl.rightMargin = Ui.dp(96);
-        panel.addView(board, bl);
-        wifiSheet = new WifiSheet(a, backdrop, new WifiSheet.Host() {
+        wifiSheet = pane(new WifiSheet(a, backdrop, new WifiSheet.Host() {
             @Override
             public void hud(int icon, String text) {
                 host.hud(icon, text);
@@ -535,15 +453,23 @@ final class ControlCenter {
             }
 
             @Override
+            public void requestNetwork(String ssid, String pass, Intent fallback) {
+                host.guarded(() -> {
+                    if (!WifiApproval.start(ctx, ssid, pass)) launch(fallback, wifi);
+                });
+            }
+
+            @Override
             public void requestPermission(String permission, int code) {
                 askPermission(permission, code);
             }
-        });
-        if (overlay) wifiSheet.plainColor = Ui.GLASS_OVERLAY;
-        FrameLayout.LayoutParams wl = new FrameLayout.LayoutParams(Ui.dp(side), Ui.dp(boardH), Gravity.END | Gravity.CENTER_VERTICAL);
-        wl.rightMargin = Ui.dp(96);
-        panel.addView(wifiSheet, wl);
-        btSheet = new BtSheet(a, backdrop, new BtSheet.Host() {
+
+            @Override
+            public void back() {
+                ControlCenter.this.back();
+            }
+        }));
+        btSheet = pane(new BtSheet(a, backdrop, new BtSheet.Host() {
             @Override
             public void hud(int icon, String text) {
                 host.hud(icon, text);
@@ -558,121 +484,50 @@ final class ControlCenter {
             public void requestPermission(String permission, int code) {
                 askPermission(permission, code);
             }
-        });
-        if (overlay) btSheet.plainColor = Ui.GLASS_OVERLAY;
-        FrameLayout.LayoutParams btl = new FrameLayout.LayoutParams(Ui.dp(side), Ui.dp(boardH), Gravity.END | Gravity.CENTER_VERTICAL);
-        btl.rightMargin = Ui.dp(96);
-        panel.addView(btSheet, btl);
 
-        // 2x2: the round toggles
-        FrameLayout connect = place(module(a), 0, 0, 2, 2);
-        int half = span(2) / 2;
-        wifi = new Round(a, R.drawable.ic_wifi, BLUE);
-        bt = new Round(a, R.drawable.ic_bluetooth, BLUE);
-        sleep = new Round(a, R.drawable.ic_moon, ORANGE);
-        screenOff = new Round(a, R.drawable.ic_screen_off, VIOLET);
-        Round[] rounds = {wifi, bt, sleep, screenOff};
-        TextView[] caps = new TextView[4];
-        for (int k = 0; k < 4; k++) {
-            int x = (k % 2) * half, y = (k / 2) * half;
-            // 52dp circles in 60dp views: the focus rim needs room inside the view's own bounds
-            FrameLayout.LayoutParams rl = new FrameLayout.LayoutParams(Ui.dp(60), Ui.dp(60));
-            rl.leftMargin = Ui.dp(x + (half - 60) / 2f);
-            rl.topMargin = Ui.dp(y + 9);
-            connect.addView(rounds[k], rl);
-            caps[k] = Ui.text(a, 11, Ui.medium, 0xD9FFFFFF);
-            caps[k].setGravity(Gravity.CENTER);
-            caps[k].setEllipsize(android.text.TextUtils.TruncateAt.END);
-            caps[k].setPadding(Ui.dp(4), 0, Ui.dp(4), 0);
-            Ui.shrinkToWidth(caps[k], 9f);
-            FrameLayout.LayoutParams cl = new FrameLayout.LayoutParams(Ui.dp(half), ViewGroup.LayoutParams.WRAP_CONTENT);
-            cl.leftMargin = Ui.dp(x);
-            cl.topMargin = Ui.dp(y + 75);
-            connect.addView(caps[k], cl);
-            focusables.add(rounds[k]);
-        }
-        wifiCap = caps[0];
-        btCap = caps[1];
-        sleepCap = caps[2];
-        screenOffCap = caps[3];
-        label(screenOff, screenOffCap, ctx.getString(R.string.screen_off));
+            @Override
+            public void back() {
+                ControlCenter.this.back();
+            }
+        }));
+        inputSheet = pane(new InputSheet(a, backdrop, new InputSheet.Host() {
+            @Override
+            public void open(Intent intent, View from) {
+                launch(intent, from);
+            }
 
-        // 1x2: volume
-        volume = place(new Slider(a), 2, 0, 1, 2);
-        focusables.add(volume);
+            @Override
+            public void back() {
+                ControlCenter.this.back();
+            }
+        }));
+        notesSheet = pane(new NotesSheet(a, backdrop, new NotesSheet.Host() {
+            @Override
+            public void open(MediaWatch.Note note, View from) {
+                openNote(note, from);
+            }
 
-        // 1x2: the inputs, where the sky was. The source that's live, large; OK opens them all on a sheet
-        inputs = place(tile(new Pad(a, null, 26, 0f)), 3, 0, 1, 2);
-        LinearLayout ic2 = column(a, 13);
-        TextView il = inputs.tint(Ui.caps(a, 7, 0xFFFFFFFF, 0.24f), 0.55f);
-        il.setText(ctx.getString(R.string.inputs));
-        ic2.addView(il);
-        inIcon = inputs.tint(new ImageView(a), 1f);
-        LinearLayout.LayoutParams iil = new LinearLayout.LayoutParams(Ui.dp(26), Ui.dp(26));
-        iil.topMargin = Ui.dp(18);
-        ic2.addView(inIcon, iil);
-        inName = inputs.tint(Ui.text(a, 15, Ui.semibold, 0xFFFFFFFF), 1f);
-        inName.setSingleLine(true);
-        inName.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        Ui.shrinkToWidth(inName, 11f);
-        ic2.addView(inName, lp(0, 10));
-        inState = inputs.tint(Ui.text(a, 10, Ui.medium, 0xFFFFFFFF), 0.7f);
-        inState.setSingleLine(true);
-        // "Nichts angeschlossen" is wider than the tile: trailing dots rather than a hard cut
-        inState.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        ic2.addView(inState, lp(0, 2));
-        // one dot a source at the tile's foot, the live ones lit: how many there are, at a glance
-        inDots = inputs.tint(new Dots(a, inputs), 1f);
-        ic2.addView(new View(a), new LinearLayout.LayoutParams(1, 0, 1f));
-        ic2.addView(inDots, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(8)));
-        inputs.addView(ic2, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        inputs.onClick = this::showInputs;
-        inputs.setVisibility(View.GONE);
+            @Override
+            public void dismiss(MediaWatch.Note note) {
+                dismissNote(note);
+            }
 
-        // 1x2 Night Glass tile occupying (3, 0..1) when no TV inputs exist (streaming sticks/boxes)
-        nightTile = place(tile(new Pad(a, null, 26, 0f)), 3, 0, 1, 2);
-        LinearLayout ngc = column(a, 13);
-        TextView ngl = nightTile.tint(Ui.caps(a, 7, 0xFFFFFFFF, 0.16f), 0.55f);
-        ngl.setText(ctx.getString(R.string.night_glass).toUpperCase(Locale.getDefault()));
-        ngl.setSingleLine(true);
-        ngl.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        Ui.shrinkToWidth(ngl, 5.5f);
-        ngc.addView(ngl);
-        ImageView ngIcon = nightTile.tint(icon(a, R.drawable.ic_moon), 1f);
-        LinearLayout.LayoutParams nil = new LinearLayout.LayoutParams(Ui.dp(26), Ui.dp(26));
-        nil.topMargin = Ui.dp(18);
-        ngc.addView(ngIcon, nil);
-        nightState = nightTile.tint(Ui.text(a, 15, Ui.semibold, 0xFFFFFFFF), 1f);
-        nightState.setSingleLine(true);
-        nightState.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        Ui.shrinkToWidth(nightState, 11f);
-        ngc.addView(nightState, lp(0, 10));
-        nightSub = nightTile.tint(Ui.text(a, 10, Ui.medium, 0xFFFFFFFF), 0.7f);
-        nightSub.setSingleLine(true);
-        nightSub.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        ngc.addView(nightSub, lp(0, 2));
-        nightDot = new View(a);
-        nightDotBg = new GradientDrawable();
-        nightDotBg.setShape(GradientDrawable.OVAL);
-        nightDotBg.setColor(0x4DFFFFFF);
-        nightDot.setBackground(nightDotBg);
-        ngc.addView(new View(a), new LinearLayout.LayoutParams(1, 0, 1f));
-        ngc.addView(nightDot, new LinearLayout.LayoutParams(Ui.dp(7), Ui.dp(7)));
-        nightTile.addView(ngc, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        nightTile.fillListener = f -> nightDotBg.setColor(Ui.mix(NightGlass.active(ctx) ? ORANGE : 0x4DFFFFFF, Pad.DARK, f));
-        nightTile.onClick = this::cycleNightGlass;
-        nightTile.onLongClick = this::turnNightGlassOff;
-        // the slot stays empty until the inputs have been read: showing Night Glass first made it
-        // flash, then turn into Inputs, on every TV that has them
-        nightTile.setVisibility(View.GONE);
+            @Override
+            public void clear(List<MediaWatch.Note> notes) {
+                clearNotes(notes);
+            }
 
-        inputSheet = new InputSheet(a, backdrop, (intent, from) -> launch(intent, from));
-        if (overlay) inputSheet.plainColor = Ui.GLASS_OVERLAY;
-        FrameLayout.LayoutParams isl = new FrameLayout.LayoutParams(Ui.dp(side), Ui.dp(boardH), Gravity.END | Gravity.CENTER_VERTICAL);
-        isl.rightMargin = Ui.dp(96);
-        panel.addView(inputSheet, isl);
+            @Override
+            public Object[] face(String pkg) {
+                return ControlCenter.this.face(pkg);
+            }
 
-        actionsSheet = new QuickActionsSheet(a, backdrop, new QuickActionsSheet.Host() {
+            @Override
+            public void back() {
+                ControlCenter.this.back();
+            }
+        }));
+        actionsSheet = pane(new QuickActionsSheet(a, backdrop, new QuickActionsSheet.Host() {
             @Override
             public void close() {
                 hideQuickActions();
@@ -704,96 +559,11 @@ final class ControlCenter {
                 host.closeCc(false);
                 host.openCompanion();
             }
-        });
-        if (overlay) actionsSheet.plainColor = Ui.GLASS_OVERLAY;
-        FrameLayout.LayoutParams qal = new FrameLayout.LayoutParams(Ui.dp(side), Ui.dp(boardH), Gravity.END | Gravity.CENTER_VERTICAL);
-        qal.rightMargin = Ui.dp(96);
-        panel.addView(actionsSheet, qal);
+        }));
+        for (View v : new View[]{wifiSheet, btSheet, inputSheet, notesSheet, actionsSheet}) v.setLayoutParams(SidePane.docked());
 
-        picture = place(button(a, R.drawable.ic_picture, ctx.getString(R.string.picture)), 0, 2, 1, 1);
-        sound = place(button(a, R.drawable.ic_volume, ctx.getString(R.string.sound)), 1, 2, 1, 1);
-
-        // 1x1: memory, with a ring; OK shows recent apps, where they're closed (a "boost" that kills
-        // apps from a launcher is refused by Android 11 and later anyway)
-        boost = place(tile(new Pad(a, null, 26, 0f)), 2, 2, 1, 1);
-        LinearLayout bc = new LinearLayout(a);
-        bc.setOrientation(LinearLayout.VERTICAL);
-        bc.setGravity(Gravity.CENTER);
-        ring = boost.tint(new Ring(a, boost), 1f);
-        bc.addView(ring, new LinearLayout.LayoutParams(Ui.dp(34), Ui.dp(34)));
-        boostValue = boost.tint(Ui.text(a, 11, Ui.medium, 0xFFFFFFFF), 0.9f);
-        bc.addView(boostValue, fill(lp(0, 6), boostValue, 9f));
-        boost.addView(bc, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        // 1x1: your day
-        FrameLayout today = place(module(a), 3, 2, 1, 1);
-        LinearLayout tc = new LinearLayout(a);
-        tc.setOrientation(LinearLayout.VERTICAL);
-        tc.setGravity(Gravity.CENTER);
-        todayValue = Ui.text(a, 19, Ui.heavy, 0xFFFFFFFF);
-        todayValue.setLetterSpacing(-0.03f);
-        tc.addView(todayValue, lp(0, 0));
-        TextView tcap = Ui.text(a, 10, Ui.medium, 0x99FFFFFF);
-        tcap.setText(ctx.getString(R.string.in_apps_today));
-        tc.addView(tcap, fill(lp(0, 4), tcap, 8.5f));
-        today.addView(tc, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        settings = pill(a, R.drawable.ic_settings, ctx.getString(R.string.settings), 0);
-        standby = pill(a, R.drawable.ic_power, ctx.getString(R.string.standby), 2);
-
-        int saverW = Math.min(136, Math.max(108, side / 3));
-        actionsBtn = tile(new Pad(a, null, ACTIONS_H / 2f, 0f));
-        LinearLayout ar = new LinearLayout(a);
-        ar.setGravity(Gravity.CENTER_VERTICAL);
-        ar.setPadding(Ui.dp(14), 0, Ui.dp(12), 0);
-        ar.addView(actionsBtn.tint(icon(a, R.drawable.ic_bolt), 1f), new LinearLayout.LayoutParams(Ui.dp(16), Ui.dp(16)));
-        actionsLabel = actionsBtn.tint(Ui.text(a, 12.5f, Ui.medium, 0xFFFFFFFF), 0.92f);
-        actionsLabel.setSingleLine(true);
-        actionsLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        Ui.shrinkToWidth(actionsLabel, 9.5f);
-        LinearLayout.LayoutParams all = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        all.leftMargin = Ui.dp(8);
-        ar.addView(actionsLabel, all);
-        actionsDot = new View(a);
-        actionsDotBg = new GradientDrawable();
-        actionsDotBg.setShape(GradientDrawable.OVAL);
-        actionsDotBg.setColor(GREEN);
-        actionsDot.setBackground(actionsDotBg);
-        actionsDot.setVisibility(View.GONE);
-        ar.addView(actionsDot, new LinearLayout.LayoutParams(Ui.dp(8), Ui.dp(8)));
-        LinearLayout.LayoutParams acl = new LinearLayout.LayoutParams(Ui.dp(14), Ui.dp(14));
-        acl.leftMargin = Ui.dp(6);
-        ar.addView(actionsBtn.tint(icon(a, R.drawable.ic_chevron), 0.55f), acl);
-        actionsBtn.addView(ar, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        actionsBtn.fillListener = f -> actionsDotBg.setColor(Ui.mix(actionsDotRestColor, Pad.DARK, f));
-        FrameLayout.LayoutParams abl = new FrameLayout.LayoutParams(Ui.dp(side - saverW - G), Ui.dp(ACTIONS_H));
-        abl.topMargin = Ui.dp(3 * (U + G) + PILL_H + G);
-        board.addView(actionsBtn, abl);
-
-        saverBtn = tile(new Pad(a, null, ACTIONS_H / 2f, 0f));
-        LinearLayout sr = new LinearLayout(a);
-        sr.setGravity(Gravity.CENTER);
-        sr.setPadding(Ui.dp(12), 0, Ui.dp(12), 0);
-        sr.addView(saverBtn.tint(icon(a, R.drawable.ic_photo), 1f), new LinearLayout.LayoutParams(Ui.dp(16), Ui.dp(16)));
-        TextView saverLabel = saverBtn.tint(Ui.text(a, 12.5f, Ui.medium, 0xFFFFFFFF), 0.92f);
-        saverLabel.setSingleLine(true);
-        saverLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        saverLabel.setText(ctx.getString(R.string.control_center_screensaver));
-        Ui.shrinkToWidth(saverLabel, 9.5f);
-        LinearLayout.LayoutParams sll = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sll.leftMargin = Ui.dp(7);
-        sr.addView(saverLabel, sll);
-        saverBtn.addView(sr, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        saverBtn.setContentDescription(ctx.getString(R.string.control_center_screensaver));
-        FrameLayout.LayoutParams sbl = new FrameLayout.LayoutParams(Ui.dp(saverW), Ui.dp(ACTIONS_H));
-        sbl.leftMargin = Ui.dp(side - saverW);
-        sbl.topMargin = Ui.dp(3 * (U + G) + PILL_H + G);
-        board.addView(saverBtn, sbl);
-
-        focusables.addAll(Arrays.asList(inputs, nightTile, picture, sound, boost, settings, standby, actionsBtn, saverBtn, pick, vpnPill, nowCard));
-        focusables.addAll(Arrays.asList(noteRows));
-        focusables.add(notesOff);
-
+        focusables.addAll(Arrays.asList(standby, nowCard, noteCard, wifi, bt, volume, night, sleep, screenOff, inputs, saverBtn,
+                sound, picture, boost, actionsBtn, vpnPill, pick, notesOff, widgetsBtn, settings));
         wifi.onClick = this::showWifi;
         bt.onClick = this::showBt;
         sleep.onClick = this::cycleSleep;
@@ -801,121 +571,82 @@ final class ControlCenter {
         // the screen dark, the sound on (as Standby's hold does): easier found as its own button
         screenOff.onClick = host::quietScreen;
         screenOff.onLongClick = this::toggleNightGlassQuick;
+        inputs.onClick = this::showInputs;
+        saverBtn.onClick = host::photoMode;
         picture.onClick = () -> host.guarded(() -> launch(new Intent("android.settings.DISPLAY_SETTINGS"), picture));
-        sound.onClick = () -> host.guarded(() -> {
-            Intent s = new Intent(Settings.ACTION_SOUND_SETTINGS);
-            launch(s.resolveActivity(a.getPackageManager()) != null ? s : new Intent(Settings.ACTION_SETTINGS), sound);
-        });
+        sound.onClick = () -> openSound(sound);
+        // what's holding memory is best seen, and closed, in recent apps
+        boost.onClick = host::recents;
+        actionsBtn.onClick = this::showQuickActions;
+        widgetsBtn.onClick = host::addWidgets;
+        vpnPill.onClick = () -> host.guarded(this::openVpn);
+        vpnPill.onLongClick = () -> host.guarded(this::nextVpn);
+        pick.onClick = this::watchTrailer;
+        notesOff.onClick = () -> host.guarded(this::allowNotes);
         settings.onClick = () -> host.guarded(() -> launch(new Intent(Settings.ACTION_SETTINGS), settings));
         standby.onClick = this::standby;
         standby.onLongClick = host::quietScreen;
-        actionsBtn.onClick = this::showQuickActions;
-        saverBtn.onClick = host::photoMode;
-        // what's holding memory is best seen, and closed, in recent apps
-        boost.onClick = host::recents;
         refreshNightGlass();
-        // the column and the board grow out of the corner they hang from; the column's height is known once laid out
-        header.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> anchor());
-        anchor();
-        panel.setVisibility(View.GONE);
+    }
+
+    /** Over another app there's no wallpaper to blur: the pane is one flat, nearly solid dark. */
+    private <T extends GlassFrame> T pane(T g) {
+        if (overlay) g.plainColor = Ui.GLASS_OVERLAY;
+        return g;
+    }
+
+    private static LinearLayout.LayoutParams row(int topDp, int heightDp) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                heightDp > 0 ? Ui.dp(heightDp) : ViewGroup.LayoutParams.WRAP_CONTENT);
+        p.topMargin = Ui.dp(topDp);
+        return p;
+    }
+
+    private SidePane.Row listRow(SidePane.Group in, int name, boolean leads) {
+        SidePane.Row r = new SidePane.Row(ctx, name == 0 ? "" : ctx.getString(name), leads);
+        in.addView(r, SidePane.Row.size());
+        return r;
+    }
+
+    /** A round button with its name beneath it, an equal share of the row. */
+    private TextView under(LinearLayout in, Round button, String name) {
+        LinearLayout cell = new LinearLayout(ctx) {
+            @Override
+            public boolean hasOverlappingRendering() {
+                return false;
+            }
+        };
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+        cell.setClipChildren(false);
+        // 46 dp circles in 54 dp views: the focus rim needs room inside the view's own bounds
+        cell.addView(button, new LinearLayout.LayoutParams(Ui.dp(54), Ui.dp(54)));
+        TextView cap = Ui.text(ctx, 11, Ui.medium, 0xD9FFFFFF);
+        cap.setGravity(Gravity.CENTER);
+        cap.setSingleLine(true);
+        cap.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        cap.setPadding(Ui.dp(2), 0, Ui.dp(2), 0);
+        Ui.shrinkToWidth(cap, 8.5f);
+        cell.addView(cap, row(1, 0));
+        label(button, cap, name);
+        in.addView(cell, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return cap;
     }
 
     // ---- layout helpers ----------------------------------------------------------------------
-
-    private static int span(int n) {
-        return n * U + (n - 1) * G;
-    }
-
-    /** A label across its whole tile, centred, shrinking to fit there rather than running past the edge. */
-    private static LinearLayout.LayoutParams fill(LinearLayout.LayoutParams p, TextView t, float minSp) {
-        p.width = ViewGroup.LayoutParams.MATCH_PARENT;
-        t.setGravity(Gravity.CENTER);
-        t.setPadding(Ui.dp(6), t.getPaddingTop(), Ui.dp(6), t.getPaddingBottom());
-        Ui.shrinkToWidth(t, minSp);
-        return p;
-    }
-
-    private static LinearLayout.LayoutParams lp(int left, int top) {
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        p.leftMargin = Ui.dp(left);
-        p.topMargin = Ui.dp(top);
-        return p;
-    }
-
-    private static LinearLayout column(Context c, int pad) {
-        LinearLayout l = new LinearLayout(c);
-        l.setOrientation(LinearLayout.VERTICAL);
-        l.setPadding(Ui.dp(pad), Ui.dp(pad), Ui.dp(pad), Ui.dp(pad));
-        return l;
-    }
-
-    private GlassFrame module(Context c) {
-        GlassFrame m = tile(new GlassFrame(c, null, 26, 0f));
-        // what it holds stays inside it, and it draws its own rounded shape: LOW spares the clip
-        if (Ui.light) m.setClipToOutline(false);
-        return m;
-    }
-
-    /** A tile on the board: plain glass lit from above, its hairline quieter than a pane's. */
-    private <T extends GlassFrame> T tile(T g) {
-        g.plainColor = moduleColor;
-        g.edgeStrength = 0.55f;
-        g.sheen = true;
-        return g;
-    }
 
     private void askPermission(String permission, int code) {
         if (ctx instanceof Activity) {
             if (android.os.Build.VERSION.SDK_INT >= 23) {
                 LivePanel.expectPermission((Activity) ctx);
-                ((Activity) ctx).requestPermissions(new String[]{permission}, code);
+                ((Activity) ctx).requestPermissions(WifiApproval.permissions(permission), code);
             }
         } else {
             host.requestPermission(permission, code);
         }
     }
 
-    private <T extends View> T place(T v, int col, int row, int w, int h) {
-        return place(v, col, row, (float) span(w), (float) span(h));
-    }
-
-    /** At a grid cell, but {@code wDp} by {@code hDp} rather than whole cells. */
-    private <T extends View> T place(T v, int col, int row, float wDp, float hDp) {
-        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(Ui.dp(wDp), Ui.dp(hDp));
-        p.leftMargin = Ui.dp(col * (U + G));
-        p.topMargin = Ui.dp(row * (U + G));
-        board.addView(v, p);
-        return v;
-    }
-
     /** A 1x1 button module: glyph over a small label, lighting up white when focused. */
-    /**
-     * A second, quieter line under a button's name: what the picture and the sound are doing right
-     * now. Added the first time, then only its words change.
-     */
-    private static void caption(Pad p, String line) {
-        LinearLayout l = p.getChildCount() > 0 && p.getChildAt(0) instanceof LinearLayout ? (LinearLayout) p.getChildAt(0) : null;
-        if (l == null) return;
-        TextView t = (TextView) l.findViewWithTag("caption");
-        if (t == null) {
-            if (line == null || line.isEmpty()) return;
-            t = p.tint(Ui.text(p.getContext(), 10, Ui.medium, 0xFFFFFFFF), 0.55f);
-            t.setTag("caption");
-            // up to two lines: the picture and sound lines put their last detail on the second
-            t.setSingleLine(false);
-            t.setMaxLines(2);
-            t.setLineSpacing(0f, 0.95f);
-            t.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            t.setGravity(Gravity.CENTER);
-            t.setPadding(Ui.dp(6), 0, Ui.dp(6), 0);
-            LinearLayout.LayoutParams cp = lp(0, 2);
-            cp.width = ViewGroup.LayoutParams.MATCH_PARENT;
-            l.addView(t, cp);
-        }
-        if (!android.text.TextUtils.equals(t.getText(), line)) t.setText(line);
-        t.setVisibility(line == null || line.isEmpty() ? View.GONE : View.VISIBLE);
-    }
-
     /**
      * What the TV is sending to the screen: the output's resolution and refresh rate (the mode the
      * TV runs at, often 4K while the interface itself is drawn at 1080p), and the HDR the screen
@@ -1013,8 +744,7 @@ final class ControlCenter {
             vpnPill.setVisibility(View.GONE);
             return;
         }
-        vpnText.setText("VPN  ·  " + (on ? ctx.getString(R.string.connected) : ctx.getString(R.string.off)) + (name != null ? "  ·  " + name : ""));
-        vpnText.setAlpha(on ? 1f : 0.75f);
+        vpnPill.value(on ? ctx.getString(R.string.connected) + (name != null ? ", " + name : "") : name != null ? name : ctx.getString(R.string.off));
         vpnPill.setVisibility(View.VISIBLE);
     }
 
@@ -1070,17 +800,38 @@ final class ControlCenter {
 
     private final Runnable delayedNotes = this::refreshNotes;
 
-    private void syncOverlayVeil() {
-        if (!overlay) return;
-        boolean blur = false;
-        if (android.os.Build.VERSION.SDK_INT >= 31 && !Ui.light) {
-            try {
-                WindowManager wm = Compat.svc(ctx, WindowManager.class);
-                blur = wm != null && wm.isCrossWindowBlurEnabled();
-            } catch (RuntimeException ignored) {
-            }
+    private static final String MTK_SOUND_PKG = "com.mediatek.tv.settings";
+    private static final String MTK_SOUND_CLS = "com.mediatek.tv.settings.displayandsound.sound.SoundActivity";
+
+    /** True when an external activity resolves, is exported and enabled, and needs no permission Aura lacks. */
+    private static boolean canOpenActivity(Context c, Intent i) {
+        if (c == null || i == null) return false;
+        android.content.pm.ResolveInfo ri;
+        try {
+            int flags = i.getComponent() == null ? android.content.pm.PackageManager.MATCH_DEFAULT_ONLY : 0;
+            ri = c.getPackageManager().resolveActivity(i, flags);
+        } catch (RuntimeException e) {
+            return false;
         }
-        veil.plainColor = blur ? 0x9E090B10 : 0xCC090B10;
+        if (ri == null || ri.activityInfo == null || !ri.activityInfo.exported || !ri.activityInfo.enabled) return false;
+        if (ri.activityInfo.applicationInfo != null && !ri.activityInfo.applicationInfo.enabled) return false;
+        String perm = ri.activityInfo.permission;
+        if (perm != null && !perm.isEmpty() && !Compat.granted(c, perm)) return false;
+        String appPerm = ri.activityInfo.applicationInfo != null ? ri.activityInfo.applicationInfo.permission : null;
+        return appPerm == null || appPerm.isEmpty() || Compat.granted(c, appPerm);
+    }
+
+    /** Picks MediaTek's sound side panel when open to Aura, else Sound settings, else Settings. */
+    static Intent soundIntent(Context c) {
+        Intent mtk = new Intent().setClassName(MTK_SOUND_PKG, MTK_SOUND_CLS);
+        if (canOpenActivity(c, mtk)) return mtk;
+        Intent sound = new Intent(Settings.ACTION_SOUND_SETTINGS);
+        if (canOpenActivity(c, sound)) return sound;
+        return new Intent(Settings.ACTION_SETTINGS);
+    }
+
+    private void openSound(View from) {
+        host.guarded(() -> launch(soundIntent(ctx), from));
     }
 
     private void watchNotes(boolean on) {
@@ -1111,7 +862,8 @@ final class ControlCenter {
             IntentFilter f = new IntentFilter("android.media.VOLUME_CHANGED_ACTION");
             if (android.os.Build.VERSION.SDK_INT >= 23) f.addAction("android.media.STREAM_MUTE_CHANGED_ACTION");
             try {
-                ctx.registerReceiver(volumeReceiver, f);
+                if (android.os.Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(volumeReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+                else ctx.registerReceiver(volumeReceiver, f);
                 volumeListening = true;
             } catch (RuntimeException ignored) {
             }
@@ -1138,23 +890,26 @@ final class ControlCenter {
     void release() {
         released = true;
         isOpen = false;
+        if (quick != null) quick.unwatch();
         pendingInputs = false;
         panel.removeCallbacks(delayedRefresh);
         panel.removeCallbacks(delayedWifi);
         panel.removeCallbacks(delayedBt);
         panel.removeCallbacks(delayedInputs);
         panel.removeCallbacks(delayedNotes);
-        inputs.removeCallbacks(inputsRetry);
+        if (inputs != null) inputs.removeCallbacks(inputsRetry);
         main.removeCallbacksAndMessages(null);
         watchNotes(false);
         MediaWatch.clearNotes(notesChanged);
         watchVolume(false);
+        reader.shutdown();
+        if (board == null) return;
         // a sheet still open as home goes: its Wi-Fi, Bluetooth or Input listener goes with it
         if (wifiSheet.isOpen()) wifiSheet.close();
+        wifiSheet.release();
         if (inputSheet.isOpen()) inputSheet.close();
         if (actionsSheet.isOpen()) actionsSheet.close();
         btSheet.release();
-        reader.shutdown();
     }
 
     /** Apps' names and icons for the rows, looked up once: decoding an icon each refresh cost frames as the board opened. */
@@ -1194,7 +949,7 @@ final class ControlCenter {
     private java.util.Map<String, Object[]> faces(List<MediaWatch.Note> notes) {
         java.util.Map<String, Object[]> out = new java.util.HashMap<>();
         PackageManager pm = ctx.getPackageManager();
-        for (MediaWatch.Note n : notes.subList(0, Math.min(notes.size(), noteRows.length))) {
+        for (MediaWatch.Note n : notes.subList(0, Math.min(notes.size(), NotesSheet.MOST))) {
             if (out.containsKey(n.pkg) || appFaces.containsKey(n.pkg)) continue;
             try {
                 out.put(n.pkg, new Object[]{String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(n.pkg, 0))), pm.getApplicationIcon(n.pkg)});
@@ -1212,49 +967,22 @@ final class ControlCenter {
     private void showNotes(List<MediaWatch.Note> list) {
         notesShown.clear();
         notesShown.addAll(list);
-        int filled = notesFilled();
-        long now = System.currentTimeMillis();
-        for (int k = 0; k < filled; k++) {
-            MediaWatch.Note n = notesShown.get(k);
-            Object[] f = face(n.pkg);
-            String app = (String) f[0];
-            android.graphics.drawable.Drawable icon = (android.graphics.drawable.Drawable) f[1];
-            if (noteIcons[k].getDrawable() != icon) noteIcons[k].setImageDrawable(icon);
-            // an app that gave no time (or a clock not yet set after a restart) shows just its name
-            boolean dated = n.when > 0 && now - n.when >= 0 && now - n.when < 30L * 86_400_000L;
-            noteKicks[k].setText(dated ? app + "  ·  " + Habits.ago(now - n.when) : app);
-            noteTitles[k].setText(n.title);
-            noteBodies[k].setText(n.text);
-            noteBodies[k].setVisibility(n.text.isEmpty() ? View.GONE : View.VISIBLE);
+        boolean any = !list.isEmpty();
+        if (any) {
+            MediaWatch.Note newest = list.get(0);
+            NotesSheet.bind(noteCard, newest, face(newest.pkg), System.currentTimeMillis(), list.size() - 1);
         }
-        // rows only ever come on show where the column's measure finds room for them
-        fitNotes(Math.min(noteRoom, filled));
-        if (noteRoom < filled) header.requestLayout();
-        // a kids' profile is never asked to set anything up
-        boolean off = !MediaWatch.notesReadable() && !Profiles.kids(ctx), fix = off && Adb.on(ctx);
-        if (notesOff.hasFocus() && !fix) focusBoard();
-        notesOff.setFocusable(fix);
-        notesOffText.setText(ctx.getString(fix ? R.string.cant_read_notifications_ok : R.string.cant_read_notifications_setup));
-        notesOff.setVisibility(off ? View.VISIBLE : View.GONE);
-        notesBox.setVisibility(list.isEmpty() && !off ? View.GONE : View.VISIBLE);
-    }
-
-    /** How many rows, from the first, have a notification to show. */
-    private int notesFilled() {
-        return Math.min(noteRows.length, notesShown.size());
-    }
-
-    /** The first {@code n} rows on show, the rest put away; the notifications on none of them are counted. */
-    private void fitNotes(int n) {
-        noteRoom = n;
-        for (int k = 0; k < noteRows.length; k++) {
-            if (k >= n && noteRows[k].hasFocus()) focusBoard();
-            noteRows[k].setVisibility(k < n ? View.VISIBLE : View.GONE);
+        // the card comes and goes with the notifications: nothing new, nothing there
+        if (!any && noteCard.hasFocus()) focusBoard();
+        noteCard.setVisibility(any ? View.VISIBLE : View.GONE);
+        // a kids' profile is never asked to set anything up, nor a TV whose debugging can't do it
+        boolean ask = !MediaWatch.notesReadable() && !Profiles.kids(ctx) && Adb.on(ctx);
+        if (!ask && notesOff.hasFocus()) focusBoard();
+        notesOff.setVisibility(ask ? View.VISIBLE : View.GONE);
+        if (notesSheet.isOpen()) {
+            if (any) notesSheet.show(list);
+            else hideNotesSheet();
         }
-        // counted on the title line, which adds no height to the column
-        int more = notesShown.size() - n;
-        notesCap.setText(more > 0 ? ctx.getString(R.string.notifications) + "  ·  " + ctx.getResources().getQuantityString(R.plurals.n_more_caps, more, more)
-                : ctx.getString(R.string.notifications));
     }
 
     /** Aura approved to read the TV's notifications over the TV's own debugging link, as setup does it. */
@@ -1274,9 +1002,7 @@ final class ControlCenter {
     }
 
     /** What the notification leads to, as the TV's own panel would open it. */
-    private void openNote(int k) {
-        if (k >= notesShown.size()) return;
-        MediaWatch.Note n = notesShown.get(k);
+    private void openNote(MediaWatch.Note n, View from) {
         if (n.open != null) {
             try {
                 host.closeCc(false);
@@ -1287,12 +1013,10 @@ final class ControlCenter {
             }
         }
         Intent i = Vpn.launch(ctx, n.pkg);
-        if (i != null) launch(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), noteRows[k]);
+        if (i != null) launch(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), from);
     }
 
-    private void dismissNote(int k) {
-        if (k >= notesShown.size()) return;
-        MediaWatch.Note n = notesShown.get(k);
+    private void dismissNote(MediaWatch.Note n) {
         if (!n.clearable) {
             host.hud(R.drawable.ic_info, ctx.getString(R.string.this_one_stays_until_its));
             return;
@@ -1301,32 +1025,24 @@ final class ControlCenter {
         host.hud(R.drawable.ic_check, ctx.getString(R.string.dismissed));
     }
 
-    private Pad button(Context c, int iconRes, String label) {
-        Pad p = tile(new Pad(c, null, 26, 0f));
-        LinearLayout l = new LinearLayout(c);
-        l.setOrientation(LinearLayout.VERTICAL);
-        l.setGravity(Gravity.CENTER);
-        l.addView(p.tint(icon(c, iconRes), 1f), new LinearLayout.LayoutParams(Ui.dp(21), Ui.dp(21)));
-        TextView t = p.tint(Ui.text(c, 11, Ui.medium, 0xFFFFFFFF), 0.9f);
-        t.setText(label);
-        l.addView(t, fill(lp(0, 6), t, 9f));
-        p.addView(l, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        return p;
+    private void clearNotes(List<MediaWatch.Note> notes) {
+        for (MediaWatch.Note n : notes) if (n.clearable) MediaWatch.dismiss(n.key);
+        host.hud(R.drawable.ic_check, ctx.getString(R.string.dismissed));
     }
 
-    /** A wide, short capsule along the board's foot: glyph and name side by side, as tvOS sets them. */
-    private Pad pill(Context c, int iconRes, String label, int col) {
-        Pad p = tile(new Pad(c, null, PILL_H / 2f, 0f));
-        LinearLayout l = new LinearLayout(c);
-        l.setGravity(Gravity.CENTER);
-        l.addView(p.tint(icon(c, iconRes), 1f), new LinearLayout.LayoutParams(Ui.dp(19), Ui.dp(19)));
-        TextView t = p.tint(Ui.text(c, 13, Ui.medium, 0xFFFFFFFF), 0.92f);
-        t.setText(label);
-        t.setSingleLine(true);
-        Ui.shrinkToWidth(t, 10f);
-        l.addView(t, lp(10, 0));
-        p.addView(l, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        return place(p, col, 3, (float) span(2), (float) PILL_H);
+    private void showNotesSheet() {
+        if (!isOpen || notesShown.isEmpty()) return;
+        attachSheet(notesSheet);
+        onlySheet(notesSheet);
+        boardAway();
+        notesSheet.open(notesShown);
+    }
+
+    private void hideNotesSheet() {
+        notesSheet.close();
+        if (sheetOpen()) return;
+        boardBack();
+        if (!noteCard.isShown() || !noteCard.requestFocus()) focusBoard();
     }
 
     static ImageView icon(Context c, int res) {
@@ -1340,80 +1056,9 @@ final class ControlCenter {
     private boolean top;
 
     void top(boolean on) {
+        // the pane hangs from the same corner in both styles; only Tonight's pick is the Aura style's own
         top = on;
-        // the tvOS style keeps the board up in the top right corner: a small time and date sit at
-        // the top of the column beside it (home's clock is under the frost), then what's live (the
-        // song, the VPN, notifications). Never the large CONTROL CENTER title, the day line, or
-        // Tonight's pick. It used to hide the column's clock with them, and the column went empty.
-        headTitle.setVisibility(on ? View.GONE : View.VISIBLE);
-        info.setVisibility(on ? View.GONE : View.VISIBLE);
-        time.setVisibility(View.VISIBLE);
-        date.setVisibility(View.VISIBLE);
-        clock(on);
-        if (on) pick.setVisibility(View.GONE);
-        else if (shownPick != null && Prefs.picks(ctx) && nowCard.getVisibility() != View.VISIBLE) pick.setVisibility(View.VISIBLE);
-        FrameLayout.LayoutParams hl = (FrameLayout.LayoutParams) header.getLayoutParams();
-        hl.gravity = on ? Gravity.END | Gravity.TOP : Gravity.START | Gravity.CENTER_VERTICAL;
-        hl.leftMargin = on ? 0 : Ui.dp(112);
-        hl.rightMargin = on ? Ui.dp(40 + 4 * U + 3 * G + 22) : 0;
-        hl.topMargin = on ? Ui.dp(84) : Ui.dp(Ui.TEXT_SAFE_Y);
-        hl.bottomMargin = Ui.dp(Ui.TEXT_SAFE_Y);
-        header.setLayoutParams(hl);
-        LinearLayout.LayoutParams vl = (LinearLayout.LayoutParams) vpnPill.getLayoutParams();
-        vl.topMargin = Ui.dp(on ? 14 : 12);
-        vl.bottomMargin = on ? Ui.dp(10) : 0;
-        vpnPill.setLayoutParams(vl);
-        LinearLayout.LayoutParams nl = (LinearLayout.LayoutParams) nowCard.getLayoutParams();
-        nl.topMargin = Ui.dp(on ? 14 : 22);
-        nowCard.setLayoutParams(nl);
-        LinearLayout.LayoutParams xl = (LinearLayout.LayoutParams) notesBox.getLayoutParams();
-        xl.topMargin = on ? Ui.dp(12) : Ui.dp(18);
-        notesBox.setLayoutParams(xl);
-        for (View v : new View[]{board, wifiSheet, btSheet, inputSheet, actionsSheet}) {
-            FrameLayout.LayoutParams l = (FrameLayout.LayoutParams) v.getLayoutParams();
-            l.gravity = Gravity.END | (on ? Gravity.TOP : Gravity.CENTER_VERTICAL);
-            l.topMargin = on ? Ui.dp(84) : 0;
-            l.rightMargin = Ui.dp(on ? 40 : 96);
-            v.setLayoutParams(l);
-        }
-        anchor();
-    }
-
-    /**
-     * The time and date as the column shows them: large on the left in the Aura style, small and
-     * against the board's left edge in the tvOS style, sharing the board's top.
-     */
-    private void clock(boolean tvos) {
-        time.setTextSize(TypedValue.COMPLEX_UNIT_SP, tvos ? 28 : TIME_SP);
-        time.setLetterSpacing(tvos ? -0.035f : -0.045f);
-        time.setIncludeFontPadding(!tvos);
-        date.setTextSize(TypedValue.COMPLEX_UNIT_SP, tvos ? 13 : 16);
-        int g = tvos ? Gravity.END : Gravity.START;
-        time.setGravity(g);
-        date.setGravity(g);
-        LinearLayout.LayoutParams tp = (LinearLayout.LayoutParams) time.getLayoutParams();
-        tp.width = tvos ? ViewGroup.LayoutParams.MATCH_PARENT : ViewGroup.LayoutParams.WRAP_CONTENT;
-        tp.gravity = g;
-        tp.topMargin = Ui.dp(tvos ? 0 : 4);
-        time.setLayoutParams(tp);
-        LinearLayout.LayoutParams dp = (LinearLayout.LayoutParams) date.getLayoutParams();
-        dp.width = tvos ? ViewGroup.LayoutParams.MATCH_PARENT : ViewGroup.LayoutParams.WRAP_CONTENT;
-        dp.gravity = g;
-        date.setLayoutParams(dp);
-    }
-
-    /**
-     * Where the column and the board grow from as Control Center opens: the corner they hang from in
-     * the tvOS style (both at the top right), in the Aura style the board's right edge and the
-     * column's left one, each at its middle.
-     */
-    private void anchor() {
-        int side = Ui.dp(4 * U + 3 * G);
-        int bh = board.getLayoutParams() != null && board.getLayoutParams().height > 0 ? board.getLayoutParams().height : side;
-        board.setPivotX(side);
-        board.setPivotY(top ? 0f : bh / 2f);
-        header.setPivotX(top ? header.getWidth() : 0f);
-        header.setPivotY(top ? 0f : header.getHeight() / 2f);
+        if (board != null) pick.setVisibility(!on && shownPick != null && Prefs.picks(ctx) ? View.VISIBLE : View.GONE);
     }
 
     // ---- open / close / keys -----------------------------------------------------------------
@@ -1423,143 +1068,246 @@ final class ControlCenter {
             delayedInputs = this::showInputs, inputsRetry = this::buildSegments;
 
     void open(boolean inputs) {
+        // the full list is only laid out when it's asked for
+        if (widgetsBtn != null) widgetsBtn.setVisibility(host.canAddWidgets() ? View.VISIBLE : View.GONE);
+        openInternal(inputs, false);
+    }
+
+    private void openInternal(boolean inputs, boolean full) {
+        if (inputs || full) ensureBoard();
+        if (isOpen && board != null) onlySheet(null);
         isOpen = true;
+        finishAt = 0;
+        timerEdited = endChanged = false;
+        returnStop = null;
         pendingInputs = false;
         panel.removeCallbacks(delayedRefresh);
         panel.removeCallbacks(delayedWifi);
         panel.removeCallbacks(delayedBt);
         panel.removeCallbacks(delayedInputs);
-        syncOverlayVeil();
-        watchNotes(true);
-        watchVolume(true);
-        // readings are kept warm while the home screen idles; opening only refreshes them once the
-        // board has settled, so no system lookups land on the first frames of the animation
-        if (inputsSig == null) {
-            refresh();
-        } else {
-            volume.sync(); // the remote's volume keys may have moved it while the board was closed
-            panel.postDelayed(delayedRefresh, 700);
-        }
-        tick(Calendar.getInstance());
-        showPick();
-        refreshNightGlass();
-        board.setVisibility(View.VISIBLE);
-        board.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);
-        header.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         panel.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);
         panel.animate().cancel();
         panel.setAlpha(1f);
         panel.setVisibility(View.VISIBLE);
-        veil.animate().cancel();
-        if (Ui.light) {
-            // LOW: the frost whole on the first frame, and the home screen beneath stops drawing with it.
-            // Dissolving it in drew the photograph, the home screen, the frost and the board over one
-            // another for 240 ms, 17 ms of GPU a frame on a Mali-470: every frame of the opening came late
-            veil.setAlpha(1f);
+        if (inputs || full) {
+            showBoard(null);
+            if (inputs) {
+                if (hasInputs()) showInputs();
+                else {
+                    pendingInputs = true;
+                    buildSegments();
+                }
+            }
         } else {
-            // the frost is opaque by the time the home screen beneath stops drawing (FROST_MS)
-            veil.setAlpha(0f);
-            veil.animate().alpha(1f).setStartDelay(0).setDuration(FROST_MS).setInterpolator(Ui.SOFT).start();
+            if (quick != null && quick.textScale != Ui.textScale) {
+                panel.removeView(quick);
+                quick = null;
+            }
+            if (quick == null) {
+                quick = new HorizonPanel(ctx);
+                quick.timer.onClick = this::applyTimer;
+                quick.sound.onClick = () -> {
+                    if (quick.hushes()) volume.toggleMute();
+                    else openSound(quick.sound);
+                };
+                quick.device.onClick = this::useDevice;
+                quick.night.onClick = this::cycleNightGlass;
+                quick.mute.onClick = volume::toggleMute;
+                quick.off.onClick = host::quietScreen;
+                quick.all.onClick = this::allControls;
+                quick.link.onClick = () -> {
+                    if (!quick.retry()) host.guarded(() -> host.open(new Intent(Settings.ACTION_WIFI_SETTINGS), quick.link));
+                };
+                panel.addView(quick, quick.position());
+            }
+            // Choose the third action once. A delayed HDMI scan may update its label, never its action.
+            quick.begin(offersInputs());
+            showQuick(quick.first());
+            if (board != null && inputsSig == null) buildSegments();
         }
-        // the column one frame ahead of the board; HIGH (when not calm): the board's modules then one after another
-        arrive(header, 0);
-        arrive(board, Ui.calm() ? 0 : 16);
-        if (!Ui.calm()) cascade(board);
         panel.announceForAccessibility(panel.getContentDescription());
+        tick(Calendar.getInstance());
+        watchVolume(true);
+        volume.sync();
+        refreshNightGlass();
+    }
+
+    private void showQuick(Pad focus) {
+        expanded = false;
+        returnStop = null;
+        pendingInputs = false;
+        watchNotes(false);
+        panel.removeCallbacks(delayedNotes);
+        panel.removeCallbacks(delayedRefresh);
+        panel.removeCallbacks(delayedInputs);
+        if (board != null) {
+            board.animate().cancel();
+            veil.animate().cancel();
+            board.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            board.setVisibility(View.GONE);
+            veil.setVisibility(View.GONE);
+        }
+        // A translucent gradient across live video makes the compositor blend
+        // every pixel. The compact panel supplies its own opaque backing.
+        if (!host.lean()) {
+            if (quickBg == null) {
+                quickBg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                        new int[]{0x2505101f, 0xb305101f});
+            }
+            panel.setBackground(quickBg);
+        }
+        host.controlsExpanded(false);
+        quick.animate().cancel();
+        quick.setVisibility(View.VISIBLE);
+        quick.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        quick.setTranslationX(Ui.calm() || overlay ? 0f : Ui.dpf(14));
+        if (!Ui.calm() && !overlay) quick.animate().translationX(0).setDuration(150).setInterpolator(Ui.EASE_DECEL).start();
+        focus.requestFocus();
+        quick.watch();
+        quick.film(nowOn);
+        refreshSleep();
+        refreshDevice();
+    }
+
+    void allControls() {
+        if (quick != null) expandFrom(quick.all);
+    }
+
+    /** The whole board at once, as Menu in the quick controls over an app asks for. */
+    void openFull() {
+        openInternal(false, true);
+    }
+
+    void note(CharSequence text) {
+        if (quick != null) quick.note(text);
+    }
+
+    /** Menu is a shortcut only in Quick controls. Preserve the originating row for Back. */
+    boolean expandQuickControls() {
+        return quick != null && expandFrom(quick.focusedStop());
+    }
+
+    private boolean expandFrom(Pad stop) {
+        if (!isOpen || expanded || sheetOpen() || quick.getVisibility() != View.VISIBLE) return false;
+        timerEdited = endChanged = false;
+        if (host.expand(false)) return true;
+        showBoard(stop);
+        return true;
+    }
+
+    /** A shortcut to a sheet goes straight there. Only a visit from Horizon needs a return stop. */
+    private void showBoard(Pad from) {
+        ensureBoard();
+        // A cached summary can belong to a different profile.
+        // another profile's day, or the weather switched off since: gone before the next reading lands
+        if (!Profiles.current(ctx).equals(dayProfile) || dayWeather && !Prefs.on(ctx, Prefs.WEATHER)) {
+            info.setText("");
+            info.setVisibility(View.GONE);
+        }
+        expanded = true;
+        returnStop = from;
+        directInput = false;
+        if (quick != null) {
+            quick.animate().cancel();
+            quick.unwatch();
+            quick.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            quick.setVisibility(View.GONE);
+        }
+        panel.setBackground(null);
+        host.controlsExpanded(true);
+        veil.setVisibility(View.VISIBLE);
+        board.setVisibility(View.VISIBLE);
+        board.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        boardScroll.scrollTo(0, 0);
+        veil.animate().cancel();
+        veil.setAlpha(Ui.calm() ? 1f : 0f);
+        if (!Ui.calm()) {
+            veil.animate().alpha(1f).setStartDelay(0).setDuration(FROST_MS).setInterpolator(Ui.SOFT).start();
+            boardWay.jump(0f);
+            boardWay.in(Ui.LOW_CC_OPEN, null);
+        } else boardWay.jump(1f);
         wifi.requestFocus();
-        // the TV's own Inputs button: straight to the sheet of sources, once the board is there
-        if (inputs) {
-            if (!sources.isEmpty()) panel.postDelayed(delayedInputs, Ui.calm() ? Ui.LOW_CC_OPEN : Ui.CC_OPEN);
-            else pendingInputs = true;
+        watchNotes(true);
+        showPick();
+        refreshSleep();
+        panel.removeCallbacks(delayedRefresh);
+        panel.postDelayed(delayedRefresh, 220);
+    }
+
+    private void useDevice() {
+        if (!quick.showsInputs()) {
+            cycleNightGlass();
+        } else if (offersInputs()) {
+            if (host.expand(true)) return;
+            showBoard(quick.device);
+            directInput = true;
+            if (hasInputs()) {
+                showInputs();
+            } else {
+                pendingInputs = true;
+                buildSegments();
+            }
+        } else {
+            host.hud(R.drawable.ic_hdmi, ctx.getString(R.string.horizon_no_inputs));
         }
     }
 
-    /**
-     * HIGH: alpha and ×0.90 to 1 about its anchor in {@link Ui#CC_OPEN} ms, decelerating, on a layer
-     * while it grows (scaled text would be drawn again every frame). LOW/calm: alpha and an 8 dp drop in
-     * {@link Ui#LOW_CC_OPEN}, no layer, nothing scaled.
-     */
-    private static void arrive(View v, long delay) {
-        boolean low = Ui.calm();
-        v.animate().cancel();
-        v.setAlpha(0f);
-        v.setScaleX(low ? 1f : 0.9f);
-        v.setScaleY(low ? 1f : 0.9f);
-        v.setTranslationX(0f);
-        v.setTranslationY(low && !Ui.reduceMotion ? -Ui.dpf(8) : 0f);
-        android.view.ViewPropertyAnimator a = v.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
-                .setStartDelay(delay).setDuration(low ? Ui.LOW_CC_OPEN : Ui.CC_OPEN).setInterpolator(Ui.EASE_DECEL);
-        if (!low && Ui.canLayer(v)) a.withLayer();
-        a.start();
-    }
-
-    /** HIGH: the board's modules come up one after another, {@link #CASCADE} ms apart; LOW arrives whole. */
-    private static void cascade(ViewGroup board) {
-        int i = 0;
-        for (int k = 0; k < board.getChildCount(); k++) {
-            View m = board.getChildAt(k);
-            if (m.getVisibility() != View.VISIBLE) continue;
-            m.animate().cancel();
-            m.setAlpha(0f);
-            m.setTranslationY(Ui.dpf(8));
-            m.animate().alpha(1f).translationY(0f).setStartDelay(40 + i * (long) CASCADE).setDuration(240)
-                    .setInterpolator(Ui.EASE_DECEL).start();
-            i++;
+    private void refreshDevice() {
+        if (quick == null || !isOpen || expanded) return;
+        String preset = nightPresetLabel(ctx, NightGlass.dim(ctx), NightGlass.warm(ctx));
+        if (board == null) {
+            quick.device(null, preset);
+            return;
         }
-    }
-
-    /** Modules left mid-cascade sit at rest, so a close or the next opening doesn't inherit their motion. */
-    private static void rest(ViewGroup board) {
-        for (int k = 0; k < board.getChildCount(); k++) {
-            View m = board.getChildAt(k);
-            m.animate().cancel();
-            m.setAlpha(1f);
-            m.setTranslationY(0f);
-        }
+        CharSequence input = hasInputs() ? inputName
+                : ctx.getString(inputsSig == null && !inputsAsked ? R.string.checking : R.string.horizon_no_inputs);
+        quick.device(input, preset);
     }
 
     void close(boolean animate, Runnable done) {
         isOpen = false;
+        if (quick != null) quick.unwatch();
         pendingInputs = false;
         watchNotes(false);
         watchVolume(false);
+        panel.removeCallbacks(delayedNotes);
         panel.removeCallbacks(delayedRefresh);
         panel.removeCallbacks(delayedWifi);
         panel.removeCallbacks(delayedBt);
         panel.removeCallbacks(delayedInputs);
-        inputs.removeCallbacks(inputsRetry);
-        // the sheets go with the panel, and the next opening sets the board up again. The Inputs sheet
-        // left open came back over the board next time, stale, with the focus underneath it
-        if (wifiSheet.isOpen()) wifiSheet.close();
-        if (btSheet.isOpen()) btSheet.close();
-        if (inputSheet.isOpen()) inputSheet.close();
-        if (actionsSheet.isOpen()) actionsSheet.close();
-        rest(board);
+        if (board != null) {
+            inputs.removeCallbacks(inputsRetry);
+            // the sheets go with the panel, and the next opening sets the board up again. The Inputs sheet
+            // left open came back over the board next time, stale, with the focus underneath it
+            if (wifiSheet.isOpen()) wifiSheet.close();
+            if (btSheet.isOpen()) btSheet.close();
+            if (inputSheet.isOpen()) inputSheet.close();
+            if (notesSheet.isOpen()) notesSheet.close();
+            if (actionsSheet.isOpen()) actionsSheet.close();
+        }
+        if (quick != null) quick.animate().cancel();
         // fading out, nothing in it takes the focus: the arrows on the home screen can't land on it
         panel.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-        if (animate && !Ui.calm()) {
-            // HIGH goes back into the corner it came from as it fades
-            for (View v : new View[]{header, board}) {
-                v.animate().cancel();
-                android.view.ViewPropertyAnimator out = v.animate().scaleX(0.9f).scaleY(0.9f).setStartDelay(0).setDuration(Ui.CLOSE)
-                        .setInterpolator(Ui.EASE_STANDARD);
-                if (Ui.canLayer(v)) out.withLayer();
-                out.start();
-            }
+        if (host.lean() && !expanded) {
+            panel.setVisibility(View.GONE);
+            if (done != null) done.run();
+            return;
         }
-        // LOW: the frost goes at once and only the clock and the board fade, over the home screen:
-        // fading the frost too was one more full screen blended on every frame of the close
-        if (animate && Ui.light) {
-            veil.animate().cancel();
-            veil.setAlpha(0f);
-        }
-        panel.animate().alpha(0f).setStartDelay(0).setDuration(animate ? Ui.CLOSE : 0).setInterpolator(Ui.EASE_STANDARD)
+        if (animate && expanded && !Ui.calm()) boardWay.out(null);
+        // a weak TV fades only the pane: the dimming over the whole screen goes at once
+        if (board != null && Ui.light) veil.setAlpha(0f);
+        panel.animate().alpha(0f).setStartDelay(0).setDuration(animate && !Ui.reduceMotion ? Ui.CLOSE : 0).setInterpolator(Ui.EASE_STANDARD)
                 .withEndAction(() -> {
                     if (isOpen) return;
                     panel.setVisibility(View.GONE);
                     panel.setAlpha(1f);
                     if (done != null) done.run();
                 }).start();
+    }
+
+    /** Attaches a sub-sheet to the window only when opened, keeping closed sheets out of Home's attached view tree. */
+    private void attachSheet(View sheet) {
+        if (sheet != null && sheet.getParent() == null) panel.addView(sheet, sheet.getLayoutParams());
     }
 
     /** The Wi-Fi sheet grows over the board out of its button; the board stops taking focus until it closes. */
@@ -1570,8 +1318,9 @@ final class ControlCenter {
             host.guarded(() -> launch(new android.content.Intent(android.provider.Settings.ACTION_SETTINGS), wifi));
             return;
         }
+        attachSheet(wifiSheet);
         onlySheet(wifiSheet);
-        boardAway(wifiSheet, wifi);
+        boardAway();
         wifiSheet.open();
     }
 
@@ -1588,33 +1337,22 @@ final class ControlCenter {
      * from now on (it would otherwise until it's hidden), and the sheet grows out of the control
      * that opened it, its pivot on that control's centre (the board and the sheets share one place).
      */
-    private void boardAway(View sheet, View from) {
-        rest(board);
+    private void boardAway() {
         board.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-        header.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        boardWay.jump(1f);
         board.animate().cancel();
-        board.animate().alpha(0f).scaleX(1f).scaleY(1f).translationY(0f).setStartDelay(0).setDuration(Ui.CLOSE)
+        board.animate().alpha(0f).setStartDelay(0).setDuration(Ui.CLOSE)
                 .setInterpolator(Ui.EASE_STANDARD).withEndAction(() -> {
                     if (sheetOpen()) board.setVisibility(View.INVISIBLE);
                 }).start();
-        float x = from.getWidth() / 2f, y = from.getHeight() / 2f;
-        for (View v = from; v != board && v.getParent() instanceof View; v = (View) v.getParent()) {
-            x += v.getLeft();
-            y += v.getTop();
-        }
-        sheet.setPivotX(x);
-        sheet.setPivotY(y);
     }
 
     /** The board again as the last sheet goes, fading back in while the sheet fades out. */
     private void boardBack() {
-        rest(board);
         board.animate().cancel();
-        board.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);
-        header.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        board.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         board.setVisibility(View.VISIBLE);
-        board.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f).setStartDelay(0).setDuration(Ui.CLOSE)
-                .setInterpolator(Ui.EASE_DECEL).start();
+        board.animate().alpha(1f).setStartDelay(0).setDuration(Ui.CLOSE).setInterpolator(Ui.EASE_DECEL).start();
     }
 
     /** Straight to the Wi-Fi sheet, once the board has settled. */
@@ -1634,11 +1372,16 @@ final class ControlCenter {
     }
 
     boolean isInputsOpen() {
-        return inputSheet.isOpen();
+        return inputSheet != null && inputSheet.isOpen();
     }
 
     boolean hasInputs() {
         return !sources.isEmpty();
+    }
+
+    /** Without a board nothing has been scanned here: what the last scan found elsewhere counts. */
+    private boolean offersInputs() {
+        return hasInputs() || board == null && inputsKnown;
     }
 
     private void showBt() {
@@ -1653,8 +1396,9 @@ final class ControlCenter {
             host.guarded(() -> launch(new android.content.Intent(android.provider.Settings.ACTION_SETTINGS), bt));
             return;
         }
+        attachSheet(btSheet);
         onlySheet(btSheet);
-        boardAway(btSheet, bt);
+        boardAway();
         btSheet.open();
     }
 
@@ -1667,28 +1411,70 @@ final class ControlCenter {
     }
 
     boolean back() {
-        if (actionsSheet.isOpen()) {
-            actionsSheet.back();
+        if (board != null) {
+            if (actionsSheet.isOpen()) {
+                actionsSheet.back();
+                return true;
+            }
+            if (notesSheet.isOpen()) {
+                hideNotesSheet();
+                return true;
+            }
+            if (inputSheet.isOpen()) {
+                hideInputs();
+                return true;
+            }
+            if (btSheet.isOpen()) {
+                hideBt();
+                return true;
+            }
+            if (wifiSheet.isOpen()) {
+                if (!wifiSheet.back()) hideWifi();
+                return true;
+            }
+        }
+        if (returnStop != null) {
+            showQuick(returnStop);
             return true;
         }
-        if (inputSheet.isOpen()) {
-            hideInputs();
+        if (!expanded && timerEdited) {
+            timerEdited = false;
+            refreshSleep();
             return true;
         }
-        if (btSheet.isOpen()) {
-            hideBt();
-            return true;
-        }
-        if (!wifiSheet.isOpen()) return false;
-        if (!wifiSheet.back()) hideWifi();
-        return true;
+        return false;
     }
 
-    /** Arrow keys move between modules by geometry; the volume slider keeps up/down for itself. */
     boolean handleKey(int code, View focused) {
+        return handleKey(code, focused, false);
+    }
+
+    /** Four fixed stops on Horizon, geometry only on the full board. */
+    boolean handleKey(int code, View focused, boolean repeat) {
         // inside a sheet the list scrolls and focuses itself; taking the key here sent focus to the
         // Wi-Fi button on the hidden board (requestFocus doesn't mind an invisible parent)
-        if (wifiSheet.isOpen() || btSheet.isOpen() || inputSheet.isOpen() || actionsSheet.isOpen()) return false;
+        if (sheetOpen()) return false;
+        if (!expanded && quick != null) {
+            quick.touched();
+            if (!Pad.isArrow(code)) {
+                // Keep the choice the viewer saw on key-down, even if a media callback lands before key-up.
+                if (focused == quick.timer && Pad.isConfirm(code)) timerEdited = true;
+                return false;
+            }
+            if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
+                if (timerEdited && code == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    timerEdited = false;
+                    refreshSleep();
+                }
+                quick.move(focused, code == KeyEvent.KEYCODE_DPAD_UP ? -1 : 1);
+            } else {
+                int step = code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1;
+                if (focused == quick.timer && !repeat) stepTimer(step);
+                else if (focused == quick.sound) volume.adjust(step, repeat);
+                else if (focused != quick.timer) quick.side(focused, step);
+            }
+            return true;
+        }
         int dir;
         switch (code) {
             case KeyEvent.KEYCODE_DPAD_LEFT:
@@ -1706,13 +1492,13 @@ final class ControlCenter {
             default:
                 return false;
         }
-        if (focused == volume && (dir == View.FOCUS_UP || dir == View.FOCUS_DOWN)) return false;
-        List<View> all = new ArrayList<>(focusables);
-        if (focused == null || !all.contains(focused)) {
+        // a level is changed sideways, and left with Up or Down
+        if (focused instanceof SidePane.Bar && (dir == View.FOCUS_LEFT || dir == View.FOCUS_RIGHT)) return false;
+        if (focused == null || !focusables.contains(focused)) {
             focusBoard();
             return true;
         }
-        View next = Nav.next(all, focused, dir);
+        View next = Nav.next(focusables, focused, dir);
         if (next != null) next.requestFocus();
         return true;
     }
@@ -1721,8 +1507,16 @@ final class ControlCenter {
 
     /** Each refresh's readings, so an older one arriving late doesn't paint over a newer one. */
     private int readGen;
+    private String dayProfile;
 
     /** Location (for Wi-Fi scanning) was just allowed while the Wi-Fi sheet waited on it. */
+    void wifiResult(int result, Intent data) {
+        if (!wifiSheet.isOpen()) return;
+        if (WifiApproval.saved(result, data)) host.hud(R.drawable.ic_wifi, ctx.getString(R.string.saved));
+        else if (result == Activity.RESULT_OK) wifiSheet.openWifiSettings();
+        wifiGranted();
+    }
+
     void wifiGranted() {
         if (wifiSheet.isOpen()) wifiSheet.granted();
     }
@@ -1736,6 +1530,7 @@ final class ControlCenter {
         volume.sync();
         refreshSleep();
         refreshNightGlass();
+        if (board == null) return;
         // the rest are calls into Android (the picture and sound, VPN apps, notifications and their
         // apps, Wi-Fi, Bluetooth, memory): read off the main thread, then shown. Just after a restart
         // Android answers them slowly, and on the main thread they held the remote for seconds.
@@ -1755,9 +1550,9 @@ final class ControlCenter {
             if (am != null) am.getMemoryInfo(mi);
             main.post(() -> {
                 if (gen != readGen || released) return;
-                // what the picture and the sound are doing now, under their buttons
-                caption(picture, pic);
-                caption(sound, snd);
+                // what the picture and the sound are doing now, on their rows
+                sound.value(snd == null ? "" : snd.replace("\n", ", "));
+                picture.value(pic == null ? "" : pic.replace(" · ", ", ").replace("\n", ", "));
                 showVpn(noVpnApps, vpnOn, vpnName);
                 keepFaces(faces);
                 showNotes(notes);
@@ -1791,15 +1586,14 @@ final class ControlCenter {
         boolean online = (Boolean) net[0], onWifi = (Boolean) net[1], onCell = (Boolean) net[2];
         String wifiSsid = (String) net[3];
         boolean btOn = (Boolean) net[4];
-        wifi.setOn(online);
-        String wifiText = onWifi
-                ? (wifiSsid != null && !wifiSsid.isEmpty() ? wifiSsid : ctx.getString(R.string.wi_fi))
-                : onCell ? ctx.getString(R.string.cellular)
-                : online ? ctx.getString(R.string.ethernet)
-                : ctx.getString(R.string.offline);
-        label(wifi, wifiCap, wifiText);
-        bt.setOn(btOn);
-        label(bt, btCap, (String) net[5]);
+        // a wired box or cellular tablet is online without Wi-Fi: the button says which it is
+        boolean wired = online && !onWifi && !onCell;
+        wifi.show(wired ? R.drawable.ic_wired : onCell ? R.drawable.ic_cellular : R.drawable.ic_wifi,
+                ctx.getString(wired ? R.string.ethernet : onCell ? R.string.cellular : R.string.wi_fi),
+                !online ? ctx.getString(R.string.offline) : onWifi && wifiSsid != null && !wifiSsid.isEmpty() ? wifiSsid
+                        : ctx.getString(R.string.connected), online);
+        bt.show(R.drawable.ic_bluetooth, ctx.getString(R.string.bluetooth), !btOn ? ctx.getString(R.string.off)
+                : ctx.getString(R.string.bluetooth).equals(net[5]) ? ctx.getString(R.string.on) : (String) net[5], btOn);
     }
 
     /**
@@ -1825,16 +1619,108 @@ final class ControlCenter {
             clockFmt = new SimpleDateFormat(h24 ? "H:mm" : "h:mm", loc);
             amPmStrings = new java.text.DateFormatSymbols(loc).getAmPmStrings();
         }
+        clockFmt.setTimeZone(now.getTimeZone());
         String t = clockFmt.format(now.getTime());
-        time.setText(h24 ? t : t + " " + amPmStrings[now.get(Calendar.AM_PM)]);
-        date.setText(Words.date("EEEE, d MMMM", now.getTimeInMillis()));
+        if (h24) {
+            time.setText(t);
+        } else {
+            android.text.SpannableString clock = new android.text.SpannableString(t + " " + amPmStrings[now.get(Calendar.AM_PM)]);
+            clock.setSpan(new android.text.style.RelativeSizeSpan(.54f),
+                    t.length(), clock.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            time.setText(clock);
+        }
+        fullDate = Words.date("EEEE, d MMMM", now.getTimeInMillis());
+        date.setText(Words.date("EEE d MMM", now.getTimeInMillis()));
         refreshSleep();
+        if (isOpen && !released) readHorizon();
+    }
+
+    private void readHorizon() {
+        final int generation = ++horizonRead;
+        reader.execute(() -> {
+            long now = System.currentTimeMillis();
+            long remaining = Profiles.kids(ctx) ? -1 : MediaWatch.remainingMs(ctx);
+            main.post(() -> {
+                if (generation != horizonRead || !isOpen || released || Profiles.kids(ctx) && remaining > 0) return;
+                finishAt = remaining > 0 && remaining <= 86400000L ? now + remaining : 0;
+                refreshSleep();
+            });
+        });
+    }
+
+    private void refreshTimeline(long left) {
+        if (!isOpen || expanded || quick == null) return;
+        long now = System.currentTimeMillis();
+        // A hollow marker is a proposal only. Back and moving down restore the actual deadline.
+        boolean preview = timerEdited && timerChoice > 0;
+        long sleepAt = preview ? now + SLEEP_STEPS[timerChoice] * 60000L : left > 0 ? now + left : 0;
+        quick.clock(now, finishAt, sleepAt, time.getText(), fullDate, preview);
     }
 
     private void refreshSleep() {
         long left = Power.sleepLeftMs(ctx);
+        refreshTimeline(left);
+        if (quick != null && isOpen && !expanded) {
+            if (!timerEdited) {
+                timerChoice = left > 0 ? 0 : canOfferEnd() ? -1 : 1;
+                endChanged = false;
+            }
+            showTimerChoice(left);
+        }
+        if (board == null) return;
         sleep.setOn(left > 0);
         label(sleep, sleepCap, left <= 0 ? ctx.getString(R.string.sleep_timer) : ctx.getString(Power.atEnd(ctx) ? R.string.at_the_end_value : R.string.sleep_in_value, duration((int) Math.ceil(left / 60_000.0))));
+    }
+
+    private void showTimerChoice(long left) {
+        quick.sleep(timerChoice < 0 ? ctx.getString(R.string.horizon_at_end)
+                : timerChoice == 0 ? ctx.getString(R.string.horizon_cancel, duration((int) Math.ceil(left / 60_000.0)))
+                : ctx.getString(R.string.quick_timer_start, duration(SLEEP_STEPS[timerChoice])));
+    }
+
+    private boolean canOfferEnd() {
+        long remaining = finishAt - System.currentTimeMillis();
+        return remaining >= 120_000L && remaining <= 6 * 3_600_000L && !Profiles.kids(ctx);
+    }
+
+    private void stepTimer(int step) {
+        long left = Power.sleepLeftMs(ctx);
+        int first = left > 0 ? 0 : 1;
+        boolean end = canOfferEnd();
+        int count = SLEEP_STEPS.length - first + (end ? 1 : 0);
+        int index = timerChoice < 0 ? count - 1 : timerChoice - first;
+        int next = first + Compat.mod(index + step, count);
+        timerChoice = next == SLEEP_STEPS.length ? -1 : next;
+        timerEdited = true;
+        endChanged = false;
+        showTimerChoice(left);
+        refreshTimeline(left);
+    }
+
+    private void applyTimer() {
+        timerEdited = false;
+        if (timerChoice == 0) {
+            Power.setSleep(ctx, 0);
+            host.hud(R.drawable.ic_moon, ctx.getString(R.string.sleep_timer_off));
+        } else if (!Power.canSleep(ctx)) {
+            host.hud(R.drawable.ic_info, ctx.getString(R.string.the_sleep_timer_needs_setup));
+        } else if (timerChoice < 0) {
+            // A lost or changed playback estimate must not silently arm a fixed timer.
+            if (!endChanged && canOfferEnd() && Power.setSleepAtEnd(ctx)) {
+                Power.offerWarnings(ctx);
+                host.hud(R.drawable.ic_moon, ctx.getString(R.string.tv_sleeps_when_this_ends,
+                        duration((int) Math.ceil(Power.sleepLeftMs(ctx) / 60_000.0))));
+            } else {
+                finishAt = 0;
+                host.hud(R.drawable.ic_info, ctx.getString(R.string.horizon_end_lost));
+            }
+        } else {
+            int minutes = SLEEP_STEPS[timerChoice];
+            Power.setSleep(ctx, minutes);
+            Power.offerWarnings(ctx);
+            host.hud(R.drawable.ic_moon, ctx.getString(R.string.tv_will_fade_out_and_sleep, duration(minutes)));
+        }
+        refreshSleep();
     }
 
     /** A round button's caption, which is also what TalkBack says for the button. */
@@ -1843,57 +1729,57 @@ final class ControlCenter {
         r.setContentDescription(s);
     }
 
-    private void refreshMemory() {
-        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-        ActivityManager am = Compat.svc(ctx, ActivityManager.class);
-        if (am != null) am.getMemoryInfo(mi);
-        showMemory(mi);
-    }
-
     private void showMemory(ActivityManager.MemoryInfo mi) {
-        ring.set(mi.totalMem > 0 ? mi.availMem / (float) mi.totalMem : 0f);
-        boostValue.setText(ctx.getString(R.string.mb_free, mi.availMem / (1024 * 1024)));
+        boost.value(mi.totalMem > 0 ? ctx.getString(R.string.mb_free, mi.availMem / (1024 * 1024)) : "");
     }
 
-    /** Sky and day, read off-thread: sun times, the light outside, time spent in apps. */
+    private String availableStorage() {
+        try {
+            long bytes = new android.os.StatFs(ctx.getFilesDir().getPath()).getAvailableBytes();
+            return android.text.format.Formatter.formatShortFileSize(ctx, bytes);
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    /** Local time in apps, free storage and weather, read off the UI thread. */
     private void refreshDay() {
+        final int generation = readGen;
+        final String profile = Profiles.current(ctx);
         reader.execute(() -> {
-            long now = System.currentTimeMillis();
-            Calendar c = Calendar.getInstance();
-            c.set(Calendar.HOUR_OF_DAY, 0);
-            c.set(Calendar.MINUTE, 0);
-            c.set(Calendar.SECOND, 0);
-            c.set(Calendar.MILLISECOND, 0);
             long today = Habits.todayMs(ctx);
-            final String day = today >= 0 ? compact(today) : "–";
-            int fresh = Gallery.walls(ctx).size();
-            Weather.Now wx = Prefs.on(ctx, Prefs.WEATHER) ? Weather.now(ctx) : null;
-            String outside = wx == null ? "" : (wx.city.isEmpty() ? ctx.getString(R.string.outside_weather, wx.temp, Words.inSentence(wx.condition()))
-                    : ctx.getString(R.string.outside_weather_in, wx.temp, Words.inSentence(wx.condition()), wx.city)) + " ";
-            final String line = outside + Sun.photosFollow(Sun.phase(now))
-                    + (fresh > 0 ? "\n" + ctx.getResources().getQuantityString(R.plurals.fresh_photos_on_the_wall, fresh, fresh) : "")
-                    + (today >= 0 ? "\n" + ctx.getString(R.string.duration_in_apps_today, Habits.duration(today)) : "");
+            // Usage access is optional. Keep the same footprint with a useful local reading;
+            // with neither, say so, not a bare dash
+            String storage = today < 0 ? availableStorage() : null;
+            final String day = today >= 0 ? compact(today) : storage != null ? storage : ctx.getString(R.string.off);
+            Weather.Now wx = Weather.visible(ctx);
+            final String line = wx == null ? "" : wx.city.isEmpty()
+                    ? ctx.getString(R.string.outside_weather, wx.temp, Words.inSentence(wx.condition()))
+                    : ctx.getString(R.string.outside_weather_in, wx.temp, Words.inSentence(wx.condition()), wx.city);
             preparePick();
             main.post(() -> {
-                if (released) return;
+                if (released || generation != readGen || !profile.equals(Profiles.current(ctx))
+                        || wx != null && !Prefs.on(ctx, Prefs.WEATHER)) return;
+                dayProfile = profile;
+                dayWeather = wx != null;
                 if (shownPick == null) showPick(); // first time: no need to wait for the next opening
-                todayValue.setText(day);
-                info.setText(line);
+                String used = today >= 0 ? day + " " + ctx.getString(R.string.in_apps_today)
+                        : storage != null ? ctx.getString(R.string.storage_available) + " " + day : "";
+                String foot = used.isEmpty() || line.isEmpty() ? used + line : used + "  ·  " + line;
+                info.setText(foot);
+                info.setVisibility(foot.isEmpty() ? View.GONE : View.VISIBLE);
             });
         });
     }
 
     /** Off the main thread: the next pick in the pool and its poster, ready for the next opening. */
     private void preparePick() {
-        if (preparedPick != null || nextPick != null || !Prefs.picks(ctx)) return;
+        if (nextPick != null || !Prefs.picks(ctx)) return;
         List<Picks.Pick> all = Picks.load(ctx);
         if (all.isEmpty()) return;
         android.content.SharedPreferences prefs = ctx.getSharedPreferences("aura", Context.MODE_PRIVATE);
         int at = prefs.getInt("pick_at", 0);
-        Picks.Pick p = all.get(Compat.mod(at, all.size()));
-        // twice the 64 x 92 dp it's shown at, never the 680 px poster itself (2.6 MB held from home
-        // onwards, before the board was ever opened)
-        preparedPick = new PreparedPick(p, Picks.poster(p, Ui.dp(POSTER_W * 2), Ui.dp(POSTER_H * 2)));
+        nextPick = all.get(Compat.mod(at, all.size()));
         prefs.edit().putInt("pick_at", at + 1).apply();
     }
 
@@ -1903,21 +1789,12 @@ final class ControlCenter {
             pick.setVisibility(View.GONE);
             return;
         }
-        PreparedPick ready = preparedPick;
-        Picks.Pick p = ready != null ? ready.pick : nextPick;
-        Bitmap poster = ready != null ? ready.poster : null;
+        Picks.Pick p = nextPick;
         if (p == null) return;
-        preparedPick = null;
         nextPick = null;
         shownPick = p;
-        pickPoster.setImageBitmap(poster);
-        pickName.setText(p.name);
-        pickLine.setText(p.line);
-        pickKicker.setText(ctx.getString(R.string.tonights_pick_caps) + "  ·  " + p.src.toUpperCase(Locale.ROOT));
-        pickAbout.setText(p.about);
-        pickAbout.setVisibility(p.about.isEmpty() ? View.GONE : View.VISIBLE);
-        // a song on takes its place, and the tvOS style has no room for it
-        pick.setVisibility(top || nowCard.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+        pick.value(p.name);
+        pick.setVisibility(top ? View.GONE : View.VISIBLE);
     }
 
     /** Its trailer on YouTube, or the TV's own search when YouTube isn't installed. */
@@ -1928,11 +1805,9 @@ final class ControlCenter {
 
     /** The pool was made again for a new taste (or switched off): the next opening shows a pick from it. */
     void picksChanged() {
-        preparedPick = null;
         nextPick = null;
         shownPick = null;
-        pickPoster.setImageDrawable(null);
-        pick.setVisibility(View.GONE);
+        if (board != null) pick.setVisibility(View.GONE);
     }
 
     private static String compact(long ms) {
@@ -1956,7 +1831,7 @@ final class ControlCenter {
                 // the TV's input service not answering: Control Center opens without the input buttons
                 // (a stick without one, like a Fire TV Stick, simply has none: nothing to report)
                 if (!Compat.noTvInputs(ctx)) Trouble.caught("Control Center inputs", e);
-                // never read once: the slot is given to Night Glass rather than left empty
+                // never read once: no inputs to offer, rather than a place kept empty
                 main.post(() -> {
                     if (gen != inputsGen || released || inputsSig != null) return;
                     applyInputs(null);
@@ -2092,17 +1967,20 @@ final class ControlCenter {
      * focused one first sent focus somewhere else on the board.
      */
     private void showInputsTile(boolean show) {
-        Pad in = show ? inputs : nightTile, out = show ? nightTile : inputs;
-        in.setVisibility(View.VISIBLE);
-        if (out.hasFocus()) in.requestFocus();
-        out.setVisibility(View.GONE);
+        inputsAsked = true;
+        if (!show && inputs.hasFocus()) screenOff.requestFocus();
+        inputs.setVisibility(View.VISIBLE);
+        // its whole cell goes, and the others share the row
+        ((View) inputs.getParent()).setVisibility(show ? View.VISIBLE : View.GONE);
     }
 
     @SuppressWarnings("unchecked")
     private void applyInputs(Object[] found) {
         if (found == null) {
-            inputsSig = "";
-            showInputsTile(false);
+            // An unavailable service isn't a report of zero inputs. Keep the last good tile
+            // (and the return focus of its open sheet) until a successful scan replaces it.
+            if (inputsSig == null) showInputsTile(false);
+            refreshDevice();
             return;
         }
         List<InputSheet.Source> list = (List<InputSheet.Source>) found[1];
@@ -2118,26 +1996,28 @@ final class ControlCenter {
         sources.clear();
         sources.addAll(list);
         showInputsTile(!sources.isEmpty());
+        inputsKnown = !sources.isEmpty();
         InputSheet.Source lead = (InputSheet.Source) found[2];
-        if (lead == null) return;
-        inIcon.setImageResource(lead.glyph());
-        inName.setText(lead.name);
-        inState.setText(lead.state);
-        boolean[] lit = new boolean[sources.size()];
-        for (int i = 0; i < lit.length; i++) lit[i] = sources.get(i).live;
-        inDots.set(lit);
-        // TalkBack: the count the dots stand for
+        if (lead == null) {
+            refreshDevice();
+            return;
+        }
+        inputName = lead.name;
+        inputs.setGlyph(lead.glyph());
+        refreshDevice();
         inputs.setContentDescription(ctx.getString(R.string.inputs_title) + ", " + lead.name + ", " + lead.state + ", "
                 + ctx.getResources().getQuantityString(R.plurals.n_sources, sources.size(), sources.size()));
         if (pendingInputs && isOpen && !sources.isEmpty()) {
             pendingInputs = false;
             panel.removeCallbacks(delayedInputs);
-            panel.postDelayed(delayedInputs, Ui.calm() ? Ui.LOW_CC_OPEN : Ui.CC_OPEN);
+            panel.post(delayedInputs);
         }
     }
 
     private int inputRetries, inputsGen;
     private String inputsSig;
+    /** The inputs have been asked for at least once, whatever the answer. */
+    private boolean inputsAsked;
 
     private static int order(TvInputInfo info) {
         return info.getType() == TvInputInfo.TYPE_HDMI ? 0 : info.getType() == TvInputInfo.TYPE_TUNER ? 1 : 2;
@@ -2194,16 +2074,21 @@ final class ControlCenter {
 
     void showInputs() {
         if (!isOpen || sources.isEmpty()) return;
+        attachSheet(inputSheet);
         onlySheet(inputSheet);
-        boardAway(inputSheet, inputs);
+        boardAway();
         inputSheet.open(sources);
     }
 
     private void hideInputs() {
         inputSheet.close();
         if (sheetOpen()) return;
+        if (directInput && quick != null && returnStop == quick.device) {
+            showQuick(quick.device);
+            return;
+        }
         boardBack();
-        inputs.requestFocus();
+        if (!inputs.isShown() || !inputs.requestFocus()) focusBoard();
     }
 
     /** Opens the Quick Actions sheet directly (from HomeActivity, Spotlight, or shortcuts). */
@@ -2213,8 +2098,9 @@ final class ControlCenter {
 
     private void showQuickActions() {
         if (!isOpen) return;
+        attachSheet(actionsSheet);
         onlySheet(actionsSheet);
-        boardAway(actionsSheet, actionsBtn);
+        boardAway();
         actionsSheet.open();
     }
 
@@ -2228,23 +2114,32 @@ final class ControlCenter {
 
     /** The preset name for a dim and warmth; Quick Actions shows the same words, so both ask here. */
     static String nightPresetLabel(Context c, int dim, int warm) {
-        if (dim <= 0 && warm <= 0) return c.getString(R.string.night_glass_off);
-        if (dim <= 30 && warm <= 60) return c.getString(R.string.night_glass_evening);
-        if (dim <= 55 && warm <= 85) return c.getString(R.string.night_glass_cinema);
-        return c.getString(R.string.night_glass_late);
+        switch (nightPresetIndex(dim, warm)) {
+            case 0: return c.getString(R.string.night_glass_off);
+            case 1: return c.getString(R.string.night_glass_evening);
+            case 2: return c.getString(R.string.night_glass_cinema);
+            default: return c.getString(R.string.night_glass_late);
+        }
+    }
+
+    private static int nightPresetIndex(int dim, int warm) {
+        if (dim <= 0 && warm <= 0) return 0;
+        if (dim <= 30 && warm <= 60) return 1;
+        return dim <= 55 && warm <= 85 ? 2 : 3;
     }
 
     /** Off, Evening, Cinema, Late, then off again; saves the next step and answers with the HUD line for it. */
     static String nextNightPreset(Context c) {
         int d = NightGlass.dim(c), w = NightGlass.warm(c);
         int nextD, nextW;
-        if (d <= 0 && w <= 0) {
+        int current = nightPresetIndex(d, w);
+        if (current == 0) {
             nextD = 25;
             nextW = 50;
-        } else if (d < 40) {
+        } else if (current == 1) {
             nextD = 45;
             nextW = 75;
-        } else if (d < 60) {
+        } else if (current == 2) {
             nextD = 65;
             nextW = 95;
         } else {
@@ -2259,20 +2154,28 @@ final class ControlCenter {
     }
 
     private void refreshNightGlass() {
+        refreshDevice();
+        if (board == null) return;
         int d = NightGlass.dim(ctx), w = NightGlass.warm(ctx);
-        boolean active = d > 0 || w > 0;
-        String preset = nightPresetLabel(ctx, d, w);
-        nightState.setText(preset);
-        if (active) {
-            nightSub.setText(ctx.getString(R.string.night_glass_value, d, NightGlass.kelvinFor(w)));
-            nightSub.setVisibility(View.VISIBLE);
-        } else {
-            nightSub.setText("");
-            nightSub.setVisibility(View.GONE);
-        }
-        nightDotBg.setColor(Ui.mix(active ? ORANGE : 0x4DFFFFFF, Pad.DARK, nightTile.highlight));
-        nightTile.setContentDescription(ctx.getString(R.string.night_glass) + ", " + preset);
+        String preset = nightPresetLabel(ctx, d, w), name = ctx.getString(R.string.night_glass);
+        night.show(R.drawable.ic_moon, d > 0 || w > 0 ? name + "  ·  " + preset : name);
+        // warmth alone still shows as on, at its first step
+        night.level(d > 0 ? d / (float) NightGlass.MAX_DIM : w > 0 ? .08f : 0f);
+        night.setContentDescription(name + ", " + preset);
         refreshActionsBtn();
+    }
+
+    private void stepNight(int by) {
+        setNight(NightGlass.dim(ctx) + by * 10);
+    }
+
+    /** Dimmer and warmer together, as Quick actions has it: the first step warms, the last one lets it all go. */
+    private void setNight(int dim) {
+        int was = NightGlass.dim(ctx), warm = NightGlass.warm(ctx), next = NightGlass.clampDim(dim);
+        int nextWarm = next == 0 ? 0 : warm == 0 ? 50 : warm;
+        if (next == was && nextWarm == warm) return;
+        NightGlass.set(ctx, next, nextWarm);
+        refreshNightGlass();
     }
 
     private void cycleNightGlass() {
@@ -2301,24 +2204,9 @@ final class ControlCenter {
 
     private void refreshActionsBtn() {
         boolean game = QuickActions.gameModeOn(ctx);
-        boolean night = NightGlass.active(ctx);
-        actionsDot.setVisibility(game || night ? View.VISIBLE : View.GONE);
-        actionsDotRestColor = game ? GREEN : ORANGE;
-        actionsDotBg.setColor(Ui.mix(actionsDotRestColor, Pad.DARK, actionsBtn.highlight));
+        actionsBtn.value(game ? ctx.getString(R.string.game_mode) : "");
         String base = ctx.getString(R.string.quick_actions);
-        if (game && night) {
-            actionsLabel.setText(base + "  ·  " + ctx.getString(R.string.game_mode) + "  ·  " + ctx.getString(R.string.night_glass));
-            actionsBtn.setContentDescription(base + ", " + ctx.getString(R.string.game_mode_on) + ", " + ctx.getString(R.string.night_glass));
-        } else if (game) {
-            actionsLabel.setText(base + "  ·  " + ctx.getString(R.string.game_mode));
-            actionsBtn.setContentDescription(base + ", " + ctx.getString(R.string.game_mode_on));
-        } else if (night) {
-            actionsLabel.setText(base + "  ·  " + ctx.getString(R.string.night_glass));
-            actionsBtn.setContentDescription(base + ", " + ctx.getString(R.string.night_glass));
-        } else {
-            actionsLabel.setText(base);
-            actionsBtn.setContentDescription(base);
-        }
+        actionsBtn.setContentDescription(game ? base + ", " + ctx.getString(R.string.game_mode_on) : base);
     }
 
     private void openInputById(String inputId) {
@@ -2337,7 +2225,7 @@ final class ControlCenter {
     }
 
     private boolean sheetOpen() {
-        return wifiSheet.isOpen() || btSheet.isOpen() || inputSheet.isOpen() || actionsSheet.isOpen();
+        return board != null && (wifiSheet.isOpen() || btSheet.isOpen() || inputSheet.isOpen() || notesSheet.isOpen() || actionsSheet.isOpen());
     }
 
     /**
@@ -2346,6 +2234,7 @@ final class ControlCenter {
      * Back bring the board up under the other, with the focus on it.
      */
     private void onlySheet(View keep) {
+        if (keep != null && !expanded) showBoard(null);
         pendingInputs = false;
         panel.removeCallbacks(delayedWifi);
         panel.removeCallbacks(delayedBt);
@@ -2353,6 +2242,7 @@ final class ControlCenter {
         if (keep != wifiSheet && wifiSheet.isOpen()) wifiSheet.close();
         if (keep != btSheet && btSheet.isOpen()) btSheet.close();
         if (keep != inputSheet && inputSheet.isOpen()) inputSheet.close();
+        if (keep != notesSheet && notesSheet.isOpen()) notesSheet.close();
         if (keep != actionsSheet && actionsSheet.isOpen()) actionsSheet.close();
     }
 
@@ -2364,8 +2254,12 @@ final class ControlCenter {
     private void focusBoard() {
         if (actionsSheet.isOpen()) actionsSheet.requestFocus();
         else if (inputSheet.isOpen()) inputSheet.requestFocus();
+        else if (notesSheet.isOpen()) notesSheet.requestFocus();
         else if (btSheet.isOpen()) btSheet.requestFocus();
         else if (wifiSheet.isOpen()) wifiSheet.requestFocus();
+        else if (!expanded && quick != null) {
+            if (!quick.hasFocus()) quick.first().requestFocus();
+        }
         else wifi.requestFocus();
     }
 
@@ -2390,6 +2284,7 @@ final class ControlCenter {
         }
         // first, when something with an end is playing: sleep when it ends
         if (left <= 0 && Power.setSleepAtEnd(ctx)) {
+            Power.offerWarnings(ctx);
             refreshSleep();
             host.hud(R.drawable.ic_moon, ctx.getString(R.string.tv_sleeps_when_this_ends, duration((int) Math.ceil(Power.sleepLeftMs(ctx) / 60_000.0))));
             return;
@@ -2405,6 +2300,7 @@ final class ControlCenter {
         }
         if (cur >= SLEEP_STEPS[SLEEP_STEPS.length - 1]) next = 0;
         Power.setSleep(ctx, next);
+        if (next > 0 && left <= 0) Power.offerWarnings(ctx);
         refreshSleep();
         host.hud(R.drawable.ic_moon, next == 0 ? ctx.getString(R.string.sleep_timer_off) : ctx.getString(R.string.tv_will_fade_out_and_sleep, duration(next)));
     }
@@ -2418,10 +2314,10 @@ final class ControlCenter {
     /** Round toggle: tinted when on, translucent when off; focus lifts it and draws a bright rim. */
     static final class Round extends View {
         Runnable onClick, onLongClick;
-        private final Drawable glyph;
+        private Drawable glyph;
+        private int iconId;
         private final int activeColor;
-        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), rim = new Paint(Paint.ANTI_ALIAS_FLAG),
-                focusRim = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), focusRim = new Paint(Paint.ANTI_ALIAS_FLAG);
         private boolean on, pressed, longFired;
         private float focus;
         private int lastTint = Integer.MIN_VALUE;
@@ -2441,18 +2337,27 @@ final class ControlCenter {
         Round(Context c, int iconRes, int activeColor) {
             super(c);
             this.activeColor = activeColor;
-            glyph = c.getDrawable(iconRes).mutate();
+            setGlyph(iconRes);
             setFocusable(true);
             setClickable(true);
-            rim.setStyle(Paint.Style.STROKE);
-            rim.setStrokeWidth(Ui.hair());
-            rim.setColor(0xFFFFFFFF);
             focusRim.setStyle(Paint.Style.STROKE);
             focusRim.setColor(0xFFFFFFFF);
         }
 
-        /** A toggle that's off: darker than the glass around it, so the lit ones stand out. */
-        private static final int OFF = 0x38000000;
+        /** A round button at rest: the pane's own light tile. */
+        private static final int OFF = SidePane.TILE;
+
+        private static void drawKey(Canvas canvas, float x, float y, float r, Paint p) {
+            canvas.drawCircle(x, y, r * .92f, p);
+        }
+
+        void setGlyph(int res) {
+            if (iconId == res) return;
+            glyph = getContext().getDrawable(res).mutate();
+            iconId = res;
+            lastTint = Integer.MIN_VALUE;
+            invalidate();
+        }
 
         void setOn(boolean v) {
             on = v;
@@ -2465,26 +2370,22 @@ final class ControlCenter {
             // on: a soft halo of its colour behind it (HIGH); off: smoked glass with a hairline
             if (on && !Ui.light && focus < 1f) {
                 fill.setColor(Ui.withAlpha(activeColor, Math.round(70 * (1f - focus))));
-                c.drawCircle(cx, cy, r + Ui.dpf(3), fill);
+                drawKey(c, cx, cy, r + Ui.dpf(3), fill);
             }
             // focused, it lights white as every other control does; its glyph keeps its colour when on
             fill.setColor(Ui.mix(on ? activeColor : OFF, 0xF2FFFFFF, focus));
-            c.drawCircle(cx, cy, r, fill);
-            if (!on && focus < 1f) {
-                rim.setAlpha(Math.round(46 * (1f - focus)));
-                c.drawCircle(cx, cy, r - rim.getStrokeWidth() / 2f, rim);
-            }
+            drawKey(c, cx, cy, r, fill);
             if (focus > 0f) {
                 focusRim.setStrokeWidth(Ui.dpf(Ui.highContrast ? 2f : 1.5f));
                 focusRim.setAlpha(Math.round(230 * focus));
-                c.drawCircle(cx, cy, r + Ui.dpf(2f), focusRim);
+                drawKey(c, cx, cy, r + Ui.dpf(2f), focusRim);
             }
             int tint = Ui.mix(0xFFFFFFFF, on ? activeColor : Pad.DARK, focus);
             if (tint != lastTint) {
                 lastTint = tint;
                 glyph.setTint(tint);
             }
-            int s = Math.round(r * 0.9f);
+            int s = Math.round(r * 0.8f);
             glyph.setBounds(Math.round(cx - s / 2f), Math.round(cy - s / 2f), Math.round(cx + s / 2f), Math.round(cy + s / 2f));
             glyph.draw(c);
         }
@@ -2581,68 +2482,14 @@ final class ControlCenter {
         }
     }
 
-    /** Tall volume slider: fills from the bottom; up/down change the volume, OK mutes. */
-    final class Slider extends View {
-        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG), rim = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG), hair = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint chevPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path clip = new Path(), chev = new Path();
-        private final RectF box = new RectF();
-        private final Drawable on, off;
-        private float shown = -1f, focus;
+    /** The meter sits between the readout and the speaker. Up/down change volume, OK mutes. */
+    final class Slider extends SidePane.Bar {
         private int value;
-        private String valueLabel = "–";
-        private boolean muted, pressedDown, dragging;
-        private float touchDownY;
+        private boolean muted;
         private int lastTouchVol = -1;
-        private ValueAnimator anim;
-        /** Where {@link #anim} is headed. */
-        private float animTo;
-        private final Pad.Lift lift = new Pad.Lift(this, new Pad.Lift.Host() {
-            @Override
-            public float lifted() {
-                return Ui.FOCUS_SCALE_CONTROL;
-            }
-
-            @Override
-            public void fill(float f) {
-                focus = f;
-                invalidate();
-            }
-        });
 
         Slider(Context c) {
-            super(c);
-            setFocusable(true);
-            setClickable(true);
-            on = c.getDrawable(R.drawable.ic_volume).mutate();
-            off = c.getDrawable(R.drawable.ic_volume_off).mutate();
-            rim.setStyle(Paint.Style.STROKE);
-            rim.setStrokeWidth(Ui.dpf(2f));
-            rim.setColor(0xFFFFFFFF);
-            hair.setStyle(Paint.Style.STROKE);
-            hair.setStrokeWidth(Ui.hair());
-            hair.setColor(0xFFFFFFFF);
-            chevPaint.setStyle(Paint.Style.STROKE);
-            chevPaint.setStrokeCap(Paint.Cap.ROUND);
-            chevPaint.setStrokeJoin(Paint.Join.ROUND);
-            chevPaint.setStrokeWidth(Ui.dpf(1.5f));
-            text.setTypeface(Ui.bold);
-            text.setTextSize(12 * Ui.scaled);
-            text.setTextAlign(Paint.Align.CENTER);
-        }
-
-        /** Its entrance fade applies straight to its draws: no offscreen layer. */
-        @Override
-        public boolean hasOverlappingRendering() {
-            return false;
-        }
-
-        private void setValue(int v, boolean m) {
-            value = v;
-            muted = m;
-            valueLabel = muted ? "–" : String.valueOf(value);
-            setContentDescription(ctx.getString(R.string.volume) + " " + (muted ? 0 : value));
+            super(c, 0xFFF4F4F5);
         }
 
         private boolean fixedVolume() {
@@ -2686,278 +2533,62 @@ final class ControlCenter {
             } catch (RuntimeException e) {
                 return;
             }
-            boolean labelChanged = (cur != value) || (isMuted != muted);
-            setValue(cur, isMuted);
+            value = cur;
+            muted = isMuted;
             float level = muted ? 0f : value / (float) max;
-            if (shown < 0f) {
-                shown = level;
-                invalidate();
+            setContentDescription(ctx.getString(R.string.volume) + " " + (muted ? 0 : value));
+            show(muted || value == 0 ? R.drawable.ic_volume_off : R.drawable.ic_volume,
+                    muted ? ctx.getString(R.string.focus_muted) : String.valueOf(value));
+            if (quick != null) quick.volume(isMuted ? ctx.getString(R.string.focus_muted) : getContentDescription(), level, isMuted);
+            level(level);
+        }
+
+        void adjust(int step, boolean repeat) {
+            if (audio == null) return;
+            if (fixedVolume()) {
+                if (!repeat) host.hud(R.drawable.ic_volume_off, ctx.getString(R.string.volume_fixed_hint));
                 return;
             }
-            // the level it shows or is on its way to (each opening and its refresh ask again): left be
-            boolean moving = anim != null && anim.isRunning();
-            if (Math.abs((moving ? animTo : shown) - level) < 0.002f) {
-                // Mute toggled at volume 0 keeps level == 0f, but icon ("on"/"off") and label ("0"/"–") still changed.
-                if (labelChanged) invalidate();
-                return;
+            try {
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                        step > 0 ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER, 0);
+            } catch (RuntimeException ex) {
+                if (!repeat) host.hud(R.drawable.ic_volume_off, ctx.getString(R.string.volume_fixed_hint));
+                Trouble.caught("volume", ex);
             }
-            if (anim != null) anim.cancel();
-            animTo = level;
-            anim = ValueAnimator.ofFloat(shown, level);
-            anim.setDuration(Ui.calm() ? Ui.CTRL_SCALE_IN : 200);
-            anim.setInterpolator(Ui.DECEL);
-            anim.addUpdateListener(a -> {
-                shown = (float) a.getAnimatedValue();
-                invalidate();
-            });
-            anim.start();
+            sync();
         }
 
         @Override
-        protected void onSizeChanged(int w, int h, int ow, int oh) {
-            clip.reset();
-            box.set(0, 0, w, h);
-            clip.addRoundRect(box, Ui.dpf(26), Ui.dpf(26), Path.Direction.CW);
+        void step(int by, boolean repeat) {
+            adjust(by, repeat);
         }
 
         @Override
-        protected void onDraw(Canvas c) {
-            int w = getWidth(), h = getHeight();
-            float fillTop = h * (1f - Math.max(0f, shown));
-            int bgFocus = overlay ? 0xF22C2C2E : 0x33FFFFFF;
-            if (Ui.light) {
-                float r = Ui.dpf(26);
-                p.setColor(Ui.mix(moduleColor, bgFocus, focus));
-                c.drawRoundRect(0, 0, w, h, r, r, p);
-                if (fillTop < h) {
-                    c.save();
-                    c.clipRect(0, fillTop, w, h);
-                    p.setColor(0xF2FFFFFF);
-                    c.drawRoundRect(0, 0, w, h, r, r, p);
-                    c.restore();
-                }
-            } else {
-                c.save();
-                c.clipPath(clip);
-                p.setColor(Ui.mix(moduleColor, bgFocus, focus));
-                c.drawRect(0, 0, w, h, p);
-                p.setColor(0xF2FFFFFF);
-                c.drawRect(0, fillTop, w, h, p);
-                c.restore();
-            }
-            Drawable d = muted || value == 0 ? off : on;
-            int s = Ui.dp(24), cx = w / 2, iy = h - Ui.dp(22) - s / 2;
-            d.setTint(fillTop < iy ? Pad.DARK : 0xFFFFFFFF);
-            d.setBounds(cx - s / 2, iy, cx + s / 2, iy + s);
-            d.draw(c);
-            float ty = Ui.dpf(26);
-            text.setColor(fillTop < ty - Ui.dpf(10) ? Pad.DARK : 0xCCFFFFFF);
-            c.drawText(valueLabel, cx, ty, text);
-            if (focus > 0.01f) {
-                float cw = Ui.dpf(4.5f), ch = Ui.dpf(2.6f);
-                float topY = Ui.dpf(38), botY = iy - Ui.dpf(10);
-                int alpha = Math.round(255 * 0.38f * focus);
-                chevPaint.setColor(Ui.withAlpha(fillTop < topY ? Pad.DARK : 0xFFFFFFFF, alpha));
-                chev.reset();
-                chev.moveTo(cx - cw, topY + ch);
-                chev.lineTo(cx, topY - ch);
-                chev.lineTo(cx + cw, topY + ch);
-                c.drawPath(chev, chevPaint);
-                chevPaint.setColor(Ui.withAlpha(fillTop < botY ? Pad.DARK : 0xFFFFFFFF, alpha));
-                chev.reset();
-                chev.moveTo(cx - cw, botY - ch);
-                chev.lineTo(cx, botY + ch);
-                chev.lineTo(cx + cw, botY - ch);
-                c.drawPath(chev, chevPaint);
-            }
-            // at rest, the same quiet hairline the tiles beside it have
-            if (focus < 1f) {
-                float i = hair.getStrokeWidth() / 2f;
-                hair.setAlpha(Math.round(40 * (1f - focus)));
-                c.drawRoundRect(i, i, w - i, h - i, Ui.dpf(26), Ui.dpf(26), hair);
-            }
-            if (focus > 0f) {
-                rim.setAlpha(Math.round(230 * focus));
-                float o = Ui.dpf(3.5f);
-                c.drawRoundRect(-o, -o, w + o, h + o, Ui.dpf(26) + o, Ui.dpf(26) + o, rim);
-            }
-        }
-
-        @Override
-        public boolean performClick() {
-            super.performClick();
+        void press() {
             toggleMute();
-            return true;
         }
 
         @Override
-        public boolean onTouchEvent(MotionEvent e) {
-            if (!isEnabled()) return super.onTouchEvent(e);
-            int action = e.getActionMasked();
-            if (action == MotionEvent.ACTION_DOWN) {
-                touchDownY = e.getY();
-                dragging = false;
-                lastTouchVol = -1;
-                lift.press(true);
-                return true;
-            }
-            if (action == MotionEvent.ACTION_MOVE) {
-                if (!dragging && Math.abs(e.getY() - touchDownY) > Ui.dpf(8)) dragging = true;
-                if (dragging && audio != null) {
-                    if (fixedVolume()) {
-                        if (lastTouchVol == -1) {
-                            lastTouchVol = -2;
-                            host.hud(R.drawable.ic_volume_off, ctx.getString(R.string.volume_fixed_hint));
-                        }
-                        return true;
-                    }
-                    try {
-                        float frac = Ui.clamp(1f - e.getY() / Math.max(1f, getHeight()), 0f, 1f);
-                        int max = Math.max(1, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
-                        int target = Math.round(frac * max);
-                        if (target != lastTouchVol) {
-                            lastTouchVol = target;
-                            audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
-                            sync();
-                        }
-                    } catch (RuntimeException ex) {
-                        if (lastTouchVol != -2) {
-                            lastTouchVol = -2;
-                            host.hud(R.drawable.ic_volume_off, ctx.getString(R.string.volume_fixed_hint));
-                        }
-                    }
-                }
-                return true;
-            }
-            if (action == MotionEvent.ACTION_UP) {
-                lift.press(false);
-                if (!dragging) performClick();
-                dragging = false;
-                return true;
-            }
-            if (action == MotionEvent.ACTION_CANCEL) {
-                lift.press(false);
-                dragging = false;
-                return true;
-            }
-            return super.onTouchEvent(e);
-        }
-
-        @Override
-        protected void onFocusChanged(boolean gained, int direction, Rect previous) {
-            super.onFocusChanged(gained, direction, previous);
-            if (!gained) pressedDown = false;
-            lift.focus(gained);
-        }
-
-        @Override
-        protected void onDetachedFromWindow() {
-            pressedDown = false;
-            dragging = false;
-            if (anim != null) anim.cancel();
-            lift.stop();
-            super.onDetachedFromWindow();
-        }
-
-        @Override
-        public boolean onKeyDown(int code, KeyEvent e) {
-            if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
-                if (audio == null) return true;
-                // a held key repeats many times a second: the hint is said once a press, not re-flashed each repeat
-                if (fixedVolume()) {
-                    if (e.getRepeatCount() == 0) host.hud(R.drawable.ic_volume_off, ctx.getString(R.string.volume_fixed_hint));
-                    return true;
-                }
-                try {
-                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,
-                            code == KeyEvent.KEYCODE_DPAD_UP ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER, 0);
-                } catch (RuntimeException ex) {
-                    // volume kept by the TV or a soundbar over HDMI: nothing to change from here
-                    if (e.getRepeatCount() == 0) host.hud(R.drawable.ic_volume_off, ctx.getString(R.string.volume_fixed_hint));
-                    Trouble.caught("volume", ex);
-                }
+        void drag(float level) {
+            if (audio == null || lastTouchVol == -2) return;
+            try {
+                if (fixedVolume()) throw new IllegalStateException();
+                int target = Math.round(level * Math.max(1, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)));
+                if (target == lastTouchVol) return;
+                lastTouchVol = target;
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
                 sync();
-                return true;
+            } catch (RuntimeException ex) {
+                lastTouchVol = -2;
+                host.hud(R.drawable.ic_volume_off, ctx.getString(R.string.volume_fixed_hint));
             }
-            if (Pad.isConfirm(code)) {
-                if (e.getRepeatCount() == 0) {
-                    pressedDown = true;
-                    lift.press(true);
-                }
-                return true;
-            }
-            return super.onKeyDown(code, e);
         }
 
         @Override
-        public boolean onKeyUp(int code, KeyEvent e) {
-            if (Pad.isConfirm(code)) {
-                boolean click = pressedDown && !e.isCanceled();
-                if (pressedDown) lift.press(false);
-                pressedDown = false;
-                if (click) toggleMute();
-                return true;
-            }
-            return super.onKeyUp(code, e);
+        void dragEnd() {
+            lastTouchVol = -1;
         }
     }
 
-    /** Memory ring: how much is free, drawn in the module's current content colour. */
-    static final class Ring extends View {
-        private final Pad host;
-        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF box = new RectF();
-        private float free;
-
-        Ring(Context c, Pad host) {
-            super(c);
-            this.host = host;
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(Ui.dpf(3.5f));
-            p.setStrokeCap(Paint.Cap.ROUND);
-        }
-
-        void set(float f) {
-            free = f;
-            invalidate();
-        }
-
-        @Override
-        protected void onDraw(Canvas c) {
-            float s = p.getStrokeWidth() / 2f;
-            box.set(s, s, getWidth() - s, getHeight() - s);
-            p.setColor(host.content(0.22f));
-            c.drawArc(box, 0, 360, false, p);
-            p.setColor(host.highlight > 0.5f ? host.content(1f) : GREEN);
-            c.drawArc(box, -90, 360 * Math.max(0.02f, free), false, p);
-        }
-    }
-
-    /** One dot a source, 4 dp apart, from the left: the live ones green (dark on a lit tile), the rest quiet. */
-    static final class Dots extends View {
-        private final Pad host;
-        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private boolean[] lit = new boolean[0];
-
-        Dots(Context c, Pad host) {
-            super(c);
-            this.host = host;
-        }
-
-        void set(boolean[] lit) {
-            this.lit = lit;
-            invalidate();
-        }
-
-        @Override
-        protected void onDraw(Canvas c) {
-            float r = Ui.dpf(2.25f), step = Ui.dpf(8.5f), cy = getHeight() / 2f;
-            // never past the tile: with more sources than fit, the dots shrink their stride
-            if (lit.length > 1) step = Math.min(step, (getWidth() - 2 * r) / (lit.length - 1));
-            for (int i = 0; i < lit.length; i++) {
-                p.setColor(lit[i] ? (host.highlight > 0.5f ? host.content(1f) : GREEN) : host.content(0.3f));
-                c.drawCircle(r + i * step, cy, r, p);
-            }
-        }
-    }
 }

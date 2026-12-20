@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recents_clear_all">Alle entfernen</string>
+    <string name="recents_browse">"◀ ▶ Blättern  ·  OK Öffnen"</string>
+    <string name="recents_close">"▲ App schließen  ·  ▼ Alle entfernen"</string>
+    <string name="recents_remove">"▲ Aus „Letzte Apps“ entfernen  ·  ▼ Alle entfernen"</string>
+    <string name="recents_clear_hint">"▲ Zurück zu den Apps  ·  OK Alle entfernen"</string>
+</resources>

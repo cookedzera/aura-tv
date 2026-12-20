@@ -1,9 +1,12 @@
 package app.aura.home;
 
+import android.app.AlarmManager;
+import android.app.PendingIntent;
 import android.app.job.JobInfo;
 import android.app.job.JobParameters;
 import android.app.job.JobScheduler;
 import android.app.job.JobService;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.os.Handler;
 import android.os.Looper;
@@ -12,13 +15,14 @@ import java.io.File;
 
 /**
  * Runs the background imports off the main thread whenever the system grants the job: a few new
- * photographs for the wall, then (weekly) the pool of Tonight's picks. On Android 11+ it also looks
- * at the Home button service every quarter of an hour (see {@link #healing}).
+ * photographs for the wall, then (weekly) the pool of Tonight's picks. On Android 11+ the Home
+ * button service is looked at from here too (see {@link #healing}).
  */
 public class DailyJob extends JobService {
     /** The space station flyovers' download job, from before the screensaver kept only photographs and quotes. */
-    private static final int OLD_FLYOVER_JOB = 43;
+    static final int OLD_FLYOVER_JOB = 43;
     static final int HEAL_JOB = 44;
+    private static final long LOOK_MS = 15 * 60_000L, BACKUP_MS = 6 * 3_600_000L;
     private static final java.util.concurrent.atomic.AtomicBoolean busy = new java.util.concurrent.atomic.AtomicBoolean();
     private final Handler main = new Handler(Looper.getMainLooper());
     private Thread worker;
@@ -52,14 +56,9 @@ public class DailyJob extends JobService {
             jobFinished(params, true);
             return true;
         }
-        // on a small TV (light mode) the downloads and photo resizing wait while something is
-        // playing: the two cores and the little memory are the video's; Android tries again later
-        if (Perf.light(c)) {
-            MediaWatch.Playing p = MediaWatch.now(c);
-            if (p != null && p.playing) {
-                jobFinished(params, true);
-                return true;
-            }
+        if (small(c) && waits(MediaWatch.now(c))) {
+            jobFinished(params, true);
+            return true;
         }
         if (!busy.compareAndSet(false, true)) return false;
         workerJobId = params.getJobId();
@@ -72,10 +71,6 @@ public class DailyJob extends JobService {
                 complete = true;
                 // each step on its own: one that fails (offline, a source that changed its answers)
                 // no longer skips the ones after it, and Android always hears the job is done
-                step("retire", () -> {
-                    retireScenes();
-                    return true;
-                });
                 // one small request, first: the photo import below spaces its requests and takes minutes
                 step("update-check", () -> {
                     Updater.notice(c);
@@ -115,6 +110,26 @@ public class DailyJob extends JobService {
             return false;
         }
         return true;
+    }
+
+    /** The quarter-hourly look at the Home button service (see {@link #healing}). */
+    public static class Look extends BroadcastReceiver {
+        @Override
+        public void onReceive(android.content.Context context, android.content.Intent i) {
+            final android.content.Context c = context.getApplicationContext();
+            // the TV's own Settings write it back their way whenever they're used
+            TvFreeze.mend(c);
+            if (!HomeKeys.wanted(c) || !Compat.granted(c, android.Manifest.permission.WRITE_SECURE_SETTINGS)) {
+                healing(c, false);
+                return;
+            }
+            if (HomeKeys.live) return;
+            final PendingResult wait = goAsync();
+            // after AuraApp's own look, 6 s into a process this alarm may just have started
+            new Handler(Looper.getMainLooper()).postDelayed(() -> HomeKeys.heal(c, () -> {
+                if (wait != null) wait.finish();
+            }), 6_500);
+        }
     }
 
     private static final long MIN_FREE_BYTES = 150L << 20;
@@ -159,20 +174,15 @@ public class DailyJob extends JobService {
     }
 
     /**
-     * The flyover videos and museum pictures of the old screensaver scenes are let go, once: the
-     * videos alone could take hundreds of megabytes.
+     * On a small TV (Light mode, or about 2 GB of memory and less) the downloads and photo resizing
+     * wait while something is playing: the memory is the video's. Android tries again later.
      */
-    private void retireScenes() {
-        JobScheduler js = Compat.svc(this, JobScheduler.class);
-        if (js != null) js.cancel(OLD_FLYOVER_JOB);
-        for (String dir : new String[]{"flyovers", "museum"}) delete(new File(getFilesDir(), dir));
+    static boolean small(android.content.Context c) {
+        return Perf.light(c) || Perf.tightRam(c);
     }
 
-    private static void delete(File f) {
-        File[] inside = f.listFiles();
-        for (int i = 0; inside != null && i < inside.length; i++) delete(inside[i]);
-        //noinspection ResultOfMethodCallIgnored
-        f.delete();
+    static boolean waits(MediaWatch.Playing p) {
+        return p != null && p.playing;
     }
 
     @Override
@@ -187,17 +197,28 @@ public class DailyJob extends JobService {
 
     /**
      * On Android 11+ a Home button service whose process died stays dead until it's switched off and
-     * on, and nothing of Aura may run to see it: while the service is wanted ({@code on}), this job
-     * starts Aura every quarter of an hour, the shortest period Android allows, to heal it.
+     * on, and nothing of Aura may run to see it: while the service is wanted ({@code on}), an alarm
+     * starts Aura every quarter of an hour to heal it. An alarm, not a job: on some TVs (MediaTek's
+     * Android 11) each timed job holds the whole system up for two seconds as it comes due. The job
+     * stays behind it four times a day, for a firmware that drops alarms or a restart.
      */
-    static void healing(android.content.Context c, boolean on) {
+    static synchronized void healing(android.content.Context c, boolean on) {
         if (android.os.Build.VERSION.SDK_INT < 30) return;
         JobScheduler js = Compat.svc(c, JobScheduler.class);
         if (js == null) return;
         try {
-            if (!on || !Compat.granted(c, android.Manifest.permission.WRITE_SECURE_SETTINGS)) js.cancel(HEAL_JOB);
-            else if (!Compat.pending(js, HEAL_JOB)) js.schedule(new JobInfo.Builder(HEAL_JOB, new ComponentName(c, DailyJob.class))
-                    .setPeriodic(15 * 60_000L)
+            boolean look = on && Compat.granted(c, android.Manifest.permission.WRITE_SECURE_SETTINGS);
+            AlarmManager am = Compat.svc(c, AlarmManager.class);
+            if (am != null) {
+                PendingIntent pi = PendingIntent.getBroadcast(c, HEAL_JOB, new android.content.Intent(c, Look.class),
+                        PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                if (look) am.setInexactRepeating(AlarmManager.ELAPSED_REALTIME, android.os.SystemClock.elapsedRealtime() + LOOK_MS, LOOK_MS, pi);
+                else am.cancel(pi);
+            }
+            JobInfo waiting = Daily.waiting(js, HEAL_JOB);
+            if (!look) js.cancel(HEAL_JOB);
+            else if (waiting == null || waiting.getIntervalMillis() != BACKUP_MS) js.schedule(new JobInfo.Builder(HEAL_JOB, new ComponentName(c, DailyJob.class))
+                    .setPeriodic(BACKUP_MS)
                     .setPersisted(true)
                     .build());
         } catch (RuntimeException ignored) {

@@ -267,6 +267,44 @@ public class IosLevelFixesTest {
         }
     }
 
+    /** #26: with no debugging, a held volume button repeats by itself once Aura has stepped aside. */
+    @Test
+    public void withoutDebuggingTheFilterMakesRoomForHeldVolume() throws Exception {
+        HomeKeys service = Robolectric.buildService(HomeKeys.class).create().get();
+        setStatic(HomeKeys.class, "running", service);
+        Field front = HomeKeys.class.getDeclaredField("front"), log = HomeKeys.class.getDeclaredField("keyLog"),
+                repeats = HomeKeys.class.getDeclaredField("nativeRepeatsWork");
+        front.setAccessible(true);
+        log.setAccessible(true);
+        repeats.setAccessible(true);
+        front.set(service, "com.netflix.ninja");
+        Assert.assertTrue("Aura answers Home in an app", service.wish());
+
+        service.volumeMoved(5, 6);
+        run(300);
+        Assert.assertTrue("not while steps may still be coming", service.wish());
+        run(600);
+        Assert.assertFalse("one step and no more: the TV gets its buttons back", service.wish());
+        run(9000);
+        Assert.assertTrue("and Aura answers Home again once the volume rests", service.wish());
+
+        // in Aura's own screens, or where the presses can be read, nothing changes
+        log.setBoolean(service, true);
+        service.volumeMoved(6, 7);
+        run(900);
+        Assert.assertTrue(service.wish());
+        log.setBoolean(service, false);
+
+        // a TV whose held button repeats with the filter on is left alone for good
+        for (int v = 1; v < 6; v++) {
+            service.volumeMoved(v, v + 1);
+            run(60);
+        }
+        Assert.assertTrue(repeats.getBoolean(service));
+        run(900);
+        Assert.assertTrue(service.wish());
+    }
+
     /** #18: Volume Regulator forward changes are not clamped, and native repeats trigger auto-backoff. */
     @Test
     public void volumeRegulatorIsNotClampedAndNativeRepeatsBackOff() throws Exception {
@@ -404,15 +442,14 @@ public class IosLevelFixesTest {
         });
         cc.top(true);
         cc.open(false);
+        cc.allControls();
         run(400);
-        ViewGroup header = field(cc, "header");
-        View wifiSheet = field(cc, "wifiSheet");
-        View wifi = field(cc, "wifi");
+        ViewGroup header = field(cc, "board");
         Assert.assertEquals(ViewGroup.FOCUS_AFTER_DESCENDANTS, header.getDescendantFocusability());
-        Method boardAway = ControlCenter.class.getDeclaredMethod("boardAway", View.class, View.class);
+        Method boardAway = ControlCenter.class.getDeclaredMethod("boardAway");
         boardAway.setAccessible(true);
-        boardAway.invoke(cc, wifiSheet, wifi);
-        Assert.assertEquals("header blocks focus when modal sheet is open",
+        boardAway.invoke(cc);
+        Assert.assertEquals("the board takes no focus under an open sheet",
                 ViewGroup.FOCUS_BLOCK_DESCENDANTS, header.getDescendantFocusability());
         cc.release();
     }

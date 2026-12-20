@@ -14,12 +14,13 @@ import android.widget.TextView;
 
 /**
  * Grid entry: the card, with its name surfacing beneath according to the chosen name mode. On HIGH
- * the name rides the tile's growth; on LOW it is put where it will show and only fades.
+ * the name rides the tile's growth. Light mode places it at its final position in one frame.
  */
 final class Cell extends LinearLayout {
     final Card card;
     final TextView label;
     final String tag;
+    int span = HomeGrid.SMALL;
     /** What the tile was painted from: one painted from the same can be kept as the grid changes. */
     String sig;
     /** The category row it's in ({@link Categories}), or null on the grid: an app can be in two rows. */
@@ -150,6 +151,12 @@ final class Cell extends LinearLayout {
     }
 
     private void fadeName(float to, long ms) {
+        // Avoid running an outgoing and incoming label animator for every remote step.
+        if (Ui.calm()) {
+            if (fade != null) fade.cancel();
+            showName(to);
+            return;
+        }
         if (fade == null) {
             fade = ValueAnimator.ofFloat(0f, 1f);
             fade.setInterpolator(Ui.EASE_DECEL);
@@ -168,7 +175,7 @@ final class Cell extends LinearLayout {
 
     /**
      * The name at strength {@code a}. HIGH keeps its soft shadow and fades it with the colour; LOW draws
-     * no text shadow and fades the view, which redraws nothing.
+     * no text shadow and uses view alpha.
      */
     private void showName(float a) {
         named = a;

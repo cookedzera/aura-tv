@@ -22,9 +22,9 @@ final class InstalledTvMarks {
     }
 
     private static final class Marks {
-        static final Tiles.Painter NET_MIRROR = GlassAppMark.centered(netMirror(), 0.94f);
-        static final Tiles.Painter TIZEN_TUBE = GlassAppMark.centered(tizenTube(), 0.94f);
-        static final Tiles.Painter JIO_HOTSTAR = GlassAppMark.centered(jioHotstar(), 0.98f);
+        static final Tiles.Painter NET_MIRROR = GlassAppMark.lettering(InstalledTvMarks::netMirror, 0.94f);
+        static final Tiles.Painter TIZEN_TUBE = GlassAppMark.lettering(InstalledTvMarks::tizenTube, 0.94f);
+        static final Tiles.Painter JIO_HOTSTAR = GlassAppMark.lettering(InstalledTvMarks::jioHotstar, 0.98f);
     }
 
     private static Path netMirror() {

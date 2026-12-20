@@ -1,0 +1,8 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="recents_clear_all">Tout fermer</string>
+    <string name="recents_browse">"◀ ▶ Parcourir · OK Ouvrir"</string>
+    <string name="recents_close">"▲ Fermer l’appli · ▼ Tout fermer"</string>
+    <string name="recents_remove">"▲ Retirer des récents · ▼ Tout effacer"</string>
+    <string name="recents_clear_hint">"▲ Retour aux applis · OK Tout fermer"</string>
+</resources>

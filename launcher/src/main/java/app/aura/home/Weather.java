@@ -212,7 +212,7 @@ final class Weather {
     private Weather() { }
 
     private static SharedPreferences prefs(Context c) {
-        return c.getSharedPreferences("aura", Context.MODE_PRIVATE);
+        return Prefs.device(c);
     }
 
     /**
@@ -226,6 +226,11 @@ final class Weather {
         if (tz.equals("Asia/Kolkata") || tz.equals("Asia/Calcutta")) return "IN";
         String loc = Locale.getDefault().getCountry();
         return loc.length() == 2 ? loc.toUpperCase(Locale.ROOT) : "";
+    }
+
+    /** Profile visibility applies even when another profile has a cached reading. */
+    static Now visible(Context c) {
+        return Prefs.on(c, Prefs.WEATHER) ? now(c) : null;
     }
 
     /** Converts a temperature between °C and °F when the cached unit differs from the active unit. */
@@ -250,6 +255,27 @@ final class Weather {
         if (!Float.isNaN(lat) && !Float.isNaN(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) Sun.place(lat, lon);
     }
 
+    /** Older than {@code ms}, or from a time still to come: a TV's clock can be years off until it's set from the network. */
+    static boolean older(long now, long at, long ms) {
+        return now < at || now - at > ms;
+    }
+
+    /** True when either the IP location or the hourly forecast needs a network check now. */
+    static boolean due(Context c) {
+        SharedPreferences p = prefs(c);
+        long now = System.currentTimeMillis();
+        boolean upgrading = p.getInt("geo_way", 0) < GEO_WAY;
+        if (!p.getBoolean("geo_manual", false)
+                && (older(now, p.getLong("geo_at", 0), PLACE_MS) || upgrading)
+                && android.os.SystemClock.elapsedRealtime() >= geoRetryAfterMs) {
+            return true;
+        }
+        float lat = p.getFloat("geo_lat", Float.NaN), lon = p.getFloat("geo_lon", Float.NaN);
+        return !Float.isNaN(lat) && !Float.isNaN(lon)
+                && (older(now, p.getLong("wx_at", 0), WEATHER_MS) || !p.contains("wx_json")
+                || p.getBoolean("wx_f", false) != fahrenheit(c));
+    }
+
     /**
      * Off the main thread. Refreshes the place (daily, unless chosen by hand) and the weather
      * (hourly). Returns true when anything new was saved.
@@ -261,8 +287,8 @@ final class Weather {
         try {
             boolean upgrading = p.getInt("geo_way", 0) < GEO_WAY;
             if (!p.getBoolean("geo_manual", false)
-                    && (now - p.getLong("geo_at", 0) > PLACE_MS || upgrading)
-                    && now >= geoRetryAfterMs) {
+                    && (older(now, p.getLong("geo_at", 0), PLACE_MS) || upgrading)
+                    && android.os.SystemClock.elapsedRealtime() >= geoRetryAfterMs) {
                 float pLat = p.getFloat("geo_lat", Float.NaN), pLon = p.getFloat("geo_lon", Float.NaN);
                 Place was = Float.isNaN(pLat) || Float.isNaN(pLon) ? null : new Place(pLat, pLon, p.getString("wx_city", ""), "");
                 Place[] answers = lookUp();
@@ -283,13 +309,13 @@ final class Weather {
                     placeSun(c);
                     changed = true;
                 } else {
-                    geoRetryAfterMs = now + geoBackoffMs;
+                    geoRetryAfterMs = android.os.SystemClock.elapsedRealtime() + geoBackoffMs;
                     geoBackoffMs = Math.min(geoBackoffMs * 2, 30 * 60_000L);
                 }
             }
             float lat = p.getFloat("geo_lat", Float.NaN), lon = p.getFloat("geo_lon", Float.NaN);
             // the same one request carries the week and the next hours, for the weather card
-            if (!Float.isNaN(lat) && !Float.isNaN(lon) && (now - p.getLong("wx_at", 0) > WEATHER_MS || !p.contains("wx_json")
+            if (!Float.isNaN(lat) && !Float.isNaN(lon) && (older(now, p.getLong("wx_at", 0), WEATHER_MS) || !p.contains("wx_json")
                     || p.getBoolean("wx_f", false) != fahrenheit(c))) {
                 String url = String.format(Locale.ROOT,
                         "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"

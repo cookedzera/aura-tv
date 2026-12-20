@@ -246,7 +246,7 @@ final class Fresh {
         return new File(c.getFilesDir(), DIR);
     }
 
-    private static byte[] get(String url) throws IOException {
+    static byte[] get(String url) throws IOException {
         HttpURLConnection con = (HttpURLConnection) new URL(url).openConnection();
         con.setRequestProperty("User-Agent", UA);
         con.setConnectTimeout(15_000);

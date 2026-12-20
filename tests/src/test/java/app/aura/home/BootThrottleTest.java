@@ -284,6 +284,33 @@ public class BootThrottleTest {
         postBootWorker.join(1_000L);
     }
 
+    /** A 2 GB TV without Light mode leaves its memory to the film too; one with more goes on. */
+    @Test
+    public void photosWaitForTheFilmOnTvsShortOfMemory() throws Exception {
+        Application app = RuntimeEnvironment.getApplication();
+        Object low = getStatic(Perf.class, "low"), tight = getStatic(Perf.class, "tight");
+        try {
+            Prefs.device(app).edit().putString(Perf.KEY, "off").commit();
+            setStatic(Perf.class, "low", false);
+            setStatic(Perf.class, "tight", true);
+            Assert.assertFalse(Perf.light(app));
+            Assert.assertTrue("about 2 GB", DailyJob.small(app));
+            setStatic(Perf.class, "tight", false);
+            Assert.assertFalse("room enough", DailyJob.small(app));
+            Prefs.device(app).edit().putString(Perf.KEY, "on").commit();
+            Assert.assertTrue("Light mode, whatever the memory", DailyJob.small(app));
+        } finally {
+            Prefs.device(app).edit().remove(Perf.KEY).commit();
+            setStatic(Perf.class, "low", low);
+            setStatic(Perf.class, "tight", tight);
+        }
+        MediaWatch.Playing p = new MediaWatch.Playing();
+        Assert.assertFalse("nothing known", DailyJob.waits(null));
+        Assert.assertFalse("paused", DailyJob.waits(p));
+        p.playing = true;
+        Assert.assertTrue(DailyJob.waits(p));
+    }
+
     @Test
     public void appRepoAndHomeStartupUseBackgroundThreadsWhenSavedIndexExists() throws Exception {
         Application app = RuntimeEnvironment.getApplication();
@@ -325,8 +352,14 @@ public class BootThrottleTest {
         spm.setApplicationIcon(pkg, secondDrawable);
         spm.addDrawableResolution(pkg, 1, secondDrawable);
 
-        homeController = Robolectric.buildActivity(HomeActivity.class).create().start().resume();
-        Assert.assertTrue("background reload should finish quickly in test", scanRan.await(5, TimeUnit.SECONDS));
+        homeController = Robolectric.buildActivity(HomeActivity.class).setup();
+        // The saved grid gets the first layout. Allow the reveal and the deferred
+        // validation to run before expecting a full scan for the missing APK path.
+        for (int i = 0; i < 250 && scanRan.getCount() > 0; i++) {
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50));
+            Thread.sleep(20);
+        }
+        Assert.assertEquals("background reload should finish quickly in test", 0L, scanRan.getCount());
         Assert.assertFalse("Home startup with saved index must not spawn apps-first, saw " + repoThreads,
                 repoThreads.contains("apps-first"));
         for (int prio : repoPrios) {

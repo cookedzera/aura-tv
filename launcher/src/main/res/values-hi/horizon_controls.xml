@@ -1,0 +1,21 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="horizon_no_inputs">कोई इनपुट उपलब्ध नहीं</string>
+    <string name="horizon_at_end">जब प्लेबैक समाप्त होता है</string>
+    <string name="horizon_cancel">टाइमर रद्द करें · %1$s बाकी</string>
+    <string name="horizon_end_lost">प्लेबैक अंत अनुपलब्ध · टाइमर अपरिवर्तित</string>
+    <string name="settings_apps_widgets">ऐप्स और विजेट</string>
+    <string name="settings_profile_weather">प्रोफ़ाइल और मौसम</string>
+    <string name="settings_remote_devices">रिमोट और डिवाइस</string>
+    <string name="settings_view_speed">डिस्प्ले और गति</string>
+    <string name="settings_tv">यह टीवी</string>
+    <string name="settings_about">Aura के बारे में</string>
+    <string name="settings_enter">↑ ↓ चुनें · OK विकल्प</string>
+    <string name="settings_controls">← → मान बदलें · OK चुनें · Back वापस जाएं</string>
+    <string name="settings_try_tiles">← → टाइल शैली देखें · OK अगली शैली आज़माएँ</string>
+    <string name="settings_apply_tiles">← → प्रीव्यू · OK लागू करें · Back रद्द करें</string>
+    <string name="settings_manage">प्रबंधन</string>
+    <string name="settings_connections">फ़ोन और डिवाइस</string>
+    <string name="kodi_subtitles">सबटाइटल</string>
+    <string name="kodi_audio">ऑडियो</string>
+</resources>

@@ -83,7 +83,7 @@ final class Watch {
     static List<Continue.Item> cards(Context c, int n) {
         List<Continue.Item> out = new ArrayList<>();
         if (!Prefs.watch(c)) return out;
-        String kicker = "▶  " + Words.get(R.string.watch).toUpperCase(java.util.Locale.getDefault());
+        String kicker = "▶  " + Words.get(R.string.watch);
         for (Picks.Pick p : shelf(c, ANY)) {
             if (out.size() >= n) break;
             Bitmap b = Picks.poster(p);
@@ -115,7 +115,7 @@ final class Watch {
     /** Never fetched, or a week old. */
     static boolean stale(Context c, String genre) {
         File f = shelfFile(c, genre);
-        return !f.isFile() || System.currentTimeMillis() - f.lastModified() > WEEK;
+        return !f.isFile() || Weather.older(System.currentTimeMillis(), f.lastModified(), WEEK);
     }
 
     /**

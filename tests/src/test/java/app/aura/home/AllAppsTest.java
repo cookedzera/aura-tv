@@ -128,7 +128,9 @@ public class AllAppsTest {
             install("com.example.tool" + i, "Tool " + i, ApplicationInfo.CATEGORY_UNDEFINED);
             fake.add(app("com.example.tool" + i, "Tool " + i));
         }
-        org.robolectric.android.controller.ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
+        org.robolectric.android.controller.ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class,
+                // as Android opens it: a second copy asked for by name is sent back to the one there is
+                new android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME)).setup();
         controllers.add(ac);
         HomeActivity a = ac.get();
         run(1500);
@@ -341,6 +343,40 @@ public class AllAppsTest {
         List<TextView> tabViews = tabViews(all);
         Assert.assertEquals(tabViews.get(0).getId(), cards[0].getNextFocusUpId());
         Assert.assertSame(tabViews.get(0).getParent(), field(all, "tabRow"));
+    }
+
+    @Test
+    public void auroraKeepsItsArtworkDuringRapidFocusChanges() throws Exception {
+        Prefs.of(c).edit().putString(Prefs.TILE_STYLE, "aurora").commit();
+        HomeActivity a = home(2, 3);
+        call(a, "openAllApps", new Class<?>[]{});
+        run(600);
+        Map<String, Object> grids = field((AllApps) field(a, "allApps"), "grids");
+        Card[] cards = field(grids.get(Categories.ALL), "cards");
+        android.graphics.Bitmap[] before = new android.graphics.Bitmap[cards.length];
+        int[] generations = new int[cards.length];
+        for (int i = 0; i < cards.length; i++) {
+            for (int wait = 0; wait < 40 && cards[i].art() == null; wait++) {
+                Thread.sleep(25);
+                run(32);
+            }
+            Assert.assertTrue(cards[i].deferred);
+            before[i] = cards[i].art();
+            Assert.assertNotNull(before[i]);
+            Assert.assertEquals(android.graphics.Bitmap.Config.RGB_565, before[i].getConfig());
+            generations[i] = before[i].getGenerationId();
+        }
+        // Robolectric starts in touch mode. Enter remote focus before cycling the visible row.
+        Assert.assertTrue(cards[cards.length - 1].requestFocusFromTouch());
+        for (int i = 0; i < 40; i++) {
+            Assert.assertTrue(cards[i % cards.length].requestFocus());
+            run(50);
+        }
+        run(500);
+        for (int i = 0; i < cards.length; i++) {
+            Assert.assertSame(before[i], cards[i].art());
+            Assert.assertEquals(generations[i], before[i].getGenerationId());
+        }
     }
 
     @Test
@@ -669,11 +705,376 @@ public class AllAppsTest {
     }
 
     @Test
+    public void auroraAppliesToBothLayoutsAndRestoresLiveGlass() throws Exception {
+        Prefs.of(c).edit().putString(Prefs.LAYOUT, "aura").putString(Prefs.TILE_STYLE, "aurora").commit();
+        HomeActivity a = home(5, 7);
+        Widget[] widgets = field(a, "allWidgets");
+        for (Widget widget : widgets) Assert.assertFalse(widget.followsWallpaper());
+        List<Cell> cells = field(a, "cells");
+        Assert.assertTrue(cells.get(0).card.opaque);
+        Assert.assertNull(cells.get(0).card.glass);
+        Widget sky = widgets[0];
+        android.graphics.Paint background = field(sky, "aurora");
+        Assert.assertNotNull(background);
+        android.graphics.Shader shader = background.getShader();
+        call(a, "populate", new Class<?>[]{});
+        Assert.assertSame(shader, background.getShader());
+        Prefs.of(c).edit().putString(Prefs.TILE_STYLE, "glass").commit();
+        call(a, "populate", new Class<?>[]{});
+        for (Widget widget : widgets) Assert.assertTrue(widget.followsWallpaper());
+        Assert.assertNull(field(sky, "aurora"));
+        Assert.assertNotNull(cells.get(0).card.glass);
+        Prefs.of(c).edit().putString(Prefs.LAYOUT, "tvos").putString(Prefs.TILE_STYLE, "aurora").commit();
+        HomeActivity dock = home(5, 7);
+        for (Widget widget : (Widget[]) field(dock, "allWidgets")) Assert.assertFalse(widget.followsWallpaper());
+    }
+
+    @Test
     public void theAuraStyleGridKeepsEveryApp() throws Exception {
         Prefs.of(c).edit().putString(Prefs.LAYOUT, "aura").commit();
         HomeActivity a = home(6, 14);
         Assert.assertEquals(20, ((List<?>) field(a, "cells")).size());
         Assert.assertTrue(((List<?>) field(a, "rowInfo")).isEmpty());
+    }
+
+    private void chooseSize(HomeActivity a, int index, int label) throws Exception {
+        List<Cell> cells = field(a, "cells");
+        cells.get(index).card.setFocusableInTouchMode(true);
+        call(a, "focusGrid", new Class<?>[]{int.class}, index);
+        call(a, "openMenu", new Class<?>[]{});
+        Runnable size = menuRow(a, c.getString(R.string.tile_size));
+        Assert.assertNotNull(size);
+        size.run();
+        Runnable choose = menuRow(a, c.getString(label));
+        Assert.assertNotNull(choose);
+        choose.run();
+        run(400);
+    }
+
+    @Test
+    public void lightModeSkipsPerHopLabelAnimators() throws Exception {
+        HomeActivity a = auraHome(4, 4);
+        List<Cell> cells = field(a, "cells");
+        Assert.assertTrue(Ui.light);
+        for (Cell cell : cells) cell.card.setFocusableInTouchMode(true);
+        for (int i : new int[]{0, 1, 0, 1}) call(a, "focusGrid", new Class<?>[]{int.class}, i);
+        run(350);
+        Assert.assertNull(field(cells.get(0), "fade"));
+        Assert.assertNull(field(cells.get(1), "fade"));
+        Assert.assertEquals(0f, cells.get(0).label.getAlpha(), 0.01f);
+        Assert.assertEquals(1f, cells.get(1).label.getAlpha(), 0.01f);
+    }
+
+    private void tileAction(HomeActivity a, int index, int action) throws Exception {
+        List<Cell> cells = field(a, "cells");
+        for (Cell cell : cells) cell.card.setFocusableInTouchMode(true);
+        call(a, "focusGrid", new Class<?>[]{int.class}, index);
+        call(a, "openMenu", new Class<?>[]{});
+        Runnable option = menuRow(a, c.getString(action));
+        Assert.assertNotNull(c.getString(action), option);
+        option.run();
+        run(350);
+    }
+
+    @Test
+    public void allThreeWidgetsShareTheGridAndReflowWhenHidden() throws Exception {
+        Prefs.of(c).edit().putBoolean(Prefs.GRID_PAGES, false).commit();
+        HomeActivity a = auraHome(12, 13);
+        List<Cell> cells = field(a, "cells");
+        int apps = cells.size();
+        for (Widget widget : (Widget[]) field(a, "allWidgets")) {
+            call(a, "openWidgetMenu", new Class<?>[]{Widget.class}, widget);
+            menuRow(a, c.getString(R.string.sky_to_grid)).run();
+            run(380);
+        }
+        Assert.assertEquals(apps + 3, cells.size());
+        Assert.assertTrue((boolean) field(a, "compactHeader"));
+        for (int i = 0; i < 3; i++) {
+            Assert.assertEquals(HomeArrangement.TAG[i], cells.get(i).tag);
+            Assert.assertEquals(HomeGrid.WIDE, cells.get(i).span);
+        }
+        call(a, "focusGrid", new Class<?>[]{int.class}, 2);
+        run(350);
+        Assert.assertEquals("a visible second row keeps the compact header still",
+                0f, (float) field(a, "scrollTarget"), .01f);
+        call(a, "focusGrid", new Class<?>[]{int.class}, cells.size() - 1);
+        run(350);
+        Assert.assertTrue("the final row still scrolls into view", (float) field(a, "scrollTarget") > 0f);
+        chooseSize(a, 2, R.string.tile_large);
+        Assert.assertEquals(HomeGrid.LARGE, cells.get(2).span);
+        tileAction(a, 2, R.string.undo_layout);
+        Assert.assertEquals(HomeGrid.WIDE, cells.get(2).span);
+        Prefs.hideWidget(c, "sky", true);
+        call(a, "populate", new Class<?>[]{});
+        Assert.assertEquals(apps + 2, cells.size());
+        for (Cell cell : cells) Assert.assertNotEquals("widget:sky", cell.tag);
+        Prefs.hideWidget(c, "sky", false);
+        call(a, "populate", new Class<?>[]{});
+        run(350);
+        tileAction(a, 1, R.string.sky_to_header);
+        Assert.assertFalse((boolean) field(a, "compactHeader"));
+        Assert.assertEquals(View.VISIBLE, ((Widget) field(a, "fyW")).getVisibility());
+        Assert.assertEquals(apps + 2, cells.size());
+    }
+
+    @Test
+    public void swapUsesTwoEndpointsAndUndoLeavesOtherSettingsIntact() throws Exception {
+        Prefs.of(c).edit().putBoolean(Prefs.GRID_PAGES, false).putInt(Prefs.SKY_AT, 0).commit();
+        HomeActivity a = auraHome(4, 12);
+        List<Cell> cells = field(a, "cells");
+        List<String> before = new ArrayList<>();
+        for (Cell cell : cells) before.add(cell.tag);
+        tileAction(a, 0, R.string.swap_tiles);
+        editPress(a, KeyEvent.KEYCODE_DPAD_RIGHT);
+        editPress(a, KeyEvent.KEYCODE_BACK);
+        Assert.assertNull(field(a, "swapFrom"));
+        Assert.assertFalse(cells.get(0).isSelectedBadge());
+        Assert.assertEquals(0, (int) field(a, "gridAt"));
+        tileAction(a, 0, R.string.swap_tiles);
+        editPress(a, KeyEvent.KEYCODE_DPAD_RIGHT);
+        editPress(a, KeyEvent.KEYCODE_DPAD_RIGHT);
+        int at = field(a, "gridAt");
+        Assert.assertTrue(at >= 2);
+        editPress(a, KeyEvent.KEYCODE_DPAD_CENTER);
+        run(400);
+        Assert.assertEquals(before.get(at), cells.get(0).tag);
+        Assert.assertEquals(before.get(1), cells.get(1).tag);
+        Assert.assertEquals(before.get(0), cells.get(at).tag);
+        Assert.assertEquals(at, Prefs.of(c).getInt(Prefs.SKY_AT, -1));
+        Assert.assertFalse(Prefs.of(c).getString("dock", "").contains("widget:"));
+        Prefs.set(c, Prefs.HIGH_CONTRAST, true);
+        tileAction(a, at, R.string.undo_layout);
+        for (int i = 0; i < before.size(); i++) Assert.assertEquals(before.get(i), cells.get(i).tag);
+        Assert.assertTrue(Prefs.on(c, Prefs.HIGH_CONTRAST));
+        Assert.assertNull(field(a, "layoutUndo"));
+    }
+
+    @Test
+    public void skyMovesWithAppsAndKeepsItsOwnPosition() throws Exception {
+        Prefs.of(c).edit().putBoolean(Prefs.GRID_PAGES, true).commit();
+        HomeActivity a = auraHome(6, 14);
+        List<Cell> cells = field(a, "cells");
+        int count = cells.size();
+        Widget sky = field(a, "skyW");
+        call(a, "openWidgetMenu", new Class<?>[]{Widget.class}, sky);
+        menuRow(a, c.getString(R.string.sky_to_scroll)).run();
+        run(400);
+        Assert.assertFalse(Prefs.on(c, Prefs.GRID_PAGES));
+        Assert.assertEquals(count + 1, cells.size());
+        Assert.assertEquals(View.GONE, sky.getVisibility());
+        Assert.assertEquals("widget:sky", cells.get(0).tag);
+        Assert.assertEquals(HomeGrid.WIDE, cells.get(0).span);
+        chooseSize(a, 0, R.string.tile_large);
+        Assert.assertEquals(HomeGrid.LARGE, cells.get(0).span);
+        for (Cell cell : cells) cell.card.setFocusableInTouchMode(true);
+        call(a, "focusGrid", new Class<?>[]{int.class}, 0);
+        call(a, "openMenu", new Class<?>[]{});
+        Assert.assertNull(menuRow(a, c.getString(R.string.app_info)));
+        menuRow(a, c.getString(R.string.move)).run();
+        editPress(a, KeyEvent.KEYCODE_DPAD_RIGHT);
+        int at = field(a, "gridAt");
+        Assert.assertTrue(at > 0);
+        editPress(a, KeyEvent.KEYCODE_DPAD_CENTER);
+        Assert.assertEquals(at, Prefs.of(c).getInt(Prefs.SKY_AT, -1));
+        Assert.assertFalse(AppRepo.order(Prefs.of(c)).contains("widget:sky"));
+        call(a, "startEdit", new Class<?>[]{});
+        editPress(a, KeyEvent.KEYCODE_DPAD_DOWN);
+        editPress(a, KeyEvent.KEYCODE_BACK);
+        Assert.assertEquals("widget:sky", cells.get(at).tag);
+        call(a, "pickHomeTab", new Class<?>[]{int.class}, 1);
+        run(450);
+        Cell inTab = ((Cell[]) field(a, "inlineWidgets"))[0];
+        Assert.assertNotNull("a category keeps the widget among its apps", inTab);
+        Assert.assertEquals(Math.min(at, cells.size() - 1), cells.indexOf(inTab));
+        Assert.assertEquals(HomeGrid.LARGE, inTab.span);
+        Assert.assertEquals("and it doesn't jump back over the apps", View.GONE, sky.getVisibility());
+        // moved in the category, it keeps that place there and All apps keeps its own
+        for (Cell cell : cells) cell.card.setFocusableInTouchMode(true);
+        call(a, "focusGrid", new Class<?>[]{int.class}, 0);
+        String first = cells.get(0).tag, second = cells.get(1).tag;
+        call(a, "startEdit", new Class<?>[]{});
+        editPress(a, KeyEvent.KEYCODE_DPAD_RIGHT);
+        editPress(a, KeyEvent.KEYCODE_DPAD_CENTER);
+        List<String> moved = new ArrayList<>();
+        for (Cell cell : cells) moved.add(cell.tag);
+        Assert.assertNotEquals(first, moved.get(0));
+        call(a, "populate", new Class<?>[]{});
+        List<String> again = new ArrayList<>();
+        for (Cell cell : cells) again.add(cell.tag);
+        Assert.assertEquals(moved, again);
+        Assert.assertEquals(at, Prefs.of(c).getInt(Prefs.SKY_AT, -1));
+        call(a, "pickHomeTab", new Class<?>[]{int.class}, 0);
+        run(450);
+        Assert.assertEquals(HomeGrid.LARGE, cells.get(at).span);
+        Prefs.set(c, Prefs.GRID_PAGES, true);
+        call(a, "populate", new Class<?>[]{});
+        Assert.assertEquals(count, cells.size());
+        Assert.assertEquals(View.VISIBLE, sky.getVisibility());
+        Prefs.set(c, Prefs.GRID_PAGES, false);
+        call(a, "populate", new Class<?>[]{});
+        run(400);
+        cells.get(at).card.setFocusableInTouchMode(true);
+        call(a, "focusGrid", new Class<?>[]{int.class}, at);
+        call(a, "openMenu", new Class<?>[]{});
+        menuRow(a, c.getString(R.string.sky_to_header)).run();
+        Assert.assertFalse(Prefs.of(c).contains(Prefs.SKY_AT));
+        Assert.assertEquals(count, cells.size());
+        Assert.assertEquals(View.VISIBLE, sky.getVisibility());
+    }
+
+    @Test
+    public void resizeAndReorderAreIndependentAndCategoriesKeepTheSizes() throws Exception {
+        Prefs.of(c).edit().putString(Prefs.TILE_STYLE, "aurora").commit();
+        HomeActivity a = auraHome(6, 14);
+        List<Cell> cells = field(a, "cells");
+        Cell normal = cells.get(4);
+        String pkg = cells.get(0).tag;
+        int w = normal.card.getWidth(), h = normal.card.getHeight();
+        Assert.assertTrue(w > 0 && h > 0);
+        Assert.assertNull(field(a, "mixed"));
+        chooseSize(a, 0, R.string.tile_large);
+        Assert.assertFalse(Prefs.on(c, Prefs.GRID_PAGES));
+        Assert.assertEquals(HomeGrid.LARGE, Prefs.tileSpan(Prefs.of(c), pkg));
+        Assert.assertEquals(pkg, cells.get((int) field(a, "gridAt")).tag);
+        Assert.assertSame(normal, cells.get(4));
+        Assert.assertTrue(cells.get(0).card.getWidth() > 2*w);
+        Assert.assertTrue(cells.get(0).card.getHeight() > 2*h);
+        chooseSize(a, 1, R.string.tile_wide);
+        Assert.assertEquals(h, cells.get(1).card.getHeight());
+        Assert.assertTrue(cells.get(1).card.getWidth() > 2*w);
+        call(a, "populate", new Class<?>[]{});
+        run(400);
+        for (Cell cell : cells) cell.card.setFocusableInTouchMode(true);
+        call(a, "focusGrid", new Class<?>[]{int.class}, 0);
+        call(a, "route", new Class<?>[]{int.class}, KeyEvent.KEYCODE_DPAD_RIGHT);
+        Assert.assertEquals(1, (int) field(a, "gridAt"));
+        call(a, "route", new Class<?>[]{int.class}, KeyEvent.KEYCODE_DPAD_LEFT);
+        Assert.assertEquals(0, (int) field(a, "gridAt"));
+        call(a, "startEdit", new Class<?>[]{});
+        editPress(a, KeyEvent.KEYCODE_DPAD_DOWN);
+        int moved = field(a, "gridAt");
+        Assert.assertTrue(moved > 0);
+        Assert.assertEquals(pkg, cells.get(moved).tag);
+        editPress(a, KeyEvent.KEYCODE_BACK);
+        Assert.assertEquals(pkg, cells.get(0).tag);
+        Assert.assertEquals(HomeGrid.LARGE, cells.get(0).span);
+        call(a, "pickHomeTab", new Class<?>[]{int.class}, 1);
+        run(450);
+        Assert.assertNotNull(field(a, "mixed"));
+        for (Cell cell : cells) Assert.assertEquals(cell.tag, Prefs.tileSpan(Prefs.of(c), cell.tag), cell.span);
+        call(a, "pickHomeTab", new Class<?>[]{int.class}, 0);
+        run(450);
+        Assert.assertEquals(HomeGrid.LARGE, cells.get(0).span);
+        chooseSize(a, 1, R.string.tile_small);
+        chooseSize(a, 0, R.string.tile_small);
+        Assert.assertNull(field(a, "mixed"));
+        Assert.assertFalse(Prefs.of(c).contains(Prefs.TILE_SPAN + pkg));
+    }
+
+    @Test
+    public void usableGridRevealsWithoutWallpaperOnLightMode() throws Exception {
+        HomeActivity a = home(3, 2);
+        Splash cover = new Splash(a);
+        cover.quick = true;
+        set(a, "splash", cover);
+        set(a, "wallReady", false);
+        set(a, "introPending", true);
+        set(a, "splashFinishing", false);
+        set(a, "revealQueued", false);
+        call(a, "progressSplash", new Class<?>[]{});
+        Assert.assertTrue((boolean) field(a, "revealQueued"));
+        ((View) field(a, "page")).getViewTreeObserver().dispatchOnPreDraw();
+        run(80);
+        Assert.assertNull(field(a, "splash"));
+        Assert.assertFalse((boolean) field(a, "introPending"));
+    }
+
+    @Test
+    public void lowerRowCanMoveIntoDockAndBackDiscardsTheNextMove() throws Exception {
+        HomeActivity a = home(6, 14);
+        int compact = ((List<?>) field(a, "cells")).size();
+        AllApps all = openedAllApps(a);
+        Map<String, Object> grids = field(all, "grids");
+        Card[] cards = field(grids.get(Categories.ALL), "cards");
+        Card last = cards[cards.length - 1];
+        String pkg = ((AppRepo.App) last.getTag()).pkg;
+        call(a, "allAppsMenu", new Class<?>[]{AppRepo.App.class, Card.class}, last.getTag(), last);
+        run(400);
+        Runnable move = menuRow(a, c.getString(R.string.move));
+        Assert.assertNotNull(move);
+        move.run();
+        run(400);
+        List<Cell> cells = field(a, "cells");
+        Assert.assertEquals(20, cells.size());
+        Assert.assertTrue((int) field(a, "gridAt") >= compact);
+        Assert.assertEquals(pkg, cells.get((int) field(a, "gridAt")).tag);
+        for (int n = 0; n < 5; n++) editPress(a, KeyEvent.KEYCODE_DPAD_UP);
+        editPress(a, KeyEvent.KEYCODE_DPAD_CENTER);
+        List<String> saved = AppRepo.order(Prefs.of(c));
+        Assert.assertEquals("no suggested packages ahead of the first edit", 20, saved.size());
+        Assert.assertTrue(saved.indexOf(pkg) >= 0 && saved.indexOf(pkg) < compact / 2);
+        Assert.assertEquals(compact, cells.size());
+        call(a, "startEdit", new Class<?>[]{String.class}, pkg);
+        editPress(a, KeyEvent.KEYCODE_DPAD_DOWN);
+        editPress(a, KeyEvent.KEYCODE_BACK);
+        Assert.assertEquals(saved, AppRepo.order(Prefs.of(c)));
+        Assert.assertEquals(compact, cells.size());
+        Assert.assertEquals(pkg, cells.get(saved.indexOf(pkg)).tag);
+    }
+
+    private static void editPress(HomeActivity a, int key) {
+        a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+        a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
+        run(50);
+    }
+
+    @Test
+    public void editingPacesHeldArrowsButNeverDropsASeparatePress() throws Exception {
+        HomeActivity a = auraHome(6, 6);
+        List<Cell> cells = field(a, "cells");
+        String first = cells.get(0).tag;
+        call(a, "focusGrid", new Class<?>[]{int.class}, 0);
+        call(a, "startEdit", new Class<?>[]{String.class}, first);
+        KeyEvent right = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT);
+        a.dispatchKeyEvent(right);
+        Assert.assertEquals(first, cells.get(1).tag);
+        run(40);
+        a.dispatchKeyEvent(KeyEvent.changeTimeRepeat(right, right.getEventTime() + 40, 1));
+        Assert.assertEquals(first, cells.get(1).tag);
+        run(80);
+        a.dispatchKeyEvent(KeyEvent.changeTimeRepeat(right, right.getEventTime() + 120, 2));
+        Assert.assertEquals(first, cells.get(2).tag);
+        a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_RIGHT));
+        editPress(a, KeyEvent.KEYCODE_DPAD_RIGHT);
+        Assert.assertEquals(first, cells.get(3).tag);
+        editPress(a, KeyEvent.KEYCODE_BACK);
+        Assert.assertEquals(first, cells.get(0).tag);
+    }
+
+    @Test
+    public void onlyOkCommitsAnEditAndKeepsMissingAppSlots() throws Exception {
+        HomeActivity a = auraHome(4, 4);
+        List<Cell> cells = field(a, "cells");
+        List<String> saved = new ArrayList<>();
+        for (Cell cell : cells) saved.add(cell.tag);
+        saved.add(1, "com.example.disconnected");
+        AppRepo.saveDock(Prefs.of(c), saved);
+        call(a, "populate", new Class<?>[]{});
+        call(a, "focusGrid", new Class<?>[]{int.class}, 0);
+        call(a, "startEdit", new Class<?>[]{String.class}, saved.get(0));
+        editPress(a, KeyEvent.KEYCODE_DPAD_RIGHT);
+        Assert.assertEquals(saved.get(0), cells.get(1).tag);
+        controllers.get(0).pause();
+        Assert.assertEquals(saved, AppRepo.order(Prefs.of(c)));
+        controllers.get(0).resume();
+        run(300);
+        Assert.assertEquals(saved.get(0), cells.get(0).tag);
+        call(a, "focusGrid", new Class<?>[]{int.class}, 0);
+        call(a, "startEdit", new Class<?>[]{String.class}, saved.get(0));
+        editPress(a, KeyEvent.KEYCODE_DPAD_RIGHT);
+        editPress(a, KeyEvent.KEYCODE_DPAD_CENTER);
+        java.util.Collections.swap(saved, 0, 2);
+        Assert.assertEquals(saved, AppRepo.order(Prefs.of(c)));
     }
 
     @Test
@@ -902,7 +1303,6 @@ public class AllAppsTest {
         TabStrip tabs = homeTabs(a);
         Assert.assertEquals(View.VISIBLE, tabs.getVisibility());
         Assert.assertEquals(Arrays.asList(Categories.ALL, "video"), field(a, "homeTabIds"));
-        Assert.assertEquals("the tabs take the label's place", View.GONE, ((View) field(a, "gridLabel")).getVisibility());
         Assert.assertEquals(5, ((List<?>) field(a, "cells")).size());
         // a picture of it, for the eye (tests/target/aura-tabs.png)
         View root = a.getWindow().getDecorView();

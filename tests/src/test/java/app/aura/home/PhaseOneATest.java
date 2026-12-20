@@ -122,7 +122,7 @@ public class PhaseOneATest {
     @Test
     public void homeAnswersTheVendorsHomeCategories() {
         for (String cat : new String[]{Intent.CATEGORY_HOME, "android.intent.category.COMMON_HOME",
-                "com.heytap.tv.launcher.category.MODERN_HOME"}) {
+                "com.heytap.tv.launcher.category.MODERN_HOME", "fireos.intent.category.MAIN_HOME"}) {
             List<ResolveInfo> r = c.getPackageManager().queryIntentActivities(
                     new Intent(Intent.ACTION_MAIN).addCategory(cat).setPackage(c.getPackageName()), 0);
             Assert.assertEquals(cat, 1, r.size());
@@ -166,10 +166,12 @@ public class PhaseOneATest {
         call(a, "wake", new Class<?>[]{});
         Assert.assertFalse("in use again", (Boolean) field(stack, "held"));
 
-        // HIGH keeps turning while home racks
+        // Even with Light off, an unattended stack rests until the next key.
         Prefs.device(c).edit().putString("set_light", "off").commit();
         run(13_000);
         Assert.assertTrue((Boolean) field(a, "racked"));
+        Assert.assertTrue((Boolean) field(stack, "held"));
+        call(a, "wake", new Class<?>[]{});
         Assert.assertFalse((Boolean) field(stack, "held"));
         ac.pause().stop().destroy();
     }
@@ -270,17 +272,17 @@ public class PhaseOneATest {
         for (int i = 0; i < 8; i++) took.invoke(null, 10_000_000L);
         for (int i = 0; i < 2; i++) took.invoke(null, 40_000_000L);
         r = Trouble.report(c);
-        Assert.assertTrue(r, r.contains("D-pad frames: p50 10.0 ms, p90 40.0 ms over the last burst's 10 frames"));
+        Assert.assertTrue(r, r.contains("D-pad frames: p50 10.0 ms, p90 40.0 ms, p95 40.0 ms over the last burst's 10 frames"));
         // frames once the burst has settled aren't its own
         run(1_200);
         took.invoke(null, 90_000_000L);
         r = Trouble.report(c);
-        Assert.assertTrue(r, r.contains("p90 40.0 ms over the last burst's 10 frames"));
+        Assert.assertTrue(r, r.contains("p90 40.0 ms, p95 40.0 ms over the last burst's 10 frames"));
         // the next burst takes the last one's place
         key(a, KeyEvent.KEYCODE_DPAD_LEFT);
         for (int i = 0; i < 3; i++) took.invoke(null, 20_000_000L);
         r = Trouble.report(c);
-        Assert.assertTrue(r, r.contains("p50 20.0 ms, p90 20.0 ms over the last burst's 3 frames"));
+        Assert.assertTrue(r, r.contains("p50 20.0 ms, p90 20.0 ms, p95 20.0 ms over the last burst's 3 frames"));
         ac.pause().stop().destroy();
     }
 }

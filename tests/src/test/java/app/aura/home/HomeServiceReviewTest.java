@@ -189,8 +189,28 @@ public class HomeServiceReviewTest {
 
     /** How Android recorded the end of Aura's last process (Android 11's exit reasons). */
     private void exited(int reason) {
+        exited(reason, System.currentTimeMillis());
+    }
+
+    private void exited(int reason, long when) {
         ActivityManager am = (ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
-        shadowOf(am).addApplicationExitInfo(c.getPackageName(), 4321, reason, 0);
+        shadowOf(am).addApplicationExitInfo(org.robolectric.shadows.ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+                .setProcessName(c.getPackageName()).setPid(4321).setReason(reason).setStatus(0).setTimestamp(when).build());
+    }
+
+    @Test
+    public void aListResetAtARestartIsPutRight() {
+        grant();
+        list(READER);
+        Assert.assertTrue(HomeKeys.set(c, true));
+        run(100);
+        processEnds();
+        // the last ending on record is from days before the restart: it isn't how Aura ended this time
+        exited(ApplicationExitInfo.REASON_LOW_MEMORY, System.currentTimeMillis() - android.os.SystemClock.elapsedRealtime() - 86_400_000L);
+        list(READER);
+        processStarts();
+        HomeKeys.revive(c);
+        Assert.assertTrue("the Home button is back after the restart", HomeKeys.on(c));
     }
 
     @Test

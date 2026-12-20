@@ -88,7 +88,7 @@ final class Vpn {
         try {
             for (ResolveInfo r : c.getPackageManager().queryIntentServices(new Intent("android.net.VpnService"), 0)) {
                 String p = r.serviceInfo != null ? r.serviceInfo.packageName : null;
-                if (p != null && !out.contains(p) && launch(c, p) != null) out.add(p);
+                if (p != null && !p.equals(c.getPackageName()) && !out.contains(p) && launch(c, p) != null) out.add(p); // Aura's own is SelfLink, no VPN app
             }
         } catch (RuntimeException ignored) {
         }

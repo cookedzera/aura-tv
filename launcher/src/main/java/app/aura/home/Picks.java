@@ -110,8 +110,7 @@ final class Picks {
             ACCOUNT = "tmdb_account", USER = "tmdb_user";
     private static final String MADE_FOR = "pick_made_for", COUNT = "pick_count";
     static final String[] KINDS = {"shows", "films", "both"};
-    static final int[] KIND_NAMES = {R.string.kind_shows, R.string.kind_films, R.string.kind_both},
-            KIND_WORDS = {R.string.kind_shows_word, R.string.kind_films_word, R.string.kind_both_word};
+    static final int[] KIND_NAMES = {R.string.kind_shows, R.string.kind_films, R.string.kind_both};
     static final String[] SOURCES = {"top", "trending", "watchlist"};
     static final int[] SOURCE_NAMES = {R.string.source_top, R.string.source_trending, R.string.your_tmdb_watchlist};
     static final float[] RATINGS = {6.5f, 7f, 7.5f, 8f, 8.5f};
@@ -247,7 +246,7 @@ final class Picks {
 
     static boolean stale(Context c) {
         File f = new File(new File(c.getFilesDir(), DIR), INDEX);
-        return !f.isFile() || System.currentTimeMillis() - f.lastModified() > WEEK || !taste(c).equals(prefs(c).getString(MADE_FOR, ""));
+        return !f.isFile() || Weather.older(System.currentTimeMillis(), f.lastModified(), WEEK) || !taste(c).equals(prefs(c).getString(MADE_FOR, ""));
     }
 
     // ---- reading -------------------------------------------------------------------------------
@@ -286,7 +285,9 @@ final class Picks {
     static Intent watch(Context c, Pick p) {
         PackageManager pm = c.getPackageManager();
         String[] ytPkgs = {"com.google.android.youtube.tv", "com.amazon.firetv.youtube",
-                "io.gh.reisxd.tizentube.cobalt", "com.liskovsoft.smarttubetv", "com.liskovsoft.smarttubetv.beta"};
+                "org.smarttube.stable", "org.smarttube.beta", "app.smarttube.fdroid",
+                "io.gh.reisxd.tizentube.cobalt", "com.liskovsoft.smarttubetv",
+                "com.liskovsoft.smarttubetv.beta", "com.teamsmart.videomanager.tv"};
         if (!p.yt.isEmpty()) {
             Uri video = Uri.parse("https://www.youtube.com/watch?v=" + p.yt);
             for (String pkg : ytPkgs) {

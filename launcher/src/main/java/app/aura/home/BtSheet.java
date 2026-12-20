@@ -17,13 +17,10 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
-import android.text.TextUtils;
-import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -45,6 +42,8 @@ final class BtSheet extends GlassFrame {
         void openSettings(Intent intent);
 
         default void requestPermission(String permission, int code) { }
+
+        default void back() { }
     }
 
     private static final int BLUE = 0xFF2F7BFF, AMBER = 0xFFFF9F0A;
@@ -54,9 +53,9 @@ final class BtSheet extends GlassFrame {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Object btLock = new Object();
     private volatile BluetoothAdapter bt;
-    private final TextView status, toggleText;
-    private final Pad toggle;
-    private final LinearLayout list;
+    private TextView status;
+    private SidePane.Switch toggle;
+    private LinearLayout list;
     private final GlassFrame.Hold hold;
     private final GlassFrame.Way way;
     /** Fading out: still on screen for a moment, but no longer open, and nothing in it takes the focus. */
@@ -80,66 +79,44 @@ final class BtSheet extends GlassFrame {
     };
 
     BtSheet(Context a, Backdrop b, Host h) {
-        super(a, b, 26, 0.5f);
+        super(a, b, SidePane.RADIUS, SidePane.DARK);
         act = a;
         host = h;
         setClipContent(false);
+        setVisibility(View.GONE);
+        setContentDescription(act.getString(R.string.bluetooth));
+        hold = new GlassFrame.Hold(this, () -> {
+            if (list != null) (list.getChildCount() > 0 ? list.getChildAt(0) : toggle).requestFocus();
+        });
+        way = new GlassFrame.Way(this, SidePane.slideAt(this));
+    }
 
+    private void ensureContent() {
+        if (list != null) return;
+        Context a = act;
         LinearLayout col = new LinearLayout(a);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(Ui.dp(18), Ui.dp(16), Ui.dp(18), Ui.dp(12));
-        col.setClipChildren(false);
         col.setClipToPadding(false);
         col.setClickable(true);
         col.setFocusable(false);
 
-        LinearLayout head = new LinearLayout(a);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setClipChildren(false);
-        LinearLayout titles = new LinearLayout(a);
-        titles.setOrientation(LinearLayout.VERTICAL);
-        TextView title = Ui.text(a, 21, Ui.heavy, 0xFFFFFFFF);
-        title.setIncludeFontPadding(true);
-        title.setText(act.getString(R.string.bluetooth));
-        titles.addView(title);
-        status = Ui.text(a, 11, Ui.regular, 0xB3FFFFFF);
-        status.setEllipsize(TextUtils.TruncateAt.END);
-        titles.addView(status);
-        head.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        toggle = new Pad(a, null, 15, 0f);
-        toggle.setId(View.generateViewId());
-        toggle.edgeLight = false;
-        toggle.focusScale = 1.08f;
-        toggle.setNextFocusLeftId(toggle.getId());
-        toggle.setNextFocusRightId(toggle.getId());
-        toggle.setNextFocusUpId(toggle.getId());
-        toggleText = toggle.tint(Ui.text(a, 11, Ui.bold, 0xFFFFFFFF), 1f);
-        toggleText.setGravity(Gravity.CENTER);
-        toggle.addView(toggleText, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        status = SidePane.status(a);
+        toggle = new SidePane.Switch(a);
         toggle.onClick = this::flip;
-        head.addView(toggle, new LinearLayout.LayoutParams(Ui.dp(58), Ui.dp(30)));
-        col.addView(head);
+        SidePane.addHead(col, SidePane.head(a, act.getString(R.string.bluetooth), status, toggle, SidePane.Switch.W, SidePane.Switch.H, host::back));
 
-        ScrollView scroll = new ScrollView(a);
-        scroll.setVerticalScrollBarEnabled(false);
-        scroll.setVerticalFadingEdgeEnabled(true);
-        scroll.setFadingEdgeLength(Ui.dp(18));
+        ScrollView scroll = new SidePane.Scroller(a);
         scroll.setClipToPadding(false);
         scroll.setClipChildren(false);
         scroll.setPadding(Ui.dp(10), Ui.dp(8), Ui.dp(10), Ui.dp(8));
-        list = new LinearLayout(a);
-        list.setOrientation(LinearLayout.VERTICAL);
-        list.setClipChildren(false);
+        list = new SidePane.Group(a);
         scroll.addView(list, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         sl.topMargin = Ui.dp(2);
         sl.leftMargin = sl.rightMargin = -Ui.dp(10);
         col.addView(scroll, sl);
         addView(col, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        setVisibility(View.GONE);
-        setContentDescription(act.getString(R.string.bluetooth));
-        hold = new GlassFrame.Hold(this, () -> (list.getChildCount() > 0 ? list.getChildAt(0) : toggle).requestFocus());
-        way = new GlassFrame.Way(this, GlassFrame.sheetAt(this));
     }
 
     private void ensureBluetooth() {
@@ -243,6 +220,7 @@ final class BtSheet extends GlassFrame {
     }
 
     void open() {
+        ensureContent();
         closing = false;
         ensureBluetooth();
         setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
@@ -392,11 +370,10 @@ final class BtSheet extends GlassFrame {
     }
 
     private void rebuild() {
+        ensureContent();
         boolean needPerm = Build.VERSION.SDK_INT >= 31 && !Compat.granted(act, "android.permission.BLUETOOTH_CONNECT");
         boolean on = btEnabled();
-        toggle.plainColor = on ? BLUE : 0x26FFFFFF;
-        toggleText.setText(on ? act.getString(R.string.on) : act.getString(R.string.off));
-        toggle.invalidate();
+        toggle.set(on);
 
         List<Dev> devs = new ArrayList<>();
         Dev active = null;
@@ -448,12 +425,12 @@ final class BtSheet extends GlassFrame {
             Pad allowRow = action(act.getString(R.string.bt_allow), "", false, false,
                     () -> host.requestPermission("android.permission.BLUETOOTH_CONNECT", 8));
             allowRow.setTag("action:bt_allow");
-            list.addView(allowRow, rowParams());
+            list.addView(allowRow, SidePane.Row.size());
         } else {
-            for (Dev d : devs) list.addView(row(d), rowParams());
+            for (Dev d : devs) list.addView(row(d), SidePane.Row.size());
         }
         if (on || needPerm) {
-            list.addView(action(act.getString(R.string.pair_new_device), "", false, true, this::openBtSettings), rowParams());
+            list.addView(action(act.getString(R.string.pair_new_device), "", false, true, this::openBtSettings), SidePane.Row.size(false, list.getChildCount() > 0));
         }
 
         wireFocus();
@@ -509,14 +486,8 @@ final class BtSheet extends GlassFrame {
         return new Intent(Settings.ACTION_SETTINGS);
     }
 
-    private static LinearLayout.LayoutParams rowParams() {
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(40));
-        p.topMargin = Ui.dp(5);
-        return p;
-    }
-
     private String deviceTag(Dev d) {
-        if (d.connected) return act.getString(R.string.connected_caps) + (d.battery >= 0 ? "  ·  " + d.battery + "%" : "");
+        if (d.connected) return act.getString(R.string.connected) + (d.battery >= 0 ? "  ·  " + d.battery + "%" : "");
         if (d.connecting) return act.getString(R.string.connecting_2);
         int dc = d.deviceClass;
         if (dc == BluetoothClass.Device.AUDIO_VIDEO_HEADPHONES
@@ -534,83 +505,35 @@ final class BtSheet extends GlassFrame {
     }
 
     private Pad row(Dev d) {
-        Pad p = new Pad(act, null, 14, 0f);
-        p.plainColor = d.connected ? 0x2630D158 : 0x14FFFFFF;
-        p.edgeLight = false;
-        p.row = true;
-        p.setTag(d.addr);
-        LinearLayout r = new LinearLayout(act);
-        r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setPadding(Ui.dp(12), 0, Ui.dp(12), 0);
-        r.addView(p.tint(ControlCenter.icon(act, R.drawable.ic_bluetooth), d.connected ? 1f : 0.75f),
-                new LinearLayout.LayoutParams(Ui.dp(16), Ui.dp(16)));
-        TextView name = p.tint(Ui.text(act, 13, Ui.semibold, 0xFFFFFFFF), 1f);
-        name.setText(d.name);
-        name.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams nl = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        nl.leftMargin = Ui.dp(10);
-        r.addView(name, nl);
-
         boolean lowBat = d.battery >= 0 && d.battery <= 20;
+        SidePane.Row p = new SidePane.Row(act, ControlCenter.icon(act, d.connected ? R.drawable.ic_check : R.drawable.ic_bluetooth),
+                d.name, null, deviceTag(d), false);
+        p.setTag(d.addr);
         if (d.battery >= 0) {
+            p.label.setMaxWidth(Ui.dp(130));
             BatteryBar bar = p.tint(new BatteryBar(act, p, d.battery, lowBat), 1f);
             LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(Ui.dp(16), Ui.dp(9));
             bl.leftMargin = Ui.dp(8);
-            bl.rightMargin = Ui.dp(6);
+            LinearLayout r = (LinearLayout) p.getChildAt(0);
             r.addView(bar, bl);
         }
-        String tag = deviceTag(d);
-        TextView t = Ui.caps(act, 6.5f, lowBat ? AMBER : 0xFFFFFFFF, 0.2f);
-        t.setShadowLayer(0, 0, 0, 0);
-        t.setText(tag);
-        if (lowBat) {
-            p.fillListener = f -> t.setTextColor(Ui.mix(AMBER, 0xFFB25900, f));
-        } else {
-            p.tint(t, d.connected ? 1f : 0.6f);
-        }
-        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        if (d.battery < 0) tl.leftMargin = Ui.dp(8);
-        r.addView(t, tl);
-        p.addView(r, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         p.onClick = () -> choose(d);
         return p;
     }
 
     private Pad action(String label, String tag, boolean live, boolean chevron, Runnable run) {
-        Pad p = new Pad(act, null, 14, 0f);
-        p.plainColor = live ? 0x2630D158 : 0x14FFFFFF;
-        p.edgeLight = false;
-        p.row = true;
+        Pad p = new SidePane.Row(act, null, label, null, tag, chevron);
         p.setTag("action:" + label);
-        LinearLayout r = new LinearLayout(act);
-        r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setPadding(Ui.dp(14), 0, Ui.dp(12), 0);
-        TextView name = p.tint(Ui.text(act, 13, Ui.semibold, 0xFFFFFFFF), 1f);
-        name.setText(label);
-        name.setEllipsize(TextUtils.TruncateAt.END);
-        Ui.shrinkToWidth(name, 10.5f);
-        r.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        if (!tag.isEmpty()) {
-            TextView t = p.tint(Ui.caps(act, 6.5f, 0xFFFFFFFF, 0.2f), 1f);
-            t.setShadowLayer(0, 0, 0, 0);
-            t.setText(tag);
-            LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            tl.leftMargin = Ui.dp(8);
-            r.addView(t, tl);
-        }
-        if (chevron) {
-            ImageView chev = p.tint(ControlCenter.icon(act, R.drawable.ic_chevron), 0.55f);
-            LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(Ui.dp(14), Ui.dp(14));
-            cl.leftMargin = Ui.dp(6);
-            r.addView(chev, cl);
-        }
-        p.addView(r, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         p.onClick = run;
         return p;
     }
 
     @SuppressWarnings("deprecation")
     private void flip() {
+        if (android.os.Build.VERSION.SDK_INT >= 33 && act.getApplicationInfo().targetSdkVersion >= 33) {
+            openBtSettings();
+            return;
+        }
         ensureBluetooth();
         BluetoothAdapter adapter = bt;
         if (adapter == null) return;
@@ -677,6 +600,38 @@ final class BtSheet extends GlassFrame {
             // no Bluetooth to ask, or not allowed to: nothing to say
         }
         return out;
+    }
+
+    /** A connected accessory and its battery, or -1 when it doesn't say. */
+    static final class Reading {
+        final String name;
+        final int battery;
+
+        Reading(String name, int battery) {
+            this.name = name;
+            this.battery = battery;
+        }
+    }
+
+    /** The headphones or speaker connected now; without any, the remote or controller that tells its battery. Off the main thread. */
+    static Reading connectedReading(android.content.Context c) {
+        Reading other = new Reading("", -1);
+        if (android.os.Build.VERSION.SDK_INT >= 31 && !Compat.granted(c, "android.permission.BLUETOOTH_CONNECT")) return other;
+        try {
+            BluetoothAdapter a = BluetoothAdapter.getDefaultAdapter();
+            Set<BluetoothDevice> bonded = a != null && a.isEnabled() ? a.getBondedDevices() : null;
+            if (bonded == null) return other;
+            for (BluetoothDevice d : bonded) {
+                String name = d != null && isConnected(d) ? d.getName() : null;
+                if (name == null || name.trim().isEmpty()) continue;
+                Reading r = new Reading(name.trim(), batteryLevel(d));
+                if (isAudio(d)) return r;
+                if (r.battery > other.battery) other = r;
+            }
+        } catch (RuntimeException ignored) {
+            // no Bluetooth to ask, or not allowed to: nothing to say
+        }
+        return other;
     }
 
     static int batteryLevel(BluetoothDevice d) {

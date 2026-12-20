@@ -110,7 +110,7 @@ public class InputDeckTest {
         run(50);
         ac.windowFocusChanged(true);
         run(2500);
-        cc = field(a, "cc");
+        cc = a.controlCenter();
     }
 
     /** The sources as if the TV had reported them, the tile and sheet filled from them. */
@@ -154,6 +154,28 @@ public class InputDeckTest {
     }
 
     @Test
+    public void sidePanelInputsReturnsToTheSameStopEvenWhenTheServiceIsLate() throws Exception {
+        start();
+        settle();
+        given(livingRoom());
+        call(a, "openCc", new Class<?>[]{boolean.class}, false);
+        cc.close(false, null);
+        cc.open(false); // the short card, as over an app
+        HorizonPanel quick = field(cc, "quick");
+        Assert.assertTrue(quick.showsInputs());
+        Assert.assertTrue(quick.device.requestFocus());
+        Assert.assertTrue(quick.device.performClick());
+        run(500);
+        Assert.assertTrue(cc.isInputsOpen());
+        call(cc, "applyInputs", new Class<?>[]{Object[].class}, (Object) null);
+        Assert.assertTrue(cc.back());
+        run(350);
+        Assert.assertTrue(quick.device.isFocused());
+        Assert.assertTrue(quick.isShown());
+        Assert.assertFalse(cc.back());
+    }
+
+    @Test
     public void theDeckKeepsThePortsOrderAndTheLiveOneHasTheFocus() throws Exception {
         start();
         given(livingRoom());
@@ -169,12 +191,10 @@ public class InputDeckTest {
         Assert.assertTrue(sheet.isOpen());
         List<Pad> cards = field(sheet, "cards");
         Assert.assertEquals(4, cards.size());
-        // two to a row, in the ports' order: the console stays first though the box is the one live
+        // one list, in the ports' order: the console stays first though the box is the one live
         ViewGroup list = field(sheet, "list");
-        Assert.assertEquals(2, list.getChildCount());
-        Assert.assertSame(cards.get(0), ((ViewGroup) list.getChildAt(0)).getChildAt(0));
-        Assert.assertSame(cards.get(1), ((ViewGroup) list.getChildAt(0)).getChildAt(1));
-        Assert.assertSame(cards.get(2), ((ViewGroup) list.getChildAt(1)).getChildAt(0));
+        Assert.assertEquals(4, list.getChildCount());
+        for (int i = 0; i < 4; i++) Assert.assertSame(cards.get(i), list.getChildAt(i));
         Assert.assertEquals("PlayStation 5, HDMI 1, On standby", cards.get(0).getContentDescription().toString());
         Assert.assertEquals("Fire TV, HDMI 2, Live", cards.get(1).getContentDescription().toString());
         // a port named only by itself says so once, not "HDMI 3, HDMI 3"
@@ -194,9 +214,8 @@ public class InputDeckTest {
         Assert.assertTrue("the focus is back on the Inputs tile", inputs.isFocused());
     }
 
-    /** HIGH: the cards come up through the sheet one after another; the last is still on its way as the first has arrived. */
     @Test
-    public void onHighTheCardsArriveOneAfterAnother() throws Exception {
+    public void onHighTheListArrivesWithTheSheet() throws Exception {
         Prefs.device(c).edit().putString("set_light", "off").commit();
         start();
         given(livingRoom());
@@ -205,11 +224,9 @@ public class InputDeckTest {
         settle();
         given(livingRoom());
         call(cc, "showInputs", new Class<?>[]{});
-        // 40 ms in: the first card has begun, the last (at 100 ms) hasn't
         run(50);
         InputSheet sheet = field(cc, "inputSheet");
         List<Pad> cards = field(sheet, "cards");
-        Assert.assertTrue("the last card waits its turn", cards.get(3).getAlpha() < 0.05f);
         run(500);
         for (Pad card : cards) {
             Assert.assertEquals(1f, card.getAlpha(), 0.001f);
@@ -237,17 +254,12 @@ public class InputDeckTest {
     }
 
     @Test
-    public void theTileShowsTheLiveDeviceAndOneDotASource() throws Exception {
+    public void theButtonSaysTheLiveDevice() throws Exception {
         start();
         given(livingRoom());
-        TextView name = field(cc, "inName"), state = field(cc, "inState");
-        Assert.assertEquals("Fire TV", name.getText().toString());
-        Assert.assertEquals("Live", state.getText().toString());
-        Object dots = field(cc, "inDots");
-        boolean[] lit = field(dots, "lit");
-        Assert.assertArrayEquals(new boolean[]{false, true, false, false}, lit);
+        Assert.assertEquals("Fire TV", String.valueOf((Object) field(cc, "inputName")));
         View inputs = field(cc, "inputs");
         String said = inputs.getContentDescription().toString();
-        Assert.assertTrue(said, said.contains("Fire TV") && said.contains(c.getResources().getQuantityString(R.plurals.n_sources, 4, 4)));
+        Assert.assertTrue(said, said.contains("Fire TV"));
     }
 }

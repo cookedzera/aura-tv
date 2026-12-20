@@ -32,9 +32,8 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Tonight's pick and the paused-music card, in both styles, at the usual text size and the larger
- * one many TVs are set to: every line fits its card (nothing shortened or clipped). And music
- * minimised leaves the small player, in both styles, whose button says Expand.
+ * Tonight's pick and the widgets, in both styles, at the usual text size and the larger
+ * one many TVs are set to: every line fits its card (nothing shortened or clipped).
  */
 @RunWith(RobolectricTestRunner.class)
 @LooperMode(LooperMode.Mode.PAUSED)
@@ -120,18 +119,6 @@ public class WidgetTextTest {
         Object stack = field(a, "stack");
         call(stack, "setSlides", new Class<?>[]{List.class}, new ArrayList<>(Collections.singletonList(pick)));
 
-        // the music card, paused, with a long title
-        AppRepo.App owner = new AppRepo.App();
-        owner.pkg = "com.spotify.tv.android";
-        owner.label = "Spotify";
-        owner.color = 0xFF1DB954;
-        MediaWatch.Playing p = new MediaWatch.Playing();
-        p.title = "Don't Stop Me Now - Remastered 2011";
-        p.by = "Queen";
-        p.pkg = owner.pkg;
-        p.art = art;
-        p.progress = 0.3f;
-        call(a, "showTodayMusic", new Class<?>[]{MediaWatch.Playing.class, AppRepo.App.class}, p, owner);
         run(1500);
 
         View root = a.getWindow().getDecorView();
@@ -144,33 +131,12 @@ public class WidgetTextTest {
         View fy = field(a, "fyW"), td = field(a, "tdW"), hub = field(a, "hubW"), sky = field(a, "skyW");
         problems(fy, "pick", out);
         problems(hub, "hub", out);
-        if (td.isShown()) problems(td, "music", out);
+        if (td.isShown()) problems(td, "today", out);
         if (sky.isShown()) problems(sky, "sky", out);
         log.append(layout).append(" at ").append(scale).append("x: ").append(fy.getWidth()).append("x").append(fy.getHeight())
                 .append(" stack, ").append(hub.getWidth()).append("x").append(hub.getHeight()).append(" hub\n");
         for (String s : out) log.append("  ").append(s).append('\n');
 
-        // music minimised: the Today card stays as the small player, its own size, button Expand
-        MediaSession session = new MediaSession(c, "t");
-        p.controller = session.getController();
-        p.playing = true;
-        set(a, "minimisedPkg", owner.pkg);
-        call(a, "layoutWidgets", new Class<?>[]{boolean.class}, false);
-        call(a, "showTodayMusic", new Class<?>[]{MediaWatch.Playing.class, AppRepo.App.class}, p, owner);
-        run(500);
-        List<?> row = field(a, "widgets");
-        Assert.assertTrue("the small player is there (" + layout + ")", row.contains(td));
-        Assert.assertEquals(View.VISIBLE, td.getVisibility());
-        List<String> miniOut = new ArrayList<>();
-        problems(td, "music-mini", miniOut);
-        for (String s : miniOut) log.append("  ").append(s).append('\n');
-        out.addAll(miniOut);
-        TextView chip = field(a, "tdChipText");
-        Assert.assertEquals("Expand", chip.getText().toString());
-        if (layout.equals("tvos") && row.size() == 1) Assert.assertEquals("its own size, not stretched", 200f, td.getWidth() / a.getResources().getDisplayMetrics().density, 1f);
-        set(a, "minimisedPkg", null);
-        call(a, "layoutWidgets", new Class<?>[]{boolean.class}, false);
-        session.release();
         ac.pause().stop().destroy();
         RuntimeEnvironment.setFontScale(1f);
         return out;

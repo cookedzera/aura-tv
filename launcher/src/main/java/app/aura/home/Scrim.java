@@ -137,14 +137,21 @@ final class Scrim extends View {
         return Math.round(255 * (0.6f + 0.4f * t));
     }
 
-    /** A little past the edges (the gradients clamp): baked into a photograph, the edge pixels' neighbours are shaded too. */
-    private static void layers(Canvas c, Paint side, Paint floor, Paint top, Paint vignette, boolean cinema) {
+    /**
+     * A little past the edges (the gradients clamp): baked into a photograph, the edge pixels' neighbours
+     * are shaded too. Each only as far as it shades anything: at full size on a slow chip, the clear
+     * parts of four gradients were most of their cost.
+     */
+    private static void layers(Canvas c, Paint side, Paint floor, Paint top, Paint vignette, boolean cover, boolean cinema) {
         if (!cinema) {
-            c.drawRect(-1, -1, BW + 1, BH + 1, vignette);
-            c.drawRect(-1, -1, BW + 1, BH + 1, side);
+            // clear within 0.48 of the width from the middle: only the two ends are ever darker
+            float clear = (float) Math.sqrt(BW * 0.48f * BW * 0.48f - (BH / 2f + 1) * (BH / 2f + 1)) - 1;
+            c.drawRect(-1, -1, BW / 2f - clear, BH + 1, vignette);
+            c.drawRect(BW / 2f + clear, -1, BW + 1, BH + 1, vignette);
+            c.drawRect(-1, -1, BW * 0.66f + 1, BH + 1, side);
         }
-        c.drawRect(-1, -1, BW + 1, BH + 1, floor);
-        c.drawRect(-1, -1, BW + 1, BH + 1, top);
+        c.drawRect(-1, BH * (cinema ? 0.62f : cover ? 0.35f : 0.48f) - 1, BW + 1, BH + 1, floor);
+        c.drawRect(-1, -1, BW + 1, BH * (cinema ? 0.12f : 0.26f) + 1, top);
     }
 
     @Override
@@ -169,7 +176,7 @@ final class Scrim extends View {
         floor.setAlpha(fa);
         top.setAlpha(ta);
         baked.eraseColor(0);
-        layers(bakedCanvas, side, floor, top, vignette, cinema);
+        layers(bakedCanvas, side, floor, top, vignette, cover, cinema);
         return true;
     }
 
@@ -193,7 +200,7 @@ final class Scrim extends View {
         t.setAlpha(topAlpha(lumaTop));
         c.save();
         c.scale(w / (float) BW, h / (float) BH);
-        layers(c, s, f, t, v, cinema);
+        layers(c, s, f, t, v, cover, cinema);
         c.restore();
         if (!cinema) {
             Paint g = new Paint();

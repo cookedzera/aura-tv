@@ -37,7 +37,7 @@ public class CoverTest {
         int before = views(svc).size();
         HomeCover.show(svc);
         ShadowLooper.idleMainLooper(200, TimeUnit.MILLISECONDS);
-        if (!HomeCover.needed()) {
+        if (!HomeCover.needed(org.robolectric.RuntimeEnvironment.getApplication())) {
             // Android 10 and later: nothing to cover
             assertEquals(before, views(svc).size());
             return;

@@ -68,6 +68,7 @@ public class CardConsistencyTest {
 
     public static final class TvStub extends ContentProvider {
         static File artFile;
+        static boolean emptyScoped;
         static final List<Map<String, Object>> watchNext = new ArrayList<>();
         static final List<Map<String, Object>> previews = new ArrayList<>();
         static final List<Map<String, Object>> channels = new ArrayList<>();
@@ -91,6 +92,7 @@ public class CardConsistencyTest {
                 src = watchNext;
             } else if (path != null && path.contains("preview")) {
                 previewQueries.incrementAndGet();
+                if (emptyScoped && uri.getQueryParameter("package") != null) return new MatrixCursor(projection);
                 src = previews;
             } else {
                 channelQueries.incrementAndGet();
@@ -115,6 +117,20 @@ public class CardConsistencyTest {
         @Override public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) { return 0; }
     }
 
+    @Test
+    public void emptyScopedProviderRetriesAndKeepsOnlyRequestedVisibleTitles() {
+        TvStub.emptyScoped = true;
+        TvStub.previews.add(previewRow(10L, APP_A, "Wrong app", 30000L, 60000L, null, null, null, null));
+        Map<String, Object> hidden = previewRow(11L, APP_B, "Dismissed", 30000L, 60000L, null, null, null, null);
+        hidden.put("browsable", 0);
+        TvStub.previews.add(hidden);
+        TvStub.previews.add(previewRow(11L, APP_B, "Right app", 30000L, 60000L, null, null, null, null));
+        List<Continue.Item> items = Continue.previews(c, APP_B, 4);
+        Assert.assertEquals(1, items.size());
+        Assert.assertEquals("Right app", items.get(0).title);
+        Assert.assertEquals(2, TvStub.previewQueries.get());
+    }
+
     @Before
     public void setUp() throws Exception {
         c = RuntimeEnvironment.getApplication();
@@ -133,6 +149,7 @@ public class CardConsistencyTest {
         TvStub.channels.clear();
         TvStub.watchNextQueries.set(0);
         TvStub.previewQueries.set(0);
+        TvStub.emptyScoped = false;
         TvStub.channelQueries.set(0);
         Robolectric.buildContentProvider(TvStub.class).create(TvContract.AUTHORITY);
 

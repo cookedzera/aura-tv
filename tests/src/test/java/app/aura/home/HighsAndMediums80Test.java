@@ -183,11 +183,11 @@ public class HighsAndMediums80Test {
             Assert.assertNotSame("behindCc() must never hide tvosAerial SurfaceView", aerial, v);
         }
 
-        // Open Control Center and wait past hideHomeViews (FROST_MS + 30): home hides, tvosAerial stays VISIBLE & paused.
+        // Home stays in sight beside Control Center; tvosAerial stays VISIBLE & paused.
         call(a, "openCc", new Class<?>[]{boolean.class}, false);
         run(600);
         View home = field(a, "home");
-        Assert.assertEquals("home hidden behind opaque Control Center frost", View.INVISIBLE, home.getVisibility());
+        Assert.assertEquals("home stays in sight beside the pane", View.VISIBLE, home.getVisibility());
         Assert.assertEquals("tvosAerial remains VISIBLE so Surface is not destroyed", View.VISIBLE, aerial.getVisibility());
         Assert.assertEquals("tvosAerial paused while Control Center is open", true, field(a, "tvosAerialPaused"));
 

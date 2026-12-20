@@ -24,15 +24,24 @@ public class Boot extends BroadcastReceiver {
             return;
         }
         if (!Intent.ACTION_BOOT_COMPLETED.equals(act)) return;
+        if (android.provider.Settings.Global.getInt(app.getContentResolver(), "boot_count", -1) < 0) {
+            android.content.SharedPreferences p = Prefs.device(app);
+            p.edit().putInt(HomeRole.BOOTS, p.getInt(HomeRole.BOOTS, 0) + 1).apply();
+        }
         Power.restoreVolume(app);
         Bedtime.reschedule(app);
         // the TV went off in the moment the service was being switched off and on again: back on,
         // unless it was switched off for good meanwhile
+        boolean healed = false;
         if (Prefs.device(app).getBoolean("keys_healing", false)) {
-            if (HomeKeys.wanted(app)) HomeKeys.set(app, true);
+            if (HomeKeys.wanted(app)) HomeKeys.set(app, true, true);
             Prefs.device(app).edit().putBoolean("keys_healing", false).apply();
-            return;
+            healed = true;
         }
+        // a restart wipes the alarms: the look every 15 minutes is set again now, not only six seconds
+        // in (see AuraApp), which a TV short of memory may not give Aura. Off the main thread: it's busy
+        new SafeThread(() -> DailyJob.healing(app, HomeKeys.wanted(app)), "healing").start();
+        if (healed) return;
         if (!HomeKeys.wanted(app) || HomeRole.held(app) || !HomeKeys.takeover(app)) return;
         if (!HomeKeys.on(app)) {
             // back on only where Aura's own switching left it off; taken off by anyone else, it stays off

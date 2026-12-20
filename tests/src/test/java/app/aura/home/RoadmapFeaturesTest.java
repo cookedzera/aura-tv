@@ -600,13 +600,9 @@ public class RoadmapFeaturesTest {
         Assert.assertFalse(Prefs.accessibilityPresetOn(c));
         Assert.assertEquals(1f, Ui.textScale, 0.001f);
 
-        // HomeActivity: Settings subpages (a11y, actions, bedtime) open cleanly and Mini-Player pill starts hidden
+        // HomeActivity: Settings subpages (a11y, actions, bedtime) open cleanly
         HomeActivity a = startHome();
         run(800);
-        View miniPill = field(a, "miniPill");
-        Assert.assertNotNull(miniPill);
-        Assert.assertEquals("Mini-Player pill is hidden when nothing plays", View.GONE, miniPill.getVisibility());
-
         SettingsPanel settings = field(a, "settings");
         for (String pg : new String[]{"a11y", "actions", "bedtime"}) {
             settings.open(pg);
@@ -618,7 +614,7 @@ public class RoadmapFeaturesTest {
         }
 
         // ControlCenter QuickActionsSheet opens and closes cleanly
-        ControlCenter cc = field(a, "cc");
+        ControlCenter cc = a.controlCenter();
         cc.open(false);
         run(300);
         cc.openQuickActions();

@@ -143,11 +143,13 @@ public class PanelReviewTest {
         run(50);
         home.windowFocusChanged(true);
         run(2500);
-        return field(home.get(), "cc");
+        return home.get().controlCenter();
     }
 
     private void openCc() throws Exception {
         call(home.get(), "openCc", new Class<?>[]{boolean.class}, false);
+        ControlCenter cc = home.get().controlCenter();
+        cc.allControls();
     }
 
     private Notification note(String title, String text) {
@@ -168,12 +170,6 @@ public class PanelReviewTest {
         Assume.assumeFalse("the simulated TV left touch mode", v.isInTouchMode());
     }
 
-    private static int shown(View[] rows) {
-        int n = 0;
-        for (View r : rows) if (r.isShown()) n++;
-        return n;
-    }
-
     /** Where {@code v}'s foot is laid out in the panel, its scale and movement aside. */
     private static int foot(View v, View panel) {
         int y = v.getBottom();
@@ -181,27 +177,7 @@ public class PanelReviewTest {
         return y;
     }
 
-    /** Each row on show ends inside the title-safe area; one is put away only when it wouldn't; the notes on none are counted. */
-    private void fits(ControlCenter cc, Pad[] rows, View header, TextView cap, int notes) {
-        int safe = Ui.dp(Ui.TEXT_SAFE_Y);
-        for (Pad r : rows) {
-            // never squeezed: the column's last child held to what's left would spill its rows past its foot
-            if (r.isShown()) Assert.assertTrue("a row on show ends inside its column", foot(r, cc.panel) <= header.getBottom());
-            if (r.isShown()) Assert.assertTrue("a row on show ends inside the title-safe area: foot " + foot(r, cc.panel) + ", panel "
-                    + cc.panel.getHeight() + ", safe " + safe + ", column " + header.getTop() + "-" + header.getBottom(),
-                    foot(r, cc.panel) <= cc.panel.getHeight() - safe);
-        }
-        int on = shown(rows);
-        ViewGroup.MarginLayoutParams p = (ViewGroup.MarginLayoutParams) rows[0].getLayoutParams();
-        if (on < Math.min(rows.length, notes)) {
-            Assert.assertTrue("put away only for want of room", header.getHeight() + p.topMargin + p.height > cc.panel.getHeight() - 2 * safe);
-        }
-        String want = c.getString(R.string.notifications)
-                + (notes > on ? "  ·  " + c.getResources().getQuantityString(R.plurals.n_more_caps, notes - on, notes - on) : "");
-        Assert.assertEquals("the notifications on no row are counted", want, cap.getText().toString());
-    }
-
-    /** The VPN pill on show, Tonight's pick on, four notifications: no row past the screen's foot, nor a stop for the focus. */
+    /** Tonight's pick on, four notifications: no stop for the focus past the screen's foot. */
     private void notesFitTheScreen() throws Exception {
         connect(note("Episode 4 is ready", "Severance"), note("3 new films", "Added to your list"),
                 note("Download finished", "Season 2"), note("Recording tonight", "20:15 on BBC One"));
@@ -210,41 +186,26 @@ public class PanelReviewTest {
         set(cc, "nextPick", new Picks.Pick(new JSONObject().put("name", "Severance").put("line", "Drama  ·  2022")
                 .put("about", "Mark leads a team of office workers whose memories have been surgically divided.")));
         openCc();
-        Pad[] rows = field(cc, "noteRows");
-        until(() -> rows[0].isShown());
+        View card = field(cc, "noteCard"), pick = field(cc, "pick");
+        SidePane.Scroller list = field(cc, "boardScroll");
+        until(card::isShown);
         settle();
-        View pick = field(cc, "pick"), pill = field(cc, "vpnPill"), header = field(cc, "header");
-        TextView info = field(cc, "info"), cap = field(cc, "notesCap");
-        Assert.assertTrue("Tonight's pick on show", pick.isShown());
-        pill.setVisibility(View.VISIBLE);
-        String one = "Clear, 14° outside.", two = one + "\n4 new photos on the wall", three = two + "\n2 h 10 m in apps today";
-        for (String line : new String[]{one, two, three}) {
-            info.setText(line);
-            run(48);
-            fits(cc, rows, header, cap, 4);
+        Assert.assertTrue("one card for the newest, the rest counted", Pad.spoken(card).toString().contains("+3"));
+        Assert.assertTrue("the pane ends on the screen", foot(list, cc.panel) <= cc.panel.getHeight());
+
+        // DOWN all the way: every stop is on show and on the screen
+        leaveTouchMode(card);
+        Assert.assertTrue(card.isFocused());
+        View focus = card;
+        for (int n = 0; n < 14; n++) {
+            cc.handleKey(KeyEvent.KEYCODE_DPAD_DOWN, focus);
+            run(400);
+            focus = home.get().getWindow().getCurrentFocus();
+            Assert.assertTrue("DOWN lands on something on show", focus != null && focus.isShown());
+            int foot = foot(focus, cc.panel) - list.getScrollY();
+            Assert.assertTrue("and on the screen: " + foot, foot <= cc.panel.getHeight());
         }
-        info.setText(two);
-        run(48);
-        Assert.assertTrue("with the pill and the pick, the third row has no room", shown(rows) < 3);
-        int before = shown(rows);
-
-        // DOWN from the lowest row on show stays on what's on the screen
-        View last = rows[before - 1];
-        leaveTouchMode(last);
-        Assert.assertTrue(last.isFocused());
-        run(48);
-        cc.handleKey(KeyEvent.KEYCODE_DPAD_DOWN, last);
-        run(48);
-        View focus = home.get().getWindow().getCurrentFocus();
-        Assert.assertTrue("DOWN lands on something on show", focus != null && focus.isShown());
-        Assert.assertTrue("and on the screen", foot(focus, cc.panel) <= cc.panel.getHeight());
-
-        // the room back (no pill, one line): the row put away comes back
-        pill.setVisibility(View.GONE);
-        info.setText(one);
-        run(48);
-        fits(cc, rows, header, cap, 4);
-        Assert.assertTrue("a row comes back with the room", shown(rows) > before);
+        Assert.assertTrue("Tonight's pick is in the list", pick.isShown());
     }
 
     @Test

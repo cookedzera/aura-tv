@@ -137,7 +137,12 @@ final class ProfilePicker extends FrameLayout {
         setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
         animate().cancel();
         animate().alpha(0f).setDuration(Ui.calm() ? Ui.CLOSE : 220).setStartDelay(0).setInterpolator(Ui.SOFT).withEndAction(() -> {
-            if (!shown) setVisibility(GONE);
+            if (!shown) {
+                setVisibility(GONE);
+                row.removeAllViews();
+                faces.clear();
+                picks.clear();
+            }
         }).start();
     }
 

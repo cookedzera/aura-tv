@@ -137,7 +137,9 @@ final class Renderer {
     private volatile ServerSocket http;
     private volatile MulticastSocket ssdp;
     private volatile Thread starter;
+    private volatile Thread announcer;
     private volatile boolean on;
+    private volatile boolean asleep;
     private WifiManager.MulticastLock lock;
 
     private static final class Sub {
@@ -237,20 +239,7 @@ final class Renderer {
                     }
                 }
             }, "dlna-http").start();
-            WifiManager wm = (WifiManager) app.getSystemService(Context.WIFI_SERVICE);
-            if (wm != null) {
-                synchronized (lockGuard) {
-                    if (!on || running != this) return;
-                    try {
-                        WifiManager.MulticastLock ml = wm.createMulticastLock("aura-dlna");
-                        ml.setReferenceCounted(false);
-                        ml.acquire();
-                        lock = ml;
-                    } catch (SecurityException ignored) {
-                    } catch (RuntimeException ignored) {
-                    }
-                }
-            }
+            if (!asleep) acquireLock();
             if (!on || running != this) return;
             MulticastSocket ms = joinSsdp();
             if (ms == null) return;
@@ -261,7 +250,9 @@ final class Renderer {
             ssdp = ms;
             started = true;
             new SafeThread(this::listen, "dlna-ssdp").start();
-            new SafeThread(this::announce, "dlna-notify").start();
+            Thread ann = new SafeThread(this::announce, "dlna-notify");
+            announcer = ann;
+            ann.start();
         } catch (IOException e) {
             Trouble.caught("DLNA", e);
         } finally {
@@ -279,6 +270,39 @@ final class Renderer {
                 pool.shutdown();
                 events.shutdownNow();
             }
+        }
+    }
+
+    private void acquireLock() {
+        WifiManager wm = (WifiManager) app.getSystemService(Context.WIFI_SERVICE);
+        if (wm == null) return;
+        synchronized (lockGuard) {
+            if (!on || asleep || running != this) return;
+            if (lock != null && lock.isHeld()) return;
+            try {
+                WifiManager.MulticastLock ml = wm.createMulticastLock("aura-dlna");
+                ml.setReferenceCounted(false);
+                ml.acquire();
+                lock = ml;
+            } catch (SecurityException ignored) {
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    /** Releases the Wi-Fi multicast lock during TV standby so the radio can filter broadcasts, re-acquiring on wake. */
+    static void standby(boolean off) {
+        final Renderer r = running;
+        if (r == null || r.asleep == off) return;
+        r.asleep = off;
+        if (off) {
+            r.releaseLock();
+        } else if (r.on && !r.pool.isShutdown()) {
+            // and phones are told it's there again: in standby it stopped saying so
+            r.pool.execute(() -> {
+                r.acquireLock();
+                if (r.on && r.ssdp != null) r.notifyAll("ssdp:alive");
+            });
         }
     }
 
@@ -334,6 +358,8 @@ final class Renderer {
         on = false;
         Thread t = starter;
         if (t != null && t != Thread.currentThread()) t.interrupt();
+        Thread a = announcer;
+        if (a != null && a != Thread.currentThread()) a.interrupt();
         main.removeCallbacksAndMessages(null);
         notifyAll("ssdp:byebye");
         close(ssdp);
@@ -405,8 +431,8 @@ final class Renderer {
     private void announce() {
         try {
             while (on) {
-                notifyAll("ssdp:alive");
-                for (int i = 0; i < 600 && on; i++) Thread.sleep(1000);
+                if (!asleep) notifyAll("ssdp:alive");
+                Thread.sleep(600_000L);
             }
         } catch (InterruptedException ignored) {
         }

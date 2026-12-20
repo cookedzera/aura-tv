@@ -143,8 +143,12 @@ final class AuraLink {
     private static final Object PAIR_LOCK = new Object();
 
     private static final String[] YOUTUBE_CLIENTS = {
+            "org.smarttube.stable",
+            "org.smarttube.beta",
+            "app.smarttube.fdroid",
             "com.liskovsoft.smarttubetv",
             "com.liskovsoft.smarttubetv.beta",
+            "com.teamsmart.videomanager.tv",
             "io.gh.reisxd.tizentube.cobalt",
             "com.google.android.youtube.tv",
             "com.amazon.firetv.youtube",
@@ -691,16 +695,6 @@ final class AuraLink {
         return new AuthPeer(deviceId, ts, key);
     }
 
-    static JSONObject encryptSecret(byte[] key, String deviceId, long ts, String secret) throws GeneralSecurityException, JSONException {
-        byte[] iv = new byte[12];
-        RNG.nextBytes(iv);
-        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
-        cipher.updateAAD((deviceId + ":" + ts).getBytes(StandardCharsets.UTF_8));
-        byte[] ct = cipher.doFinal(secret.getBytes(StandardCharsets.UTF_8));
-        return new JSONObject().put("iv", toHex(iv)).put("ct", toHex(ct));
-    }
-
     static String decryptSecret(byte[] key, String deviceId, long ts, String ivHex, String ctHex) throws GeneralSecurityException {
         byte[] iv = fromHex(ivHex);
         byte[] ct = fromHex(ctHex);
@@ -980,8 +974,14 @@ final class AuraLink {
             }
         }
         caps.put("youtubeClients", ytClients);
-        caps.put("hasSmartTube", installed.contains("com.liskovsoft.smarttubetv")
-                || installed.contains("com.liskovsoft.smarttubetv.beta"));
+        boolean hasSmartTube = false;
+        for (String p : installed) {
+            if (PlayerApps.isSmartTube(p)) {
+                hasSmartTube = true;
+                break;
+            }
+        }
+        caps.put("hasSmartTube", hasSmartTube);
         caps.put("hasYouTube", installed.contains("com.google.android.youtube.tv")
                 || installed.contains("com.amazon.firetv.youtube")
                 || installed.contains("com.google.android.youtube"));
@@ -1147,6 +1147,7 @@ final class AuraLink {
         String url = req.optString("url", "").trim();
         String title = req.optString("title", "").trim();
         String imdbId = req.optString("imdbId", "").trim();
+        String mediaType = req.optString("type", "").trim();
 
         // Direct video/audio stream sent to Aura's built-in Cast player
         // only a stream off the network: never a file or another app's content on the TV
@@ -1163,7 +1164,7 @@ final class AuraLink {
             return new JSONObject().put("ok", true).put("tier", "aura_cast");
         }
 
-        Intent built = buildTitleIntent(c, pkg, title, imdbId, url);
+        Intent built = buildTitleIntent(c, pkg, title, imdbId, url, mediaType);
         if (built == null) {
             return new JSONObject().put("ok", false).put("error", "nothing_resolves");
         }
@@ -1197,6 +1198,14 @@ final class AuraLink {
      * is empty) for a movie/show title, IMDb ID, or shared link. Shared by AuraLink and WatchScreen.
      */
     static Intent buildTitleIntent(Context c, String pkg, String title, String imdbId, String deepUrl) {
+        return buildTitleIntent(c, pkg, title, imdbId, deepUrl, null);
+    }
+
+    /**
+     * Resolves the deepest intent supported by {@code pkg} (or the best installed app when {@code pkg}
+     * is empty) for a movie/show title, IMDb ID, or shared link. Shared by AuraLink and WatchScreen.
+     */
+    static Intent buildTitleIntent(Context c, String pkg, String title, String imdbId, String deepUrl, String mediaType) {
         PackageManager pm = c.getPackageManager();
         if (pkg != null && !pkg.isEmpty() && (!isPackageInstalled(pm, pkg) || !HomeKeys.allowed(c, pkg))) {
             return null;
@@ -1206,6 +1215,9 @@ final class AuraLink {
         if (deepUrl != null && !deepUrl.isEmpty()) {
             String normalized = normalizeUrlForTv(deepUrl, pkg);
             Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(normalized));
+            if ("com.netflix.ninja".equals(pkg) && normalized.toLowerCase(Locale.ROOT).contains("netflix.com/")) {
+                view.putExtra("source", "30");
+            }
             if (pkg != null && !pkg.isEmpty()) {
                 view.setPackage(pkg);
                 if (resolves(pm, view)) return view;
@@ -1235,9 +1247,10 @@ final class AuraLink {
             }
         }
 
-        // 2. Stremio direct IMDb title deep-link (stremio:///detail/movie/tt...)
+        // 2. Stremio direct IMDb title deep-link (stremio:///detail/movie/tt... or /series/tt...)
         if ("com.stremio.one".equals(pkg) && imdbId != null && imdbId.startsWith("tt")) {
-            Intent st = new Intent(Intent.ACTION_VIEW, Uri.parse("stremio:///detail/movie/" + imdbId)).setPackage(pkg);
+            String stType = isSeriesType(mediaType) ? "series" : "movie";
+            Intent st = new Intent(Intent.ACTION_VIEW, Uri.parse("stremio:///detail/" + stType + "/" + imdbId)).setPackage(pkg);
             if (resolves(pm, st)) return st;
         }
 
@@ -1281,28 +1294,44 @@ final class AuraLink {
         return null;
     }
 
+    private static boolean isSeriesType(String mediaType) {
+        return mediaType != null && ("tv".equalsIgnoreCase(mediaType)
+                || "series".equalsIgnoreCase(mediaType)
+                || "show".equalsIgnoreCase(mediaType));
+    }
+
     private static Intent findInPreviewPrograms(Context c, String pkg, String title) {
-        String needle = title.trim().toLowerCase(Locale.ROOT);
+        String needle = Continue.key(title);
+        if (needle.isEmpty()) return null;
+        Intent hit = findInTvUri(c, TvContract.WatchNextPrograms.CONTENT_URI, pkg, needle);
+        return hit != null ? hit : findInTvUri(c, TvContract.PreviewPrograms.CONTENT_URI, pkg, needle);
+    }
+
+    private static Intent findInTvUri(Context c, Uri tableUri, String pkg, String needle) {
         String[] cols = {
                 TvContract.PreviewPrograms.COLUMN_TITLE,
                 TvContract.PreviewPrograms.COLUMN_PACKAGE_NAME,
                 TvContract.PreviewPrograms.COLUMN_INTENT_URI
         };
-        try (Cursor cur = c.getContentResolver().query(TvContract.PreviewPrograms.CONTENT_URI, cols, null, null, null)) {
+        try (Cursor cur = Continue.shown(c, tableUri, cols, null)) {
             if (cur == null) return null;
             Intent partial = null;
             while (cur.moveToNext()) {
+                if (Continue.removed(cur, cols.length)) continue;
                 String t = cur.getString(0);
                 String p = cur.getString(1);
                 String uri = cur.getString(2);
                 if (t == null || uri == null || (pkg != null && !pkg.isEmpty() && !pkg.equals(p))) continue;
                 if (p != null && !HomeKeys.allowed(c, p)) continue;
-                String low = t.trim().toLowerCase(Locale.ROOT);
-                if (low.equals(needle)) {
-                    return Intent.parseUri(uri, Intent.URI_INTENT_SCHEME);
+                String rowKey = Continue.key(t);
+                if (rowKey.isEmpty()) continue;
+                if (rowKey.equals(needle)) {
+                    Intent parsed = Continue.parseTvIntent(c, uri, p);
+                    if (parsed != null) return parsed;
                 }
-                if (partial == null && (low.contains(needle) || needle.contains(low))) {
-                    partial = Intent.parseUri(uri, Intent.URI_INTENT_SCHEME);
+                int minLen = Math.min(rowKey.length(), needle.length());
+                if (partial == null && minLen >= 4 && (rowKey.contains(needle) || needle.contains(rowKey))) {
+                    partial = Continue.parseTvIntent(c, uri, p);
                 }
             }
             return partial;
@@ -1315,6 +1344,23 @@ final class AuraLink {
         if (url == null) return null;
         try {
             Uri u = Uri.parse(url);
+            String scheme = u.getScheme() != null ? u.getScheme().toLowerCase(Locale.ROOT) : "";
+            if ("vnd.youtube".equals(scheme) || "vnd.youtube.launch".equals(scheme)) {
+                String v = u.isHierarchical() ? u.getQueryParameter("v") : null;
+                if (Continue.isYoutubeVideoId(v)) return v;
+                String host = u.getHost();
+                if (Continue.isYoutubeVideoId(host)) return host;
+                String ssp = u.getSchemeSpecificPart();
+                if (ssp != null) {
+                    if (ssp.startsWith("//")) ssp = ssp.substring(2);
+                    int q = ssp.indexOf('?');
+                    if (q >= 0) ssp = ssp.substring(0, q);
+                    int s = ssp.indexOf('/');
+                    if (s >= 0) ssp = ssp.substring(0, s);
+                    if (Continue.isYoutubeVideoId(ssp)) return ssp;
+                }
+                return null;
+            }
             String host = u.getHost();
             if (host == null) return null;
             host = host.toLowerCase(Locale.ROOT);
@@ -1399,7 +1445,7 @@ final class AuraLink {
             case "back": return keyResult(sendBack(c));
             case "home": return keyResult(sendHome(c));
             case "live_cc":
-                MAIN.post(() -> LivePanel.show(c, false, true));
+                MAIN.post(() -> HomeKeys.controls(c, true));
                 return keyResult(true);
             case "inputs_sheet":
                 MAIN.post(() -> LivePanel.show(c, true, true));
@@ -1442,15 +1488,7 @@ final class AuraLink {
                 ok[0] = Power.canSleep(c);
                 return keyResult(ok[0]);
             case "quiet_screen":
-                MAIN.post(() -> {
-                    Intent i = new Intent(c, LivePanel.class)
-                            .putExtra("quiet", true)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
-                    try {
-                        c.startActivity(i);
-                    } catch (RuntimeException ignored) {
-                    }
-                });
+                MAIN.post(() -> HomeKeys.quiet(c));
                 return keyResult(true);
             case "fire_settings":
                 return keyResult(openSystemSettingsDirect(c));
@@ -1499,6 +1537,11 @@ final class AuraLink {
     }
 
     private static boolean sendKey(Context c, int keyCode, boolean longPress) {
+        // the quick controls over an app have no window focus, so a sent key would go to the app
+        if (QuickLayer.isShowing() && QuickLayer.ours(keyCode)) {
+            MAIN.post(() -> QuickLayer.press(keyCode));
+            return true;
+        }
         UiBridge b = uiBridge;
         if (b != null && b.dispatchKey(keyCode, longPress)) return true;
         if (Adb.on(c)) {
@@ -1511,6 +1554,7 @@ final class AuraLink {
     }
 
     private static boolean sendBack(Context c) {
+        if (QuickLayer.isShowing()) return sendKey(c, KeyEvent.KEYCODE_BACK, false);
         UiBridge b = uiBridge;
         if (b != null && b.dispatchKey(KeyEvent.KEYCODE_BACK, false)) return true;
         if (HomeKeys.performBack()) return true;
@@ -1582,6 +1626,8 @@ final class AuraLink {
     private static JSONObject freeBackgroundMemory(Context c) throws JSONException {
         ActivityManager am = Compat.svc(c, ActivityManager.class);
         if (am == null) return new JSONObject().put("ok", false);
+        // Android 14 limits killBackgroundProcesses to the caller's own apps.
+        if (Build.VERSION.SDK_INT >= 34) return new JSONObject().put("ok", false).put("error", "unsupported");
         ActivityManager.MemoryInfo before = new ActivityManager.MemoryInfo();
         am.getMemoryInfo(before);
 

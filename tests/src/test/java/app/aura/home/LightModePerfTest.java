@@ -233,7 +233,7 @@ public class LightModePerfTest {
             call(home, "applyLight", new Class<?>[0]);
             call(home, "openSettingsNow", new Class<?>[]{String.class}, new Object[]{null});
             Assert.assertEquals("HIGH mode fades Settings panel from 0", 0f, settings.panel.getAlpha(), 1e-4f);
-            Assert.assertEquals("HIGH mode waits 300 ms before hiding home", View.VISIBLE, homeView.getVisibility());
+            Assert.assertEquals("HIGH mode leaves Home visible during the entrance", View.VISIBLE, homeView.getVisibility());
             for (int t = 0; t < 350; t += 16) org.robolectric.shadows.ShadowLooper.idleMainLooper(16, java.util.concurrent.TimeUnit.MILLISECONDS);
             Assert.assertEquals(View.INVISIBLE, homeView.getVisibility());
             call(home, "closeSettings", new Class<?>[0]);
@@ -381,6 +381,18 @@ public class LightModePerfTest {
         }
     }
 
+    private static void setBar(ControlCenter.Slider s, float shown) throws Exception {
+        Field f = SidePane.Bar.class.getDeclaredField("shown");
+        f.setAccessible(true);
+        f.setFloat(s, shown);
+    }
+
+    private static ValueAnimator barAnim(ControlCenter.Slider s) throws Exception {
+        Field f = SidePane.Bar.class.getDeclaredField("anim");
+        f.setAccessible(true);
+        return (ValueAnimator) f.get(s);
+    }
+
     @Test
     public void controlCenterSliderSkipsClipPathAndPadAlignsFocusInLightMode() throws Exception {
         install("demo.a1", "Alpha", ApplicationInfo.CATEGORY_VIDEO);
@@ -403,17 +415,22 @@ public class LightModePerfTest {
             HomeActivity home = ac.get();
             for (int t = 0; t < 300; t += 16) org.robolectric.shadows.ShadowLooper.idleMainLooper(16, java.util.concurrent.TimeUnit.MILLISECONDS);
 
-            ControlCenter cc = field(home, "cc");
+            ControlCenter cc = home.controlCenter();
             ControlCenter.Slider slider = findViewByType(cc.panel, ControlCenter.Slider.class);
             Pad pad = findViewByType(cc.panel, Pad.class);
             Assert.assertNotNull(slider);
             Assert.assertNotNull(pad);
+            cc.open(false);
+            setBar(slider, 0.99f);
+            call(slider, "sync", new Class<?>[0]);
+            Assert.assertNull("no animations for a hidden slider", barAnim(slider));
+            cc.allControls();
 
-            slider.measure(View.MeasureSpec.makeMeasureSpec(84, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(180, View.MeasureSpec.EXACTLY));
-            slider.layout(0, 0, 84, 180);
+            slider.measure(View.MeasureSpec.makeMeasureSpec(Ui.dp(84), View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(Ui.dp(182), View.MeasureSpec.EXACTLY));
+            slider.layout(0, 0, Ui.dp(84), Ui.dp(182));
 
-            final int[] counts = new int[2]; // [0]=clipPath, [1]=clipRect
+            final int[] counts = new int[2]; // path clips, rectangular clips
             android.graphics.Canvas rec = new android.graphics.Canvas() {
                 @Override
                 public boolean clipPath(android.graphics.Path path) {
@@ -428,15 +445,15 @@ public class LightModePerfTest {
                 }
             };
 
-            // Light mode: Slider avoids clipPath in favor of scissor clipRect + rounded rects, shorter anim
+            // The filled part and the rest are cut with plain rectangles, which cost a weak GPU nothing.
             Ui.light = true;
-            set(slider, "shown", 0.5f);
+            setBar(slider, 0.5f);
             slider.onDraw(rec);
-            Assert.assertEquals("Light mode skips Canvas.clipPath on Slider", 0, counts[0]);
-            Assert.assertTrue("Light mode clips Slider fill via clipRect", counts[1] > 0);
-            set(slider, "shown", 0.99f);
+            Assert.assertEquals("no Canvas.clipPath on Slider", 0, counts[0]);
+            Assert.assertEquals("the lit part and the dark part", 2, counts[1]);
+            setBar(slider, 0.99f);
             call(slider, "sync", new Class<?>[0]);
-            ValueAnimator sAnim = field(slider, "anim");
+            ValueAnimator sAnim = barAnim(slider);
             Assert.assertNotNull(sAnim);
             Assert.assertEquals(Ui.CTRL_SCALE_IN, sAnim.getDuration());
             sAnim.cancel();
@@ -458,18 +475,18 @@ public class LightModePerfTest {
             Assert.assertEquals(Ui.CTRL_SCALE_OUT, scaler.getDuration());
             for (int t = 0; t < 200; t += 16) org.robolectric.shadows.ShadowLooper.idleMainLooper(16, java.util.concurrent.TimeUnit.MILLISECONDS);
 
-            // HIGH mode: unchanged behavior (Slider uses clipPath + 200ms sync; Pad uses CTRL_HILITE_OUT)
+            // HIGH draws the same bar with longer focus transitions.
             Ui.light = false;
-            counts[0] = 0;
-            counts[1] = 0;
-            set(slider, "shown", 0.5f);
+            java.util.Arrays.fill(counts, 0);
+            setBar(slider, 1f);
             slider.onDraw(rec);
-            Assert.assertTrue("HIGH mode still uses clipPath on Slider", counts[0] > 0);
-            set(slider, "shown", 0.99f);
+            Assert.assertEquals(0, counts[0]);
+            Assert.assertEquals("full: one part alone", 1, counts[1]);
+            setBar(slider, 0.99f);
             call(slider, "sync", new Class<?>[0]);
-            sAnim = field(slider, "anim");
+            sAnim = barAnim(slider);
             Assert.assertNotNull(sAnim);
-            Assert.assertEquals(200L, sAnim.getDuration());
+            Assert.assertEquals(180L, sAnim.getDuration());
             sAnim.cancel();
             lift.focus(false);
             Assert.assertEquals(Ui.CTRL_HILITE_OUT, filler.getDuration());
@@ -1092,6 +1109,7 @@ public class LightModePerfTest {
                 .commit();
 
         boolean prevLight = Ui.light, prevCalm = Backdrop.calm, prevMoving = Card.gridMoving;
+        int prevTint = Ui.ambientTint;
         org.robolectric.shadows.ShadowChoreographer.setPaused(true);
         org.robolectric.shadows.ShadowChoreographer.setFrameDelay(java.time.Duration.ofMillis(16));
         Backdrop b = new Backdrop(c);
@@ -1140,7 +1158,8 @@ public class LightModePerfTest {
                     View.MeasureSpec.makeMeasureSpec(ch, View.MeasureSpec.EXACTLY));
             card.layout(40, 60, 40 + cw, 60 + ch);
 
-            // 1. Live vs Light mode resting bake pixel identity
+            // Compare the same rim in all three renders. Only HIGH uses a previous wallpaper's tint.
+            Ui.ambientTint = 0;
             Ui.light = false;
             Card.gridMoving = false;
             android.graphics.Bitmap bHigh = android.graphics.Bitmap.createBitmap(cw, ch, android.graphics.Bitmap.Config.ARGB_8888);
@@ -1163,6 +1182,7 @@ public class LightModePerfTest {
             for (int y = 0; y < ch; y++) {
                 for (int x = 0; x < cw; x++) {
                     Assert.assertEquals("Card resting pixel mismatch at " + x + "," + y, bHigh.getPixel(x, y), bLight.getPixel(x, y));
+                    Assert.assertEquals("Light mode changed while settling", bMoving.getPixel(x, y), bLight.getPixel(x, y));
                 }
             }
 
@@ -1239,6 +1259,7 @@ public class LightModePerfTest {
         } finally {
             org.robolectric.shadows.ShadowChoreographer.setPaused(false);
             ShadowLooper.idleMainLooper();
+            Ui.ambientTint = prevTint;
             Ui.light = prevLight;
             Backdrop.calm = prevCalm;
             Card.gridMoving = prevMoving;

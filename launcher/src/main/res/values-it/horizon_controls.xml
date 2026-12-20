@@ -1,0 +1,21 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="horizon_no_inputs">Nessun ingresso disponibile</string>
+    <string name="horizon_at_end">Quando la riproduzione termina</string>
+    <string name="horizon_cancel">Annulla timer · %1$s rimanenti</string>
+    <string name="horizon_end_lost">Fine riproduzione non disponibile · Timer invariato</string>
+    <string name="settings_apps_widgets">App e widget</string>
+    <string name="settings_profile_weather">Profilo e meteo</string>
+    <string name="settings_remote_devices">Telecomando e dispositivi</string>
+    <string name="settings_view_speed">Schermo e velocità</string>
+    <string name="settings_tv">Questa TV</string>
+    <string name="settings_about">Informazioni su Aura</string>
+    <string name="settings_enter">↑ ↓ Sfoglia · OK Opzioni</string>
+    <string name="settings_controls">← → Cambia valore · OK Seleziona · Indietro Torna</string>
+    <string name="settings_try_tiles">← → Anteprima stile riquadri · OK Prova stile successivo</string>
+    <string name="settings_apply_tiles">← → Anteprima · OK Applica · Indietro Annulla</string>
+    <string name="settings_manage">Gestione</string>
+    <string name="settings_connections">Telefono e dispositivi</string>
+    <string name="kodi_subtitles">Sottotitoli</string>
+    <string name="kodi_audio">Audio</string>
+</resources>

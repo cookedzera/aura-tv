@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    android:installLocation="internalOnly"
     package="app.aura.home">
 
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
@@ -7,6 +8,7 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <!-- the Wi-Fi sheet: join, leave and switch networks; Android only lists nearby networks to apps with location -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <!-- Continue Watching: read Android TV's Watch Next list (granted at setup) -->
     <uses-permission android:name="android.permission.READ_TV_LISTINGS" />
@@ -63,6 +65,9 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:hardwareAccelerated="true">
 
+        <activity android:name=".MyShows" android:exported="false"
+            android:excludeFromRecents="true" android:screenOrientation="landscape" />
+
         <activity
             android:name=".HomeActivity"
             android:exported="true"
@@ -74,13 +79,15 @@
             android:windowSoftInputMode="adjustNothing"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale|layoutDirection|locale|colorMode|touchscreen|mcc|mnc">
             <!-- CVTE boards send Home (and boot) as COMMON_HOME; OPPO's TV firmware only promotes a
-                 home that declares MODERN_HOME. Never LAUNCHER here: the .Open alias gives that -->
+                 home that declares MODERN_HOME; Fire OS asks for its home as MAIN_HOME, which only
+                 Amazon's own answered. Never LAUNCHER here: the .Open alias gives that -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.HOME" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.COMMON_HOME" />
                 <category android:name="com.heytap.tv.launcher.category.MODERN_HOME" />
+                <category android:name="fireos.intent.category.MAIN_HOME" />
             </intent-filter>
         </activity>
 
@@ -185,6 +192,8 @@
         </receiver>
 
         <receiver android:name=".SleepReceiver" android:exported="false" />
+        <receiver android:name=".DailyJob$Look" android:exported="false" />
+        <receiver android:name=".MediaTek$Look" android:exported="false" />
         <!-- after a restart, on Google TV: Aura's Home button service back on if the TV dropped it -->
         <receiver android:name=".Boot" android:exported="true">
             <intent-filter>
@@ -210,6 +219,18 @@
             android:name=".DailyJob"
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- setup on a TV that lets only other devices reach its debugging (Fire OS): see SelfLink -->
+        <service
+            android:name=".SelfLink"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
+        </service>
 
         <!-- restore script hook: only the system / ADB shell hold DUMP -->
         <receiver

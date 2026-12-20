@@ -77,7 +77,7 @@ public class CcTvosTest {
         ActivityController<HomeActivity> ac = Robolectric.buildActivity(HomeActivity.class).setup();
         HomeActivity a = ac.get();
         run(2500);
-        Object cc = field(a, "cc");
+        Object cc = a.controlCenter();
         MediaWatch.Playing p = new MediaWatch.Playing();
         p.title = "Blinding Lights";
         p.by = "The Weeknd";
@@ -89,9 +89,10 @@ public class CcTvosTest {
         p.art = art;
         call(cc, "music", new Class<?>[]{MediaWatch.Playing.class}, p);
         call(a, "openCc", new Class<?>[]{boolean.class}, false);
+        Assert.assertNull(field(cc, "quick"));
         run(1500);
         settle();
-        View now = field(cc, "nowCard"), notes = field(cc, "notesBox"), pick = field(cc, "pick");
+        View now = field(cc, "nowCard"), notes = field(cc, "noteCard"), pick = field(cc, "pick");
         View root = a.getWindow().getDecorView();
         Bitmap shot = Bitmap.createBitmap(root.getWidth(), root.getHeight(), Bitmap.Config.ARGB_8888);
         root.draw(new Canvas(shot));
@@ -101,19 +102,9 @@ public class CcTvosTest {
         Assert.assertTrue("the song shows in Control Center (" + layout + ")", now.isShown());
         Assert.assertTrue("notifications show in Control Center (" + layout + ")", notes.isShown());
         Assert.assertFalse("never the pick beside the song", pick.isShown());
-        TextView time = field(cc, "time"), date = field(cc, "date"), title = field(cc, "headTitle"), info = field(cc, "info");
+        TextView time = field(cc, "time"), date = field(cc, "date"), info = field(cc, "info");
         Assert.assertTrue("the time stays in the column (" + layout + ")", time.isShown());
         Assert.assertTrue("and the date with it (" + layout + ")", date.isShown());
-        float sp = time.getTextSize() / time.getResources().getDisplayMetrics().scaledDensity;
-        if ("tvos".equals(layout)) {
-            Assert.assertFalse("not the large CONTROL CENTER title", title.isShown());
-            Assert.assertFalse("nor the day line: the column is time, then what's live", info.isShown());
-            Assert.assertEquals("a small clock, aligned with the board", 28f, sp, 0.5f);
-            Assert.assertEquals(Gravity.END, ((android.widget.LinearLayout.LayoutParams) time.getLayoutParams()).gravity);
-        } else {
-            Assert.assertTrue(title.isShown());
-            Assert.assertEquals("the large clock on the left", 56f, sp, 0.5f);
-        }
         ac.pause().stop().destroy();
         ws.onListenerDisconnected();
     }

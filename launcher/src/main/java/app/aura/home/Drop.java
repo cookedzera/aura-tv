@@ -40,7 +40,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -399,7 +398,8 @@ final class Drop {
                         "f.onchange=async()=>{const x=f.files[0];if(!x)return;s.textContent='Sending…';try{const r=await fetch('restore',{method:'POST',headers:{'X-Aura':'1'},body:await x.text()});"
                                 + "const j=await r.json();s.textContent=j.ok?'Back on the TV: '+j.count+' settings. Aura is starting again.':'That file is not an Aura setup.'}catch(e){s.textContent='Could not reach the TV.'}}"));
             } else if (rest.equals("/backup.json")) {
-                send(s, 200, "application/json", Backup.export(app).getBytes(StandardCharsets.UTF_8),
+                // the parents' PIN goes only with a copy asked for on the backup page, not to whoever has the photo page's address
+                send(s, 200, "application/json", Backup.export(app, only != null).getBytes(StandardCharsets.UTF_8),
                         "Content-Disposition: attachment; filename=\"aura-setup.json\"\r\n");
             } else if (method.equals("POST") && rest.equals("/restore")) {
                 int n;
@@ -416,6 +416,17 @@ final class Drop {
             } else if (rest.equals("/report.txt")) {
                 send(s, 200, "text/plain; charset=utf-8", Trouble.report(app).getBytes(StandardCharsets.UTF_8),
                         "Content-Disposition: attachment; filename=\"aura-report.txt\"\r\n");
+            } else if (rest.equals("/setup")) {
+                send(s, 200, "text/html; charset=utf-8", SetupPage.html(app, s.getLocalAddress().getHostAddress(), url + rest));
+            } else if (rest.equals("/setup/state")) {
+                send(s, 200, "application/json", SetupPage.state(app));
+            } else if (rest.equals("/setup/details")) {
+                send(s, 200, "application/json", SetupPage.details(app));
+            } else if (rest.equals("/setup/aura-setup.cmd")) {
+                send(s, 200, "application/octet-stream", SetupPage.windows(app, s.getLocalAddress().getHostAddress()),
+                        "Content-Disposition: attachment; filename=\"aura-setup.cmd\"\r\n");
+            } else if (rest.equals("/setup/aura.sh")) {
+                send(s, 200, "text/plain; charset=utf-8", SetupPage.unix(app, s.getLocalAddress().getHostAddress()));
             } else if (rest.equals("/art")) {
                 String pkg = artFor;
                 if (pkg == null) {
@@ -989,7 +1000,7 @@ final class Drop {
      * network, where browsers keep the clipboard API away, so it selects and copies the old way),
      * save, or take to a new GitHub issue.
      */
-    private static String esc(String s) {
+    static String esc(String s) {
         return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
     }
 
@@ -1046,7 +1057,7 @@ final class Drop {
                         + "s.textContent=ok?'Copied. Paste it into the issue or message.':'Select the text and copy it.'}");
     }
 
-    private static byte[] page(String title, String lede, String buttons, String script) {
+    static byte[] page(String title, String lede, String buttons, String script) {
         return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"theme-color\" content=\"#070a12\">"
                 + "<title>Aura</title><style>"

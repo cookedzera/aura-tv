@@ -18,6 +18,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Android's {@link DreamService} lifecycle, standby cleanup, and system screensaver settings.
  */
 public class Ambient extends DreamService {
+    @Override
+    protected void attachBaseContext(Context base) {
+        super.attachBaseContext(Ui.fit(base));
+    }
+
     private static final AtomicInteger activeCount = new AtomicInteger();
 
     private AmbientStage stage;
@@ -39,6 +44,10 @@ public class Ambient extends DreamService {
     @Override
     public void onAttachedToWindow() {
         super.onAttachedToWindow();
+        if (!Prefs.saverEnabled(this)) {
+            finish();
+            return;
+        }
         if (Ui.heavy == null) Ui.init(this);
         setInteractive(true);
         setFullscreen(true);
@@ -266,6 +275,11 @@ public class Ambient extends DreamService {
     @Override
     public void onDreamingStarted() {
         super.onDreamingStarted();
+        if (stage == null) {
+            // switched off in Settings (see onAttachedToWindow)
+            finish();
+            return;
+        }
         if (!counted) {
             counted = true;
             showing = activeCount.incrementAndGet() > 0;

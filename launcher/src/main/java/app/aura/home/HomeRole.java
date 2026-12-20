@@ -13,20 +13,79 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 
-/**
- * Whether the Home button opens Aura, and asking Android to make it so. From Android 10 an app can
- * ask for the home role itself: Android puts a plain yes/no on the screen, which the remote
- * answers, and nothing in Android leaves TVs out. Many TV Settings apps have no "Default home"
- * page at all, so without this, only a PC could change it. After a second No, Android adds
- * "Don't ask again" and then turns every later request away unseen, so Aura only asks when you
- * press for it, never by itself.
- *
- * Google TV (an onn box, a Chromecast) and Fire TV keep Home for their own launcher whatever is
- * chosen. There, the Home button service ({@link HomeKeys}) takes Home before Android does and
- * opens Aura instead: the only way past it short of switching the launcher off over ADB.
- */
+/** Android Home resolution and Aura’s optional redirect. Neither proves a physical Home press. */
 final class HomeRole {
     static final int REQUEST = 41;
+
+    static boolean external(Context c) {
+        return (c.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_EXTERNAL_STORAGE) != 0;
+    }
+    enum Route {
+        EXTERNAL, APP, DEFAULT, STARTING, REDIRECT;
+
+        boolean testable() {
+            return this == DEFAULT || this == REDIRECT;
+        }
+    }
+
+    static final String CONFIRMED = "home_test_confirmed";
+    static final String TEST_BOOT = "home_test_boot", BOOTS = "home_boots", SURVIVED = "home_retested";
+
+    static int boot(Context c) {
+        int n = Settings.Global.getInt(c.getContentResolver(), "boot_count", -1);
+        return n >= 0 ? n : Prefs.device(c).getInt(BOOTS, 0);
+    }
+
+    static boolean needsRetest(Context c, Route route) {
+        return confirmed(c, route) && !Prefs.device(c).getBoolean(SURVIVED, false)
+                && Prefs.device(c).getInt(TEST_BOOT, -1) != boot(c);
+    }
+
+    static boolean setupOwnsHome(Context c) {
+        ResolveInfo r = c.getPackageManager().resolveActivity(home(), PackageManager.MATCH_DEFAULT_ONLY);
+        return r != null && r.activityInfo != null && Safety.GOOGLE_TV_SETUP.equals(r.activityInfo.packageName);
+    }
+
+    static Route route(Context c) {
+        if (external(c)) return Route.EXTERNAL;
+        if (held(c)) return Route.DEFAULT;
+        if (!HomeKeys.takeover(c) || !HomeKeys.on(c)) return Route.APP;
+        return HomeKeys.live ? Route.REDIRECT : Route.STARTING;
+    }
+
+    // Device-specific owner report. A firmware change or a different route needs a new test.
+    private static String stamp(Route route) {
+        return route.name() + "/" + Build.FINGERPRINT;
+    }
+
+    static boolean confirmed(Context c, Route route) {
+        return route.testable() && stamp(route).equals(Prefs.device(c).getString(CONFIRMED, ""));
+    }
+
+    static void forgetTest(Context c) {
+        Prefs.device(c).edit().remove(CONFIRMED).remove(TEST_BOOT).remove(SURVIVED)
+                .remove(HomeKeys.NATIVE_VOLUME).apply();
+    }
+
+    static boolean confirm(Context c, Route expected) {
+        if (!expected.testable() || route(c) != expected) return false;
+        android.content.SharedPreferences p = Prefs.device(c);
+        boolean again = confirmed(c, expected) && (p.getBoolean(SURVIVED, false)
+                || p.contains(TEST_BOOT) && p.getInt(TEST_BOOT, -1) != boot(c));
+        p.edit().putString(CONFIRMED, stamp(expected)).putInt(TEST_BOOT, boot(c))
+                .putBoolean(SURVIVED, again).apply();
+        return true;
+    }
+
+    /** Called only after an explicit Home choice. Never replace a working system default. */
+    static boolean enableRedirect(Context c) {
+        if (external(c)) return false;
+        if (held(c)) return true;
+        if (!(HomeKeys.on(c) && HomeKeys.live) && !HomeKeys.set(c, true)) return false;
+        HomeKeys.setTakeover(c, true);
+        return HomeKeys.on(c);
+    }
+
     /** Android once answered yes and Home still didn't open Aura (see ignoresChoice). */
     private static final String IGNORED = "home_choice_ignored";
     /** Launchers that keep Home whatever the role says: Google TV's, then Fire TV's. */
@@ -37,16 +96,16 @@ final class HomeRole {
             "com.amazon.tv.leanbacklauncher"
     };
 
+    /** Fire OS's own name for its home screen, beside Android's HOME. */
+    static final String FIRE_HOME = "fireos.intent.category.MAIN_HOME";
+
     private HomeRole() { }
 
     private static Intent home() {
         return new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
     }
 
-    /**
-     * Whether Home really opens Aura. Read from what Android resolves Home to, not from the role:
-     * Google TV can hand Aura the role and still open its own launcher on Home.
-     */
+    /** The destination Android resolves for HOME. Some remotes take a different route. */
     static boolean held(Context c) {
         ResolveInfo r = c.getPackageManager().resolveActivity(home(), PackageManager.MATCH_DEFAULT_ONLY);
         return r != null && r.activityInfo != null && c.getPackageName().equals(r.activityInfo.packageName);
@@ -86,7 +145,10 @@ final class HomeRole {
      */
     static Set<String> others(Context c) {
         Set<String> out = new HashSet<>();
-        for (ResolveInfo r : c.getPackageManager().queryIntentActivities(home(), 0)) {
+        java.util.List<ResolveInfo> all = new java.util.ArrayList<>(c.getPackageManager().queryIntentActivities(home(), 0));
+        if (Trouble.fireTv(c)) all.addAll(c.getPackageManager().queryIntentActivities(
+                new Intent(Intent.ACTION_MAIN).addCategory(FIRE_HOME), 0));
+        for (ResolveInfo r : all) {
             if (r.activityInfo == null || r.activityInfo.name == null || r.activityInfo.applicationInfo == null
                     || c.getPackageName().equals(r.activityInfo.packageName)) continue;
             if (r.activityInfo.name.toLowerCase(Locale.ROOT).contains("fallback")) continue;
@@ -103,14 +165,15 @@ final class HomeRole {
      */
     static boolean ask(Activity a) {
         if (Build.VERSION.SDK_INT >= 29) {
-            android.app.role.RoleManager rm = a.getSystemService(android.app.role.RoleManager.class);
-            if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME)) {
-                try {
+            try {
+                android.app.role.RoleManager rm = a.getSystemService(android.app.role.RoleManager.class);
+                if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME)) {
                     // for result: Android only answers an app it knows asked, and it knows from this
                     a.startActivityForResult(rm.createRequestRoleIntent(android.app.role.RoleManager.ROLE_HOME), REQUEST);
                     return true;
-                } catch (RuntimeException ignored) {
                 }
+            } catch (RuntimeException ignored) {
+                // Some OEM role services exist but refuse requests. Try a real settings page.
             }
         }
         Intent page = new Intent(Settings.ACTION_HOME_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -120,6 +183,7 @@ final class HomeRole {
             a.startActivity(page);
             return true;
         } catch (RuntimeException e) {
+            HomeKeys.cancelTvHomePass();
             return false;
         }
     }
@@ -130,18 +194,19 @@ final class HomeRole {
      * switched on by Aura itself once setup has allowed that, else on Android's Accessibility page.
      */
     static String make(Activity a) {
-        if (held(a)) return a.getString(R.string.home_already_opens_aura);
+        if (external(a)) return a.getString(R.string.move_aura_internal);
+        if (held(a)) return a.getString(R.string.home_now_opens_aura);
         if (HomeKeys.on(a) && HomeKeys.live) {
             HomeKeys.setTakeover(a, true);
             return a.getString(R.string.home_now_opens_aura);
         }
         if (keepsHome(a) || !askable(a)) {
-            HomeKeys.setTakeover(a, true);
-            if (HomeKeys.set(a, true)) return a.getString(R.string.home_now_opens_aura);
+            if (enableRedirect(a)) return a.getString(R.string.home_now_opens_aura);
             // the message first, then Android's page, where it's switched on by hand; Google TV's
             // usual Accessibility link leads nowhere, so without its own page, setup does it
             if (!byHand(a)) return restricted(a) ? a.getString(R.string.android_locks_that_switch)
                     : a.getString(R.string.setup_makes_home_open_aura);
+            HomeKeys.setTakeover(a, true);
             waiting = true;
             final java.lang.ref.WeakReference<Activity> ref = new java.lang.ref.WeakReference<>(a);
             new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
@@ -165,8 +230,12 @@ final class HomeRole {
         // before the question existed, the home settings page, where there is a real one (stock
         // Android TV answers it with an empty stand-in that closes at once)
         if (Build.VERSION.SDK_INT < 29) return real(c, new Intent(Settings.ACTION_HOME_SETTINGS));
-        android.app.role.RoleManager rm = c.getSystemService(android.app.role.RoleManager.class);
-        return rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME);
+        try {
+            android.app.role.RoleManager rm = c.getSystemService(android.app.role.RoleManager.class);
+            if (rm != null && rm.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME)) return true;
+        } catch (RuntimeException ignored) {
+        }
+        return real(c, new Intent(Settings.ACTION_HOME_SETTINGS));
     }
 
     /**
@@ -214,6 +283,8 @@ final class HomeRole {
      * shows nothing (frameworkpackagestubs); its own Settings app keeps the page under a TV link.
      */
     static Intent accessibilityPage(Context c) {
+        // Fire TV's page has Amazon's own switches and none for other apps
+        if (Trouble.fireTv(c)) return null;
         for (String action : new String[]{"android.settings.ACCESSIBILITY_TV_OEM_LINK", Settings.ACTION_ACCESSIBILITY_SETTINGS}) {
             Intent i = new Intent(action);
             if (real(c, i)) return i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -231,25 +302,27 @@ final class HomeRole {
         String name = rawName.toLowerCase(Locale.ROOT);
         // a stand-in, by its app (frameworkpackagestubs) or by its own name (Android TV's
         // EmptyStubActivity, or Fire TV's CTSDummySettingsHandler — though Fire TV's
-        // CTSDummyIntentHandler is its real trampoline for Accessibility settings)
+        // CTSDummyIntentHandler really opens its Accessibility page)
         boolean fireA11y = Settings.ACTION_ACCESSIBILITY_SETTINGS.equals(i.getAction())
                 && name.contains("ctsdummyintenthandler");
         return !pkg.contains("stub")
                 && !name.contains("stub")
-                && (fireA11y || (!name.contains("dummy") && !name.contains("ctsdummy")))
+                && (fireA11y || !name.contains("dummy"))
                 && !"android".equals(pkg);
     }
 
     /**
      * Android 13+ greys out the Accessibility switch of an app installed from a file (a "restricted
      * setting"), and a TV has no menu to lift it: then only setup over debugging can switch it on.
+     * "Ignored" is the same lock once Android has shown its message about it.
      */
     static boolean restricted(Context c) {
         if (Build.VERSION.SDK_INT < 33) return false;
         try {
             android.app.AppOpsManager ops = c.getSystemService(android.app.AppOpsManager.class);
-            return ops != null && ops.unsafeCheckOpNoThrow("android:access_restricted_settings", android.os.Process.myUid(),
-                    c.getPackageName()) == android.app.AppOpsManager.MODE_ERRORED;
+            int mode = ops == null ? android.app.AppOpsManager.MODE_ALLOWED
+                    : ops.unsafeCheckOpNoThrow("android:access_restricted_settings", android.os.Process.myUid(), c.getPackageName());
+            return mode == android.app.AppOpsManager.MODE_ERRORED || mode == android.app.AppOpsManager.MODE_IGNORED;
         } catch (RuntimeException e) {
             return false;
         }
@@ -269,6 +342,7 @@ final class HomeRole {
             a.startActivity(i);
             return true;
         } catch (RuntimeException e) {
+            HomeKeys.cancelTvHomePass();
             return false;
         }
     }

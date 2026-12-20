@@ -213,4 +213,57 @@ public class SpeedSheetTest {
         Assert.assertTrue("Turn off anyway", off[0]);
         Assert.assertFalse(sheet.isOpen());
     }
+
+    /** Home means home: the offer goes with the rest, instead of staying up with the highlight behind it. */
+    @Test
+    public void homeClosesTheOfferAndChangesNothing() throws Exception {
+        HomeActivity a = home();
+        SpeedSheet sheet = offer(a, 400_000);
+        Assert.assertTrue(sheet.isOpen());
+        call(a, "closeOverlays");
+        run(600);
+        Assert.assertFalse("Home closes it", sheet.isOpen());
+        Assert.assertNull("and it leaves the screen", sheet.getParent());
+        Assert.assertEquals("off", Perf.mode(c));
+    }
+
+    @Test
+    public void notOfferedWhileATileIsBeingMoved() throws Exception {
+        HomeActivity a = home();
+        Field editing = HomeActivity.class.getDeclaredField("editing");
+        editing.setAccessible(true);
+        editing.setBoolean(a, true);
+        Assert.assertNull("not over a tile in hand", offer(a, 500_000));
+        editing.setBoolean(a, false);
+        call(a, "checkSpeed");
+        Assert.assertTrue("at the next rest", ((SpeedSheet) field(a, "speedSheet")).isOpen());
+    }
+
+    private static SpeedSheet offer(HomeActivity a, long after) throws Exception {
+        long at = SystemClock.uptimeMillis() + after;
+        for (int i = 0; i < 3; i++) {
+            Trouble.burstForTest(at + i * 5_000L, 20, 45_000, i == 0);
+            call(a, "checkSpeed");
+        }
+        run(600);
+        return field(a, "speedSheet");
+    }
+
+    /** Every card in the widget gallery gets its picture, though the preview above changes while they're painted. */
+    @Test
+    public void everyGalleryCardGetsItsPicture() throws Exception {
+        HomeActivity a = home();
+        Method open = HomeActivity.class.getDeclaredMethod("openGallery", String.class);
+        open.setAccessible(true);
+        open.invoke(a, (Object) null);
+        WidgetGallery g = field(a, "gallery");
+        java.util.concurrent.ExecutorService painters = field(g, "painters");
+        painters.submit(() -> { }).get(30, TimeUnit.SECONDS);
+        run(600);
+        List<Card> cards = field(g, "cards");
+        Assert.assertEquals(WidgetGallery.ORDER.length, cards.size());
+        for (int i = 0; i < cards.size(); i++) {
+            Assert.assertTrue("card " + i, field(cards.get(i), "bitmap") != null || field(cards.get(i), "ready") != null);
+        }
+    }
 }

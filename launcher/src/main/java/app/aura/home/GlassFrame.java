@@ -31,6 +31,8 @@ class GlassFrame extends FrameLayout {
     /** How much of the photograph's colour comes through: panes are neutral, full-screen veils keep its mood. */
     float saturation;
     int plainColor = 0x1AFFFFFF;
+    /** Draws no glass at all: what it holds stands straight on the photograph. */
+    boolean bare;
     boolean edgeLight = true;
     /** How bright the hairline is: 1 for a pane, less for a tile that sits among others. */
     float edgeStrength = 1f;
@@ -45,6 +47,8 @@ class GlassFrame extends FrameLayout {
     private final Paint shine = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint depth = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF box = new RectF();
+    /** How far inside its place the pane is drawn: a row lit within the card it lies on. */
+    private int inset;
     private final int[] loc = new int[2];
     private int tintKey, frostKey = -1;
     private int lastEdgeKey;
@@ -68,12 +72,21 @@ class GlassFrame extends FrameLayout {
         setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View v, Outline o) {
-                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), radius);
+                o.setRoundRect(inset, inset, v.getWidth() - inset, v.getHeight() - inset, radius);
                 // LOW: no pane casts a shadow, whatever lifts it (soft edges are filled every frame they draw)
                 o.setAlpha(Ui.light ? 0f : 1f);
             }
         });
         setClipToOutline(radiusDp > 0);
+    }
+
+    /** Draws the pane {@code dp} inside its place; what it holds stays where it is. */
+    void inset(float dp) {
+        inset = Ui.dp(dp);
+        setClipToOutline(false);
+        box.set(inset, inset, getWidth() - inset, getHeight() - inset);
+        invalidateOutline();
+        invalidate();
     }
 
     /**
@@ -146,18 +159,24 @@ class GlassFrame extends FrameLayout {
     @Override
     protected void onSizeChanged(int w, int h, int ow, int oh) {
         super.onSizeChanged(w, h, ow, oh);
-        box.set(0, 0, w, h);
+        box.set(inset, inset, w - inset, h - inset);
         syncEdge(w, h);
-        if (sheen && h > 0) shine.setShader(new LinearGradient(0, 0, 0, h * 0.5f, 0x1CFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
-        if (radius > 0f && h > 0) {
-            depth.setShader(new LinearGradient(0, 0, 0, h,
-                    new int[]{0x1CFFFFFF, 0x06FFFFFF, 0x00000000, 0x22000000},
-                    new float[]{0f, 0.24f, 0.65f, 1f}, Shader.TileMode.CLAMP));
+        if (Ui.light) {
+            shine.setShader(null);
+            depth.setShader(null);
+        } else {
+            if (sheen && h > 0) shine.setShader(new LinearGradient(0, 0, 0, h * 0.5f, 0x1CFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+            if (radius > 0f && h > 0) {
+                depth.setShader(new LinearGradient(0, 0, 0, h,
+                        new int[]{0x1CFFFFFF, 0x06FFFFFF, 0x00000000, 0x22000000},
+                        new float[]{0f, 0.24f, 0.65f, 1f}, Shader.TileMode.CLAMP));
+            }
         }
     }
 
     @Override
     protected void onDraw(Canvas c) {
+        if (bare) return;
         int frostC = Ui.withAlpha(Ui.IVORY, Math.round(255 * frost));
         int hi = Ui.withAlpha(0xFFFFFFFF, Math.round(245 * highlight));
         if (backdrop == null) {
@@ -208,7 +227,7 @@ class GlassFrame extends FrameLayout {
     @Override
     protected void dispatchDraw(Canvas c) {
         super.dispatchDraw(c);
-        if (edgeLight) {
+        if (edgeLight && !bare) {
             int w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
             syncEdge(w, h);
@@ -226,17 +245,6 @@ class GlassFrame extends FrameLayout {
             edge.setAlpha(Math.round(255 * edgeStrength * (1f - highlight * 0.7f)));
             c.drawRoundRect(i, i, w - i, h - i, r, r, edge);
         }
-    }
-
-    /** A sheet's look at {@code p} (0 gone, 1 in place): faded, and HIGH a little smaller about its pivot, LOW 12 dp low. */
-    static Spring.Sink sheetAt(View v) {
-        return p -> {
-            v.setAlpha(Ui.clamp(p, 0f, 1f));
-            float s = Ui.calm() ? 1f : 0.94f + 0.06f * p;
-            v.setScaleX(s);
-            v.setScaleY(s);
-            v.setTranslationY(Ui.light && !Ui.reduceMotion ? Ui.dpf(12) * (1f - p) : 0f);
-        };
     }
 
     /**

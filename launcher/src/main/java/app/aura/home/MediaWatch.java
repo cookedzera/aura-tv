@@ -35,7 +35,7 @@ import java.util.Set;
 public class MediaWatch extends NotificationListenerService {
 
     static final class Playing {
-        String title, by, pkg, artUri;
+        String title, by, pkg, artUri, mediaId;
         boolean playing;
         MediaController controller;
         /** The episode's or track's own picture, when the app gives one; and how far in (0 to 1, or 0). */
@@ -49,6 +49,7 @@ public class MediaWatch extends NotificationListenerService {
             c.by = by;
             c.pkg = pkg;
             c.artUri = artUri;
+            c.mediaId = mediaId;
             c.playing = playing;
             c.controller = controller;
             c.art = art;
@@ -58,7 +59,7 @@ public class MediaWatch extends NotificationListenerService {
         }
     }
 
-    private static final long REMEMBER_MS = 6 * 3600_000L;
+    private static final long REMEMBER_MS = 6 * 3600_000L, GAVE_UP_MS = 10 * 60_000L;
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static final Map<String, Playing> byPkg = new HashMap<>();
     /** The players being watched, in Android's order (the most recently active first); read from any thread. */
@@ -84,6 +85,9 @@ public class MediaWatch extends NotificationListenerService {
     private static long bindAt;
     private static MediaSessionManager.OnActiveSessionsChangedListener sessionListener;
     private static volatile boolean listening;
+    /** After SecurityException from ISessionManager, back off briefly instead of repeating failing Binder IPCs on every call. */
+    private static volatile long deniedUntil;
+    private static final long DENIED_BACKOFF_MS = 15_000L;
     private static Playing lastAny;
     private static final class CachedArt {
         final String uri;
@@ -101,6 +105,7 @@ public class MediaWatch extends NotificationListenerService {
     public void onListenerConnected() {
         super.onListenerConnected();
         connected = this;
+        deniedUntil = 0;
         ensureWatching(getApplicationContext());
         notesChanged();
         // Android connects this listener again soon after firmware force-stops Aura (Xiaomi's does in
@@ -224,6 +229,23 @@ public class MediaWatch extends NotificationListenerService {
         }
     }
 
+    /** Whether Aura's notification listener is listed in Android's secure setting (even before it binds). */
+    static boolean isListed(Context c) {
+        if (connected != null) return true;
+        if (c == null) return false;
+        try {
+            String list = android.provider.Settings.Secure.getString(c.getContentResolver(), "enabled_notification_listeners");
+            if (list == null || list.isEmpty()) return false;
+            ComponentName me = new ComponentName(c, MediaWatch.class);
+            for (String s : android.text.TextUtils.split(list, ":")) {
+                ComponentName cn = ComponentName.unflattenFromString(s);
+                if (me.equals(cn)) return true;
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return false;
+    }
+
     /**
      * Before Android 8.1 there's no shell command to approve a notification listener: the setting
      * itself is written, with every listener already on it kept. Read here, run over ADB at setup.
@@ -248,12 +270,13 @@ public class MediaWatch extends NotificationListenerService {
 
     static void ensureWatching(Context ctx) {
         if (listening || ctx == null) return;
+        if (SystemClock.uptimeMillis() < deniedUntil) return;
         // held by a static listener for as long as Aura runs: never an activity
         final Context c = ctx.getApplicationContext();
         final MediaSessionManager msm = Compat.svc(c, MediaSessionManager.class);
         if (msm == null) return;
         main.post(() -> {
-            if (listening) return;
+            if (listening || SystemClock.uptimeMillis() < deniedUntil) return;
             ComponentName cn = new ComponentName(c, MediaWatch.class);
             try {
                 sessionListener = controllers -> {
@@ -262,7 +285,12 @@ public class MediaWatch extends NotificationListenerService {
                 };
                 msm.addOnActiveSessionsChangedListener(sessionListener, cn, main);
                 listening = true;
+                deniedUntil = 0;
                 bindControllers(c, msm.getActiveSessions(cn));
+            } catch (SecurityException ignored) {
+                sessionListener = null;
+                listening = false;
+                deniedUntil = SystemClock.uptimeMillis() + DENIED_BACKOFF_MS;
             } catch (RuntimeException ignored) {
                 sessionListener = null;
                 listening = false;
@@ -297,6 +325,7 @@ public class MediaWatch extends NotificationListenerService {
             playingSince.clear();
             playingNow.clear();
             listening = false;
+            deniedUntil = 0;
         });
     }
 
@@ -384,28 +413,73 @@ public class MediaWatch extends NotificationListenerService {
         else if (playingNow.add(t)) playingSince.put(t, bindAt > 0 ? bindAt : SystemClock.elapsedRealtime());
     }
 
+    /**
+     * The apps with something playing, loading or paused, asked of Android now; null when Aura may
+     * not know. One that only keeps a player ready, or has stopped it, isn't among them. Off the main thread.
+     */
+    static Set<String> busy(Context c) {
+        MediaSessionManager msm = Compat.svc(c, MediaSessionManager.class);
+        if (msm == null) return null;
+        Set<String> out = new HashSet<>();
+        try {
+            for (MediaController m : msm.getActiveSessions(new ComponentName(c, MediaWatch.class))) {
+                PlaybackState st = m.getPlaybackState();
+                int s = st != null ? st.getState() : PlaybackState.STATE_NONE;
+                if (s != PlaybackState.STATE_NONE && s != PlaybackState.STATE_STOPPED && s != PlaybackState.STATE_ERROR) out.add(m.getPackageName());
+            }
+        } catch (RuntimeException e) {
+            return null;
+        }
+        return out;
+    }
+
+    /**
+     * A film or an episode is on in this app, playing or paused. Music isn't: it goes on while the
+     * app's own lists are browsed. Asks nothing of the player, so it can be read on a key press.
+     */
+    static boolean filmOpen(Context c, String pkg) {
+        Playing p = now(c);
+        if (p == null || p.controller == null || !pkg.equals(p.pkg)) return false;
+        return filmOn(state(p.controller), meta(p.controller));
+    }
+
+    static boolean filmOn(PlaybackState st, MediaMetadata md) {
+        if (!playing(st) && (st == null || st.getState() != PlaybackState.STATE_PAUSED)) return false;
+        return md == null || PlayerApps.isPlaceholderMeta(md.getString(MediaMetadata.METADATA_KEY_ALBUM));
+    }
+
     private static boolean playing(PlaybackState st) {
         int s = st != null ? st.getState() : PlaybackState.STATE_NONE;
         return s == PlaybackState.STATE_PLAYING || s == PlaybackState.STATE_BUFFERING;
     }
 
-    /** A player with something to show: playing, or paused or stopped where it was. */
+    /**
+     * A player with something to show: playing, or paused or stopped where it was, or one that has just
+     * given up (the internet gone): the controls say why, and OK there starts it again.
+     */
     private static boolean showable(PlaybackState st) {
         int s = st != null ? st.getState() : PlaybackState.STATE_NONE;
         return s == PlaybackState.STATE_PLAYING || s == PlaybackState.STATE_BUFFERING
-                || s == PlaybackState.STATE_PAUSED || s == PlaybackState.STATE_STOPPED;
+                || s == PlaybackState.STATE_PAUSED || s == PlaybackState.STATE_STOPPED
+                || s == PlaybackState.STATE_ERROR && st.getLastPositionUpdateTime() > 0
+                && SystemClock.elapsedRealtime() - st.getLastPositionUpdateTime() < GAVE_UP_MS;
+    }
+
+    private static String title(MediaMetadata md) {
+        String title = md.getString(MediaMetadata.METADATA_KEY_TITLE);
+        return title == null || title.isEmpty() ? md.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE) : title;
     }
 
     /** The same, from what the player reported: nothing is asked of it again. */
     private static Playing record(final Context c, MediaController m, MediaMetadata md, PlaybackState st) {
         if (md == null) return null;
-        String title = md.getString(MediaMetadata.METADATA_KEY_TITLE);
-        if (title == null || title.isEmpty()) title = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE);
+        String title = title(md);
         if (title == null || title.isEmpty()) return null;
         String by = md.getString(MediaMetadata.METADATA_KEY_ARTIST);
-        if (by == null || by.isEmpty()) by = md.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
-        if (by == null || by.isEmpty()) by = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE);
-        if (by == null || by.isEmpty()) by = md.getString(MediaMetadata.METADATA_KEY_WRITER);
+        if (PlayerApps.isPlaceholderMeta(by)) by = md.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
+        if (PlayerApps.isPlaceholderMeta(by)) by = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE);
+        if (PlayerApps.isPlaceholderMeta(by)) by = md.getString(MediaMetadata.METADATA_KEY_WRITER);
+        if (PlayerApps.isPlaceholderMeta(by)) by = null;
 
         Playing p = new Playing();
         p.title = title;
@@ -420,6 +494,7 @@ public class MediaWatch extends NotificationListenerService {
         p.controller = m;
         p.art = extractBitmap(md);
         p.artUri = extractArtUri(md);
+        p.mediaId = md.getString(MediaMetadata.METADATA_KEY_MEDIA_ID);
         if (p.art == null && p.artUri != null) p.art = cachedArt(p.artUri);
 
         long length = md.getLong(MediaMetadata.METADATA_KEY_DURATION);
@@ -432,6 +507,7 @@ public class MediaWatch extends NotificationListenerService {
         p.updatedAt = System.currentTimeMillis();
         // a programme (not a song): kept for the stack's Continue watching, where Watch Next is missing
         Watched.note(c, p, length, at);
+        if (st != null) JumpBack.seen(p.pkg, title, length, at, state == PlaybackState.STATE_PLAYING ? MediaWatch.speed(st) : 0f);
 
         synchronized (byPkg) {
             Playing prev = byPkg.get(p.pkg);
@@ -493,7 +569,8 @@ public class MediaWatch extends NotificationListenerService {
         try {
             return Bitmap.createScaledBitmap(b, nw, nh, true);
         } catch (OutOfMemoryError | RuntimeException e) {
-            return b;
+            // no room for a small copy: the full one would stay in memory all the while
+            return null;
         }
     }
 
@@ -520,6 +597,11 @@ public class MediaWatch extends NotificationListenerService {
     static volatile Runnable onChange;
     /** Players on screen that follow the one the remote's Play key would reach (Now Playing, the music strip). */
     private static final List<Runnable> followers = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /** The players are watched already: {@link #now} answers from memory, asking no app anything. */
+    static boolean ready() {
+        return listening;
+    }
 
     /** {@code r} is told, on the main thread, whenever {@link #changed} is; until it's let go with {@code on} false. */
     static void follow(Runnable r, boolean on) {
@@ -615,6 +697,22 @@ public class MediaWatch extends NotificationListenerService {
         return hit;
     }
 
+    /**
+     * Short on memory: covers that can be fetched again go. The one Home shows next stays, so it's
+     * there the moment Home is back, and so does one the app gave as a picture only: it wouldn't
+     * come again until the song changes.
+     */
+    static void trimArt() {
+        synchronized (byPkg) {
+            Bitmap shown = lastAny != null ? lastAny.art : null;
+            for (Playing p : byPkg.values()) {
+                if (p != null && p.art != shown && p.artUri != null && !p.artUri.isEmpty()) p.art = null;
+            }
+            CachedArt a = cachedArt;
+            if (a != null && a.bmp != shown) cachedArt = null;
+        }
+    }
+
     static Bitmap resolveArt(Context c, Playing p) {
         if (p == null) return null;
         if (p.art != null) return p.art;
@@ -642,6 +740,7 @@ public class MediaWatch extends NotificationListenerService {
                     .putString("media_title", p.title)
                     .putString("media_by", p.by != null ? p.by : "")
                     .putString("media_uri", p.artUri != null ? p.artUri : "")
+                    .putString("media_id", p.mediaId != null ? p.mediaId : "")
                     .putFloat("media_prog", p.progress)
                     .putLong("media_at", p.updatedAt)
                     .apply();
@@ -664,6 +763,8 @@ public class MediaWatch extends NotificationListenerService {
         p.pkg = pkg;
         p.artUri = sp.getString("media_uri", "");
         if (p.artUri.isEmpty()) p.artUri = null;
+        p.mediaId = sp.getString("media_id", "");
+        if (p.mediaId.isEmpty()) p.mediaId = null;
         if (p.artUri != null) p.art = cachedArt(p.artUri);
         p.progress = sp.getFloat("media_prog", 0f);
         p.updatedAt = at;
@@ -671,11 +772,7 @@ public class MediaWatch extends NotificationListenerService {
     }
 
     static boolean isYoutubeEngine(String pkg) {
-        return "com.google.android.youtube.tv".equals(pkg)
-                || "io.gh.reisxd.tizentube.cobalt".equals(pkg)
-                || "com.liskovsoft.smarttubetv".equals(pkg)
-                || "com.liskovsoft.smarttubetv.beta".equals(pkg)
-                || "com.ycngmn.nobook".equals(pkg);
+        return PlayerApps.isYoutube(pkg);
     }
 
     static boolean matchesApp(String tilePkg, String mediaPkg) {
@@ -764,7 +861,8 @@ public class MediaWatch extends NotificationListenerService {
                 Playing cur = byPkg.get(bestPkg);
                 snap = cur != null ? cur.copy() : null;
             }
-            if (snap == null) return record(c, best, md, st);
+            // an app may have two sessions (Sony LIV does): what was noted last can be the idle one's
+            if (snap == null || !android.text.TextUtils.equals(snap.title, title(md))) return record(c, best, md, st);
             int s = st.getState();
             snap.playing = s == PlaybackState.STATE_PLAYING || s == PlaybackState.STATE_BUFFERING;
             snap.controller = best;
@@ -777,14 +875,17 @@ public class MediaWatch extends NotificationListenerService {
             if (length > 0 && at > 0) snap.progress = Math.min(1f, Math.max(0f, at / (float) length));
             return snap;
         }
-        if (c == null) return null;
+        if (c == null || SystemClock.uptimeMillis() < deniedUntil) return null;
         MediaSessionManager msm = Compat.svc(c, MediaSessionManager.class);
         if (msm == null) return null;
         List<MediaController> list;
         try {
             list = msm.getActiveSessions(new ComponentName(c, MediaWatch.class));
+        } catch (SecurityException e) {
+            deniedUntil = SystemClock.uptimeMillis() + DENIED_BACKOFF_MS;
+            return null; // not approved as a listener
         } catch (RuntimeException e) {
-            return null; // not approved as a listener or binder failure
+            return null; // binder failure
         }
         if (list == null) return null;
         for (MediaController m : list) {

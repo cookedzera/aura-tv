@@ -49,6 +49,17 @@ public class SceneTest {
     }
 
     @Test
+    public void offSurvivesSetupAndDoesNotSelectADream() {
+        Context c = RuntimeEnvironment.getApplication();
+        Prefs.of(c).edit().putString(Prefs.SAVER, "off").commit();
+        assertEquals("off", Prefs.saver(c));
+        assertFalse(Prefs.saverEnabled(c));
+        for (String[] step : Adb.setup(c)) assertFalse(step[1].contains("screensaver_components"));
+        Prefs.of(c).edit().putString(Prefs.SAVER, "photos").commit();
+        assertTrue(Prefs.saverEnabled(c));
+    }
+
+    @Test
     public void offUntilAskedFor() {
         Context c = RuntimeEnvironment.getApplication();
         assertFalse("scenes use the network: off until switched on", Prefs.on(c, Prefs.SCENES));

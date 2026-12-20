@@ -44,6 +44,21 @@ final class HomeTestSupport {
         }
     }
 
+    /**
+     * Frees {@link Habits#NOTES} from an earlier test's write. Robolectric drops the writes still queued
+     * as a test ends, and a commit waiting behind one of those (Android always finishes them) would
+     * wait for good, with every later note behind it. Interrupted, it gives up and the rest go on.
+     */
+    static void freeNotes() throws InterruptedException {
+        java.util.concurrent.Future<?> clear = Habits.NOTES.submit(() -> {});
+        for (int i = 0; i < 200 && !clear.isDone(); i++) {
+            Thread.sleep(25);
+            if (i < 4) continue; // a note still being written normally
+            for (Thread t : Thread.getAllStackTraces().keySet()) if (t.getName().equals("notes")) t.interrupt();
+        }
+        Assert.assertTrue("the notes writer is free", clear.isDone());
+    }
+
     /** Tears down an {@link ActivityController} safely regardless of its current lifecycle state. */
     static void destroyQuietly(ActivityController<?> c) {
         if (c == null) return;

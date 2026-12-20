@@ -1,0 +1,21 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="horizon_no_inputs">Pas d’entrées disponibles</string>
+    <string name="horizon_at_end">Quand la lecture se termine</string>
+    <string name="horizon_cancel">Annuler la minuterie · reste %1$s</string>
+    <string name="horizon_end_lost">Fin de lecture non disponible · Minuterie inchangée</string>
+    <string name="settings_apps_widgets">Applis et widgets</string>
+    <string name="settings_profile_weather">Profil et météo</string>
+    <string name="settings_remote_devices">Télécommande et appareils</string>
+    <string name="settings_view_speed">Affichage et vitesse</string>
+    <string name="settings_tv">Ce téléviseur</string>
+    <string name="settings_about">À propos d’Aura</string>
+    <string name="settings_enter">↑ ↓ Parcourir · OK Options</string>
+    <string name="settings_controls">← → Modifier la valeur · OK Sélectionner · Retour Revenir</string>
+    <string name="settings_try_tiles">← → Prévisualiser un style de vignettes · OK Essayer le style suivant</string>
+    <string name="settings_apply_tiles">← → Aperçu · OK Appliquer · Retour Annuler</string>
+    <string name="settings_manage">Gérer</string>
+    <string name="settings_connections">Téléphone et appareils</string>
+    <string name="kodi_subtitles">Sous-titres</string>
+    <string name="kodi_audio">Audio</string>
+</resources>

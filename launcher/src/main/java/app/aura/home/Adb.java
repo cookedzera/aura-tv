@@ -62,14 +62,26 @@ final class Adb {
     // finding the remote and reading Android's question takes a while (a minute wasn't enough on test)
     private static final int REPLY_MS = 8000, ASK_MS = 180_000, RUN_MS = 600_000;
 
-    /** How a connection ended: in, in without being asked, debugging off, refused, or something else. */
-    static final String OK = "ok", OPEN_DOOR = "open", OFF = "off", DENIED = "denied", FAILED = "failed";
+    /** How a connection ended: in, in without being asked, debugging off, on but closed to the TV's own apps, refused, or something else. */
+    static final String OK = "ok", OPEN_DOOR = "open", OFF = "off", SHUT = "shut", DENIED = "denied", FAILED = "failed";
+    /** In by {@link SelfLink}, for setup only: {@link #runSetup} goes the same way. */
+    static final String ONCE = "once";
 
     private Adb() { }
 
     /** Android said no, or nobody answered its question in time. */
     static final class Denied extends IOException {
         Denied(String m) {
+            super(m);
+        }
+    }
+
+    /**
+     * Debugging answers and hangs up before a word: Fire OS does that to the TV's own apps since
+     * 7.6.6.9 and 8.1.0.3. A phone or a computer is still let in.
+     */
+    static final class Shut extends IOException {
+        Shut(String m) {
             super(m);
         }
     }
@@ -99,6 +111,8 @@ final class Adb {
             InetSocketAddress at = new InetSocketAddress(host, port);
             Link l;
             try {
+                // from the TV's end of SelfLink only: never out to a real device at that address
+                if (SelfLink.HOST.equals(host)) s.bind(new InetSocketAddress(SelfLink.TV, 0));
                 s.connect(at, 3000);
                 l = new Link(s);
             } catch (IOException e) {
@@ -106,12 +120,13 @@ final class Adb {
                 try { s.close(); } catch (IOException ignored) { }
                 throw e;
             }
-            boolean signed = false, offered = false, asked = false;
+            boolean signed = false, offered = false, asked = false, heard = false;
             try {
                 s.setSoTimeout(REPLY_MS);
                 l.send(CNXN, VERSION, MAX_DATA, "host::\0".getBytes(UTF8));
                 while (true) {
                     Msg m = l.read();
+                    heard = true;
                     if (m.cmd == CNXN) {
                         l.unguarded = !asked;
                         return l;
@@ -144,9 +159,10 @@ final class Adb {
             } catch (SocketTimeoutException | EOFException e) {
                 l.close();
                 // only an unanswered prompt is a refusal; a non-ADB listener closing/timing out before AUTH isn't
-                throw mayAsk && offered ? new Denied("no answer") : e;
+                throw mayAsk && offered ? new Denied("no answer") : !heard && e instanceof EOFException ? new Shut("hung up") : e;
             } catch (IOException | RuntimeException e) {
                 l.close();
+                if (!heard && e instanceof java.net.SocketException) throw new Shut(e.getMessage());
                 throw e;
             }
         }
@@ -362,7 +378,7 @@ final class Adb {
         return "Aura@" + Build.MODEL.replace(' ', '_');
     }
 
-    private static final int[] OEM_PORTS = {1127, 5114, 7896, 30105, 31015};
+    static final int[] OEM_PORTS = {1127, 5114, 7896, 30105, 31015};
 
     /**
      * Probes candidate loopback ADB ports in parallel with a non-blocking NIO {@link java.nio.channels.Selector}.
@@ -471,12 +487,15 @@ final class Adb {
      */
     private static Link link(Context c, boolean mayAsk) throws IOException {
         Denied denied = null;
+        Shut shut = null;
         int std = probeLocalPort(250, PORT);
         if (std > 0) {
             try {
                 return Link.open("127.0.0.1", std, key(dir(c)), name(), mayAsk);
             } catch (Denied e) {
                 denied = e;
+            } catch (Shut e) {
+                shut = e;
             } catch (IOException ignored) {
             }
         }
@@ -493,7 +512,7 @@ final class Adb {
         }
         boolean canTls = Build.VERSION.SDK_INT >= 30 && Prefs.device(c).getBoolean("adb_paired", false);
         if (!canTls || (mayAsk && denied != null)) {
-            throw denied != null ? denied : new ConnectException("local adb off");
+            throw denied != null ? denied : shut != null ? shut : new ConnectException("local adb off");
         }
         int last = Prefs.device(c).getInt("adb_tls_port", 0);
         if (last > 0) {
@@ -503,7 +522,7 @@ final class Adb {
             }
         }
         InetSocketAddress at = AdbTls.find(c, AdbTls.CONNECT, 4000);
-        if (at == null) throw denied != null ? denied : new ConnectException("wireless debugging is off");
+        if (at == null) throw denied != null ? denied : shut != null ? shut : new ConnectException("wireless debugging is off");
         Prefs.device(c).edit().putInt("adb_tls_port", at.getPort()).apply();
         return Link.open(at.getAddress().getHostAddress(), at.getPort(), key(dir(c)), name(), false);
     }
@@ -570,8 +589,18 @@ final class Adb {
      * Whether this TV has wireless debugging to pair with, should network debugging be missing:
      * Android 11 has it, but pairing needs a TLS call Android 11 may keep from apps (see AdbTls).
      */
-    static boolean wireless() {
-        return AdbTls.canPair();
+    static boolean wireless(Context c) {
+        // Fire OS 8 is Android 11 without that page
+        return AdbTls.canPair() && !Trouble.fireTv(c);
+    }
+
+    static boolean debugging(Context c) {
+        return android.provider.Settings.Global.getInt(c.getContentResolver(), android.provider.Settings.Global.ADB_ENABLED, 0) != 0;
+    }
+
+    /** {@link #devOptionsOn}, but false where Aura can't tell: a step isn't ticked on a guess. */
+    static boolean devOptionsSeen(Context c) {
+        return devOptionsOn(c) && (debugging(c) || !Trouble.fireTv(c));
     }
 
     /**
@@ -609,12 +638,74 @@ final class Adb {
             state = OFF;
         } catch (Denied e) {
             state = DENIED;
+        } catch (Shut e) {
+            // the way round, once its owner has said yes to it: for setup only, so "on" stays off and
+            // nothing that runs by itself ever opens it
+            if (SelfLink.allowed(c)) return connectOnce(c);
+            state = SHUT;
         } catch (IOException | RuntimeException e) {
             state = FAILED;
         }
         boolean in = state.equals(OK) || state.equals(OPEN_DOOR);
         Prefs.device(c).edit().putBoolean("adb_ok", in).putBoolean("adb_open", state.equals(OPEN_DOOR)).apply();
         return state;
+    }
+
+    /** As {@link #connect} over {@link SelfLink}: {@link #ONCE} when setup can go ahead that way. */
+    private static String connectOnce(Context c) {
+        shutOnce(takeOnce());
+        Once o = new Once();
+        try {
+            o.door = SelfLink.open(c);
+            o.link = o.door.link(key(dir(c)), name(), true);
+            note(c, "let in");
+            synchronized (Adb.class) {
+                once = o;
+            }
+            // setup follows at once; should its screen be gone by now, the way in isn't left open
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                synchronized (Adb.class) {
+                    if (once != o) return;
+                    once = null;
+                }
+                new SafeThread(() -> shutOnce(o), "self-link-end").start();
+            }, 15_000);
+            return ONCE;
+        } catch (Denied e) {
+            note(c, "debugging question not answered");
+            shutOnce(o);
+            return DENIED;
+        } catch (IOException | RuntimeException e) {
+            note(c, e.toString());
+            shutOnce(o);
+            return FAILED;
+        }
+    }
+
+    /** The way in {@link #connectOnce} opened, kept for the setup that follows. */
+    private static final class Once {
+        SelfLink.Door door;
+        Link link;
+    }
+
+    private static Once once;
+
+    private static synchronized Once takeOnce() {
+        Once o = once;
+        once = null;
+        return o;
+    }
+
+    private static void shutOnce(Once o) {
+        if (o == null) return;
+        if (o.link != null) o.link.close();
+        if (o.door != null) o.door.close();
+    }
+
+    /** How the last try over {@link SelfLink} went, for a problem report. */
+    private static void note(Context c, String what) {
+        Prefs.device(c).edit().putString("self_link_last", what).apply();
+        android.util.Log.i("AuraSetup", what);
     }
 
     /**
@@ -666,9 +757,84 @@ final class Adb {
         }
     }
 
+    /**
+     * As {@link #quietLink}, for a listener that keeps trying on its own from the moment the TV
+     * starts: one that can't connect yet says nothing about debugging being set up.
+     */
+    static Link listenLink(Context c) {
+        if (!on(c)) return null;
+        try {
+            return link(c, false);
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
     /** Consecutive {@link #run} connections that failed, since the last that worked. */
     private static volatile int failures;
     private static final int FAILURES_BEFORE_OFF = 5;
+
+    /** One TV permission group checked live without needing an ADB connection. */
+    static final class PermStatus {
+        final String id;
+        final String label;
+        final boolean granted;
+
+        PermStatus(String id, String label, boolean granted) {
+            this.id = id;
+            this.label = label;
+            this.granted = granted;
+        }
+    }
+
+    /** Short platform name for onboarding and setup instructions. */
+    static String platformLabel(Context c) {
+        if (Trouble.fireTv(c)) return "Fire TV";
+        if ("Google TV".equals(HomeRole.other(c))) return "Google TV";
+        return "Android TV";
+    }
+
+    /** Live snapshot of Aura's key ADB-unlocked TV permissions, filtered to what this TV supports. */
+    static List<PermStatus> audit(Context c) {
+        List<PermStatus> out = new ArrayList<>();
+        out.add(new PermStatus("secure", c.getString(R.string.welcome_perm_secure),
+                Compat.granted(c, android.Manifest.permission.WRITE_SECURE_SETTINGS)));
+        out.add(new PermStatus("media", c.getString(R.string.welcome_perm_media),
+                MediaWatch.isListed(c)));
+        out.add(new PermStatus("usage", c.getString(R.string.welcome_perm_usage),
+                Habits.granted(c)));
+        if (Build.VERSION.SDK_INT >= 23 && hasPermissionDeclared(c, "android.permission.READ_TV_LISTINGS")) {
+            out.add(new PermStatus("tv", c.getString(R.string.welcome_perm_tv),
+                    Compat.granted(c, "android.permission.READ_TV_LISTINGS")));
+        }
+        if (Compat.hasDeviceAdmin(c)) {
+            out.add(new PermStatus("standby", c.getString(R.string.welcome_perm_standby),
+                    Power.canSleep(c)));
+        }
+        out.add(new PermStatus("logs", c.getString(R.string.welcome_perm_logs),
+                Compat.granted(c, android.Manifest.permission.DUMP)
+                        && (!readsLogs() || Compat.granted(c, android.Manifest.permission.READ_LOGS))));
+        return out;
+    }
+
+    /** From Android 13 Aura reads the log over this link instead (see {@link ProfileButton}). */
+    private static boolean readsLogs() {
+        return Build.VERSION.SDK_INT < 33;
+    }
+
+    /** Returns {@code {grantedCount, totalCount}} for {@link #audit(Context)}. */
+    static int[] auditCounts(Context c) {
+        List<PermStatus> list = audit(c);
+        int ok = 0;
+        for (PermStatus ps : list) if (ps.granted) ok++;
+        return new int[]{ok, list.size()};
+    }
+
+    /** True once every applicable ADB permission group in {@link #audit(Context)} is active. */
+    static boolean essentialsGranted(Context c) {
+        int[] counts = auditCounts(c);
+        return counts[1] > 0 && counts[0] >= counts[1];
+    }
 
     private static boolean hasPermissionDeclared(Context c, String perm) {
         try {
@@ -680,24 +846,38 @@ final class Adb {
 
     /** What setup-aura.ps1 does from a PC, minus installing: each step with what it switches on. */
     static String[][] setup(Context c) {
+        return setup(c, true);
+    }
+
+    /**
+     * {@code here}: run on the TV itself. A phone or a computer (SetupPage) leaves Home alone, which
+     * the owner then takes on the TV, and the steps that restart Aura or take a minute.
+     */
+    static String[][] setup(Context c, boolean here) {
         String p = c.getPackageName();
         List<String[]> s = new ArrayList<>();
         // only the preferred home activity: setup leaves Home's role alone, the owner keeps that choice
-        if (Build.VERSION.SDK_INT >= 24) s.add(new String[]{c.getString(R.string.home), "cmd package set-home-activity " + p + "/" + HomeActivity.class.getName()});
+        if (here && Build.VERSION.SDK_INT >= 24) s.add(new String[]{c.getString(R.string.home), "cmd package set-home-activity " + p + "/" + HomeActivity.class.getName()});
         // Android 13+ greys out the Accessibility switch of an app installed from a file ("restricted
         // setting"); lifting it first lets the Home button service turn on right after
         if (Build.VERSION.SDK_INT >= 33) s.add(new String[]{c.getString(R.string.accessibility), "appops set " + p + " ACCESS_RESTRICTED_SETTINGS allow"});
         if (Build.VERSION.SDK_INT >= 33) s.add(new String[]{c.getString(R.string.notifications), "pm grant " + p + " android.permission.POST_NOTIFICATIONS"});
         // Google TV, Fire TV and others that keep Home for their own launcher: the Home button service takes it
-        if (HomeRole.keepsHome(c) && !HomeKeys.on(c)) s.add(new String[]{c.getString(R.string.home_button), HomeKeys.enableCommand(c)});
+        if (here && HomeRole.keepsHome(c) && !HomeKeys.on(c)) s.add(new String[]{c.getString(R.string.home_button), HomeKeys.enableCommand(c)});
         s.add(new String[]{c.getString(R.string.block_ads_animations), "pm grant " + p + " android.permission.WRITE_SECURE_SETTINGS"});
         if (Build.VERSION.SDK_INT >= 23) s.add(new String[]{c.getString(R.string.settings), "appops set " + p + " WRITE_SETTINGS allow"});
+        // some TVs (TCL, Sony, Hisense, Fire TV) end apps in standby and switch their services off with
+        // them. AUTO_START / APP_AUTO_START are TCL's and Xiaomi's; RUN_ANY_IN_BACKGROUND keeps services alive on Android 9+
+        if (Build.VERSION.SDK_INT >= 23) {
+            s.add(new String[]{c.getString(R.string.stays_on_after_standby), "dumpsys deviceidle whitelist +" + p
+                    + "; for o in AUTO_START APP_AUTO_START RUN_ANY_IN_BACKGROUND; do appops set " + p + " $o allow >/dev/null 2>&1; done"});
+        }
         s.add(new String[]{c.getString(R.string.wi_fi_name), "pm grant " + p + " android.permission.DUMP"});
-        // the firmware takes the remote's profile button and accessibility key filter swallows TV volume repeats: the log is how Aura knows
-        s.add(new String[]{c.getString(R.string.profile_button), "pm grant " + p + " android.permission.READ_LOGS"});
         s.add(new String[]{c.getString(R.string.memory), "pm grant " + p + " android.permission.PACKAGE_USAGE_STATS"});
         s.add(new String[]{c.getString(R.string.smart_stack_today), "appops set " + p + " GET_USAGE_STATS allow"});
-        if (Build.VERSION.SDK_INT >= 23) s.add(new String[]{c.getString(R.string.wi_fi_sheet), "pm grant " + p + " android.permission.ACCESS_FINE_LOCATION"});
+        if (Build.VERSION.SDK_INT >= 23) {
+            s.add(new String[]{c.getString(R.string.wi_fi_sheet), "pm grant " + p + " android.permission.ACCESS_FINE_LOCATION; pm grant " + p + " android.permission.ACCESS_COARSE_LOCATION"});
+        }
         if (Build.VERSION.SDK_INT >= 23 && hasPermissionDeclared(c, "android.permission.READ_TV_LISTINGS")) {
             s.add(new String[]{c.getString(R.string.continue_watching), "pm grant " + p + " android.permission.READ_TV_LISTINGS"});
         }
@@ -710,17 +890,25 @@ final class Adb {
         if (Compat.hasDeviceAdmin(c)) {
             s.add(new String[]{c.getString(R.string.standby), "dpm set-active-admin --user 0 " + p + "/" + SleepAdmin.class.getName()});
         }
-        s.add(new String[]{c.getString(R.string.screensaver),
+        if (Prefs.saverEnabled(c)) s.add(new String[]{c.getString(R.string.screensaver),
                 "settings put secure screensaver_components " + p + "/" + Ambient.class.getName()
                         + " && settings put secure screensaver_enabled 1"
                         + " && settings put secure screensaver_activate_on_sleep 1"
                         + " && settings put secure screensaver_activate_on_dock 1"});
         // the slowest: Aura compiled ahead of time opens and scrolls quicker
         if (Build.VERSION.SDK_INT >= 31) s.add(new String[]{c.getString(R.string.bluetooth), "pm grant " + p + " android.permission.BLUETOOTH_CONNECT"});
-        if (Build.VERSION.SDK_INT >= 24) s.add(new String[]{c.getString(R.string.adb_speed), "cmd package compile -m speed -f " + p});
-        // very last, and only when needed: Android restarts an app whose permission to install changes
-        if (Build.VERSION.SDK_INT >= 26 && !c.getPackageManager().canRequestPackageInstalls()) {
-            s.add(new String[]{c.getString(R.string.updates), "appops set " + p + " REQUEST_INSTALL_PACKAGES allow"});
+        if (here && Build.VERSION.SDK_INT >= 24) s.add(new String[]{c.getString(R.string.adb_speed), "cmd package compile -m speed -f " + p});
+        // the firmware takes the remote's profile button and accessibility key filter swallows TV volume repeats: the log is how Aura knows
+        String logs = readsLogs() ? "pm grant " + p + " android.permission.READ_LOGS" : null;
+        boolean restarts = logs != null && !Compat.granted(c, android.Manifest.permission.READ_LOGS);
+        if (logs != null && !restarts) s.add(new String[]{c.getString(R.string.profile_button), logs});
+        // very last, and only when needed: Android restarts an app whose permission to install changes, and
+        // (from Android 12) one that's first let read the log. Both in one go, outliving the Aura that asked
+        String updates = here && Build.VERSION.SDK_INT >= 26 && !c.getPackageManager().canRequestPackageInstalls()
+                ? "appops set " + p + " REQUEST_INSTALL_PACKAGES allow" : null;
+        if (restarts || updates != null) {
+            s.add(new String[]{c.getString(updates != null ? R.string.updates : R.string.profile_button),
+                    !restarts ? updates : updates == null ? logs : "trap '' HUP; " + logs + "; " + updates});
         }
         return s.toArray(new String[0][]);
     }
@@ -743,27 +931,62 @@ final class Adb {
 
     /** Runs {@link #setup}'s steps one by one, off the main thread; a step that fails is named. */
     static void runSetup(Context c, Progress p) {
+        runSetup(c, true, p);
+    }
+
+    /** {@code home} false: only the permissions, the Home button stays with whoever has it. */
+    static void runSetup(Context c, boolean home, Progress p) {
         final Context app = c.getApplicationContext();
-        final String[][] steps = setup(app);
+        final String[][] steps = home ? setup(app) : withoutHome(app, setup(app));
         final int[] ok = {0}, at = {0};
         final List<String> failed = new ArrayList<>();
         new SafeThread(() -> {
-            for (int i = 0; i < steps.length; i++) {
-                at[0] = i;
-                p.step(i, steps.length, steps[i][0]);
-                if (i == steps.length - 1 && steps[i][1].contains("REQUEST_INSTALL_PACKAGES")) p.restarting(ok[0] + 1, steps.length, failed);
-                List<String> out = run(app, steps[i][1]);
-                String o = out == null ? null : out.get(0);
-                // pm and settings say nothing when it works; the rest print Success; "already" is fine too
-                if (o != null && (!o.contains("Exception") && !o.contains("Error") || o.contains("already"))) ok[0]++;
-                else failed.add(steps[i][0]);
-                if (out == null) break;
+            // a TV that only lets other devices in: one way in for all the steps, shut behind them
+            final Once once = takeOnce();
+            try {
+                for (int i = 0; i < steps.length; i++) {
+                    at[0] = i;
+                    p.step(i, steps.length, steps[i][0]);
+                    if (i == steps.length - 1 && restarts(app, steps[i][1])) p.restarting(ok[0] + 1, steps.length, failed);
+                    List<String> out = once == null ? run(app, steps[i][1]) : runOn(once.link, steps[i][1]);
+                    String o = out == null ? null : out.get(0);
+                    // pm and settings say nothing when it works; the rest print Success; "already" is fine too
+                    if (o != null && (!o.contains("Exception") && !o.contains("Error") || o.contains("already"))) ok[0]++;
+                    else failed.add(steps[i][0]);
+                    if (out == null) break;
+                }
+            } finally {
+                shutOnce(once);
             }
+            if (once != null) note(app, ok[0] + " of " + steps.length + (failed.isEmpty() ? "" : ", not " + failed));
             p.done(ok[0], steps.length, failed);
         }, "adb-setup", () -> {
             failed.add(steps[at[0]][0]);
             p.done(ok[0], steps.length, failed);
         }).start();
+    }
+
+    /** One command over a link that's already open; null when the link is gone. */
+    private static List<String> runOn(Link l, String command) {
+        try {
+            return java.util.Collections.singletonList(l.run(command));
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Whether Android ends Aura as it runs this step. */
+    private static boolean restarts(Context c, String command) {
+        return command.contains("REQUEST_INSTALL_PACKAGES")
+                || command.contains("READ_LOGS") && !Compat.granted(c, android.Manifest.permission.READ_LOGS);
+    }
+
+    static String[][] withoutHome(Context c, String[][] steps) {
+        List<String[]> out = new ArrayList<>();
+        for (String[] s : steps) {
+            if (!s[0].equals(c.getString(R.string.home)) && !s[0].equals(c.getString(R.string.home_button))) out.add(s);
+        }
+        return out.toArray(new String[0][]);
     }
 
     /** Types {@code text} into whatever field is focused on the TV via Android's input shell. */

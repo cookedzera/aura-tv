@@ -33,7 +33,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * ({@link #asContent}) eases to x1.10, and a press sinks either to 0.95 of that. On LOW the rise
  * is a short ease-out and only view properties move.
  */
-final class Card extends View {
+final class Card extends View implements Lit {
     interface FocusListener {
         void onFocus(Card c, boolean gained);
     }
@@ -75,6 +75,8 @@ final class Card extends View {
      */
     Backdrop glass;
     private boolean lightHomeGlass;
+    /** Aurora tiles: the top edge catches the app's own color, and the focus ring is a warm ivory. */
+    boolean auroraRim;
     /** Runs on every frame the card rises, settles or is pressed: a cell's name rides the tile's growth. */
     Runnable moved;
     /** Its focus shadow is one of {@link FocusLayer}'s shared views (LOW), so it draws none of its own. */
@@ -139,7 +141,10 @@ final class Card extends View {
     private static long leftAt = Long.MIN_VALUE / 2;
     private static float leftX, leftY;
     /** An app tile's rim and shadow light up over this as it rises; a logo that lands late fades in as long. */
-    private static final int LIGHT_IN = 150;
+    private static final int LIGHT_IN = 150, MELT = 520;
+    /** Its next picture melts into place over the one it has (the News widget turning to another story), not swapped. */
+    boolean melts;
+    private Paint under;
     /** The glass's colour filter at 65 strengths of focus, shared by every card: none is made as a card lights. */
     private static final int PANE_STEPS = 65;
     private static final ColorMatrixColorFilter[] PANES = new ColorMatrixColorFilter[PANE_STEPS * 2];
@@ -225,6 +230,9 @@ final class Card extends View {
     @Override
     protected void onSizeChanged(int w, int h, int ow, int oh) {
         rect.set(0, 0, w, h);
+        // Resize can restore focus before the new cell has a width. Reapply the gap cap
+        // even when reduced motion or a quick key repeat has already settled the rise.
+        if (w != ow && w > 0 && room >= 0 && risen != 0f) applyScale();
         reflection = null;
         dropRestBaked();
         if (w > 0 && h > 0) {
@@ -257,12 +265,11 @@ final class Card extends View {
         // a hairline all the way round the pane, brightest where the light falls on the top edge
         syncRim(w, h);
         syncRing(h);
-        sheen.setShader(new LinearGradient(0, 0, w * 0.55f, h, 0x38FFFDF9, 0x00FFFFFF, Shader.TileMode.CLAMP));
-        glintShader = new LinearGradient(0, 0, w * 0.42f, h, new int[]{0x00FFFFFF, 0x66FFFFFF, 0x00FFFFFF},
-                new float[]{0.4f, 0.5f, 0.6f}, Shader.TileMode.CLAMP);
-        glint.setShader(glintShader);
-        // the parallax light: made once, moved by a matrix (a new gradient every frame costs this GPU ~10 ms)
-        spot.setShader(new android.graphics.RadialGradient(0, 0, 1, 0xFFFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+        // focus-only shaders are made lazily on first focus/tilt/glint draw instead of for every resting tile
+        sheen.setShader(null);
+        glintShader = null;
+        glint.setShader(null);
+        spot.setShader(null);
         account();
     }
 
@@ -314,16 +321,22 @@ final class Card extends View {
 
     /** The picture fading in over the card's colour in 150 ms, a redraw a frame for that long only. */
     private void fadeArtIn() {
+        if (under != null) under.setShader(null);
+        fadeArtIn(LIGHT_IN);
+    }
+
+    private void fadeArtIn(int ms) {
         if (artFade == null) {
             artFade = ValueAnimator.ofFloat(0f, 1f);
-            artFade.setDuration(LIGHT_IN);
             artFade.setInterpolator(Ui.EASE_DECEL);
             artFade.addUpdateListener(a -> {
                 artAlpha = a.getAnimatedFraction();
+                if (artAlpha == 1f && under != null) under.setShader(null);
                 invalidate();
             });
         }
         artFade.cancel();
+        artFade.setDuration(ms);
         artAlpha = 0f;
         artFade.start();
     }
@@ -352,6 +365,11 @@ final class Card extends View {
             mid = 0x47FFFFFF;
             // A darker lower rim still separates the tile from bright water, skies and snow.
             bot = 0x640A0E16;
+        } else if (auroraRim && !hc) {
+            int accent = color | 0xFF000000;
+            top = Ui.withAlpha(Ui.mix(0xFFFFFAF5, accent, 0.40f), 0x86);
+            mid = 0x1AFFFFFF;
+            bot = Ui.withAlpha(Ui.mix(0xFFFFFFFF, accent, 0.22f), 0x2E);
         }
         int key = 17;
         key = 31 * key + w;
@@ -371,8 +389,9 @@ final class Card extends View {
     /** Updates the focus ring gradient and stroke width lazily when size, contrast, or wallpaper tint changes. */
     private void syncRing(int h) {
         if (h <= 0) return;
-        int top = Ui.ringTop(), bot = Ui.ringBottom();
         boolean hc = Ui.highContrast;
+        int top = auroraRim && !hc ? 0xFFFFFAF5 : Ui.ringTop();
+        int bot = auroraRim && !hc ? 0xE6FFE8CE : Ui.ringBottom();
         int key = 17;
         key = 31 * key + h;
         key = 31 * key + top;
@@ -387,7 +406,13 @@ final class Card extends View {
 
     /** A band of light sweeps once across the card, like a reflection catching glass. */
     void glint() {
-        if (Ui.reduceMotion || glintShader == null || (glintAnim != null && glintAnim.isRunning())) return;
+        int w = getWidth(), h = getHeight();
+        if (Ui.calm() || w <= 0 || h <= 0 || (glintAnim != null && glintAnim.isRunning())) return;
+        if (glintShader == null) {
+            glintShader = new LinearGradient(0, 0, w * 0.42f, h, new int[]{0x00FFFFFF, 0x66FFFFFF, 0x00FFFFFF},
+                    new float[]{0.4f, 0.5f, 0.6f}, Shader.TileMode.CLAMP);
+            glint.setShader(glintShader);
+        }
         glintAnim = ValueAnimator.ofFloat(0f, 1f);
         glintAnim.setDuration(1150);
         glintAnim.setInterpolator(Ui.SOFT);
@@ -439,6 +464,8 @@ final class Card extends View {
 
     @Override
     protected void onDetachedFromWindow() {
+        TO_BAKE.remove(this);
+        bakeNow = false;
         if (swayAnim != null) swayAnim.cancel();
         // ended at rest rather than cut off midway: the switcher shows its cards again, and one must
         // not come back half lit or half grown
@@ -491,6 +518,12 @@ final class Card extends View {
         account();
     }
 
+    /** Keep the previous frame while the home painter renders fresh widget data. */
+    void refreshDeferred(Tiles.Painter snapshot) {
+        painter = snapshot;
+        stale = true;
+    }
+
     /** What its picture is painted from. */
     Tiles.Painter painter() {
         return painter;
@@ -533,8 +566,15 @@ final class Card extends View {
         if (laid) {
             bitmap = b;
             reflection = null;
+            boolean melt = melts && had && !Ui.calm() && isShown() && artAlpha == 1f;
+            melts = false;
+            if (melt) {
+                if (under == null) under = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+                under.setShader(art.getShader());
+            }
             showArt(w, h);
-            if (!had && !Ui.light && isShown()) fadeArtIn();
+            if (melt) fadeArtIn(MELT);
+            else if (!had && !Ui.light && isShown()) fadeArtIn();
             invalidate();
         }
         account();
@@ -660,7 +700,8 @@ final class Card extends View {
     @Override
     protected void onDraw(Canvas c) {
         int w = getWidth(), h = getHeight();
-        // only glass is worth baking: a plain tile's badge is two circles, cheaper drawn than kept
+        // only glass is worth baking: a plain tile kept as a picture drew no faster as the focus moved, took more
+        // of the processor (baked and uploaded again each time the focus leaves it) and 3 MB more (measured for 257)
         boolean needsBake = glass != null;
         if ((!Ui.light || !needsBake) && restBaked != null) dropRestBaked();
         if (Ui.light && needsBake && !hovered && w > 0 && h > 0 && art.getShader() != null
@@ -692,10 +733,11 @@ final class Card extends View {
                     return;
                 }
                 // the budget is for the screen's frames; a picture drawn into a bitmap (a snapshot) bakes at once
-                canBake = !c.isHardwareAccelerated() || bakeTurn(getDrawingTime());
-                if (!canBake) postInvalidateOnAnimation();
+                canBake = !c.isHardwareAccelerated() || bakeNow;
+                if (!canBake) bakeLater();
             }
             if (canBake) {
+                bakeNow = false;
                 try {
                     // reused while its size holds: a new full-size picture per bake (every scroll stop,
                     // every photo change) was megabytes of garbage a minute on a small TV. Android
@@ -725,21 +767,45 @@ final class Card extends View {
                 }
             }
         }
+        // not at rest after all: its turn doesn't carry over into the middle of a later move
+        bakeNow = false;
         drawCard(c, w, h, 0, 0, false);
     }
 
-    /** Bakes a frame may take: home coming back re-bakes every tile, and all at once that was a 38-frame stall. */
-    private static final int BAKES_PER_FRAME = 2;
-    private static long bakeFrame = -1;
-    private static int bakesThisFrame;
+    /**
+     * Tiles waiting to be baked. A bake costs a weak chip most of a frame, or all of it, and its upload
+     * the same again, and every scroll's end re-bakes the screen: done in the frames right after it, the
+     * next press met ten slow ones. So they wait for the remote to rest, drawing directly meanwhile,
+     * then go one at a time with frames to spare between them. Main thread.
+     */
+    private static final java.util.LinkedHashSet<Card> TO_BAKE = new java.util.LinkedHashSet<>();
+    private static final android.os.Handler BAKER = new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final Runnable BAKE_NEXT = Card::bakeNext;
+    static final long BAKE_REST_MS = 350, BAKE_GAP_MS = 48;
+    /** Its turn: the next draw bakes. */
+    private boolean bakeNow;
 
-    /** Whether this frame still has a bake to spare; the tiles past it draw directly and bake in the next frames. Main thread. */
-    private static boolean bakeTurn(long frame) {
-        if (frame != bakeFrame) {
-            bakeFrame = frame;
-            bakesThisFrame = 0;
+    private void bakeLater() {
+        if (!TO_BAKE.add(this) || TO_BAKE.size() > 1) return;
+        BAKER.removeCallbacks(BAKE_NEXT);
+        BAKER.postDelayed(BAKE_NEXT, BAKE_GAP_MS);
+    }
+
+    private static void bakeNext() {
+        if (TO_BAKE.isEmpty()) return;
+        long left = movedAt + BAKE_REST_MS - SystemClock.uptimeMillis();
+        if (gridMoving || left > 0 && left <= BAKE_REST_MS) {
+            BAKER.postDelayed(BAKE_NEXT, Math.max(BAKE_GAP_MS, left));
+            return;
         }
-        return bakesThisFrame++ < BAKES_PER_FRAME;
+        java.util.Iterator<Card> it = TO_BAKE.iterator();
+        Card next = it.next();
+        it.remove();
+        if (next.attached && next.isShown()) {
+            next.bakeNow = true;
+            next.invalidate();
+        }
+        if (!TO_BAKE.isEmpty()) BAKER.postDelayed(BAKE_NEXT, BAKE_GAP_MS);
     }
 
     private void drawCard(Canvas c, int w, int h, int lx, int ly, boolean haveLoc) {
@@ -793,7 +859,8 @@ final class Card extends View {
         if (art.getShader() != null) {
             if (artAlpha < 1f) {
                 // a logo that landed late comes up over the card's colour
-                if (glass == null) c.drawRoundRect(rect, radius, radius, plain);
+                if (under != null && under.getShader() != null) c.drawRoundRect(rect, radius, radius, under);
+                else if (glass == null) c.drawRoundRect(rect, radius, radius, plain);
                 art.setAlpha(Math.round(255 * artAlpha));
             }
             c.drawRoundRect(rect, radius, radius, art);
@@ -803,15 +870,18 @@ final class Card extends View {
             // Never the painter here: painters allocate, and this runs on every frame the card animates
             c.drawRoundRect(rect, radius, radius, plain);
         }
-        if (focus > 0f) {
-            sheen.setAlpha(Math.round(255 * focus));
-            c.drawRoundRect(rect, radius, radius, sheen);
-        } else if (hovered) {
-            sheen.setAlpha(90);
+        if (focus > 0f || hovered) {
+            if (sheen.getShader() == null) {
+                sheen.setShader(new LinearGradient(0, 0, w * 0.55f, h, 0x38FFFDF9, 0x00FFFFFF, Shader.TileMode.CLAMP));
+            }
+            sheen.setAlpha(focus > 0f ? Math.round(255 * focus) : 90);
             c.drawRoundRect(rect, radius, radius, sheen);
         }
         if (depth) {
             // a soft spot of light that travels the other way, like a lamp catching the glass
+            if (spot.getShader() == null) {
+                spot.setShader(new android.graphics.RadialGradient(0, 0, 1, 0xFFFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+            }
             float cx = w * (0.5f + ry / 6f), cy = h * (0.25f - rx / 5f);
             spotMatrix.setScale(w * 0.55f, w * 0.55f);
             spotMatrix.postTranslate(cx, cy);
@@ -819,7 +889,7 @@ final class Card extends View {
             spot.setAlpha(Math.round(70 * focus));
             c.drawRoundRect(rect, radius, radius, spot);
         }
-        if (glintPos >= 0f) {
+        if (glintPos >= 0f && glintShader != null) {
             glintMatrix.setTranslate(-w * 1.1f + glintPos * w * 2.2f, 0);
             Ui.place(glint, glintMatrix);
             c.drawRoundRect(rect, radius, radius, glint);
@@ -830,7 +900,7 @@ final class Card extends View {
         }
         if (!tvos) {
             syncRim(w, h);
-            rim.setAlpha(Math.round((glass != null ? 255 : 110) * (1f - 0.6f * focus)));
+            rim.setAlpha(Math.round((glass != null || auroraRim ? 255 : 110) * (1f - 0.6f * focus)));
             float i = rim.getStrokeWidth() / 2f;
             c.drawRoundRect(i, i, w - i, h - i, radius, radius, rim);
         }
@@ -897,6 +967,10 @@ final class Card extends View {
             leftY = loc[1] + getHeight() * getScaleY() / 2f;
             leftAt = now;
         }
+        if (!gained && lit) {
+            if (focusListener != null) focusListener.onFocus(this, false);
+            return;
+        }
         glow(gained);
         if (lift) {
             if (gained) {
@@ -918,27 +992,59 @@ final class Card extends View {
         if (focusListener != null) focusListener.onFocus(this, gained);
     }
 
+    private boolean lit;
+
+    /** Its menu is open: it stays risen and ringed although the menu's rows have the focus. */
+    @Override
+    public void keepLit(boolean on) {
+        if (lit == on) return;
+        lit = on;
+        if (on || isFocused() || focus == 0f && risen == 0f) return;
+        glow(false);
+        if (lift) {
+            riseOut();
+            sway(false);
+        }
+        removeCallbacks(hold);
+        if (pressedDown) {
+            pressedDown = false;
+            press(false);
+        }
+        longFired = false;
+    }
+
+    @Override
+    public float corner() {
+        return radius;
+    }
+
+    /** How far the focus ring reaches past the tile, px. */
+    @Override
+    public float litEdge() {
+        return ring.getStrokeWidth() + Ui.dpf(1f);
+    }
+
     /**
      * The light of focus (ring, rim, sheen, the glass filling, a baked shadow): eased on HIGH; on LOW
      * switched at once, one redraw, so only view properties move while the card rises.
      */
     private void glow(boolean gained) {
-        if (focusAnim == null) {
-            focusAnim = ValueAnimator.ofFloat(0f, 1f);
-            focusAnim.addUpdateListener(a -> {
-                focus = glowFrom + (glowTo - glowFrom) * a.getAnimatedFraction();
-                invalidate();
-            });
-        }
-        focusAnim.cancel();
         float to = gained ? 1f : 0f;
-        if (Ui.light) {
+        if (Ui.calm()) {
+            if (focusAnim != null) focusAnim.cancel();
             if (focus != to) {
                 focus = to;
                 invalidate();
             }
             return;
         }
+        if (focusAnim == null) {
+            focusAnim = ValueAnimator.ofFloat(0f, 1f);
+            focusAnim.addUpdateListener(a -> {
+                focus = glowFrom + (glowTo - glowFrom) * a.getAnimatedFraction();
+                invalidate();
+            });
+        } else focusAnim.cancel();
         glowFrom = focus;
         glowTo = to;
         int ms = gained ? (content ? Ui.CONTENT_FOCUS_IN : LIGHT_IN) : content ? Ui.CONTENT_FOCUS_OUT : Ui.APP_FOCUS_OUT;
@@ -965,11 +1071,12 @@ final class Card extends View {
         leanY = across ? 0f : Math.signum(dy) * n;
     }
 
-    /** Rising into focus: HIGH on its spring, LOW or Reduce motion in a short ease-out with no overshoot. */
+    /** HIGH uses a spring, LOW eases out, and reduced motion settles immediately. */
     private void riseIn() {
         stopRise();
         startMove(1f, Ui.reduceMotion ? 0f : leanX, Ui.reduceMotion ? 0f : leanY);
-        if (Ui.light || Ui.reduceMotion) {
+        if (settleFast()) return;
+        if (Ui.light) {
             tweenRise(1f, (content ? Ui.CONTENT_FOCUS_IN : Ui.LOW_FOCUS_IN) * pace, Ui.EASE_DECEL);
             return;
         }
@@ -982,7 +1089,17 @@ final class Card extends View {
     private void riseOut() {
         stopRise();
         startMove(0f, 0f, 0f);
+        if (settleFast()) return;
         tweenRise(0f, (content ? Ui.CONTENT_FOCUS_OUT : Ui.APP_FOCUS_OUT) * pace, content ? Ui.EASE_STANDARD : Ui.EASE_DECEL);
+    }
+
+    // The remote can outrun two simultaneous scale animations on small TVs.
+    // Settle a fast hop in the input frame. Deliberate single steps retain their easing.
+    private boolean settleFast() {
+        if (!Ui.reduceMotion && !(Ui.light && !content && pace <= .5f)) return false;
+        risen = riseTo;
+        applyMotion();
+        return true;
     }
 
     private void stopRise() {

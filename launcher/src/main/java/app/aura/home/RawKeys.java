@@ -98,6 +98,11 @@ final class RawKeys {
         reader.start();
     }
 
+    /** Connected and hearing the remote's own presses. */
+    static boolean reading() {
+        return link != null;
+    }
+
     private static synchronized void stop() {
         stopping = false;
         wanted = false;

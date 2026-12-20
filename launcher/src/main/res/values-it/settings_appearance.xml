@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="home_appearance">Colore del vetro</string>
+    <string name="home_appearance_light">Chiaro</string>
+    <string name="home_appearance_dark">Scuro</string>
+    <string name="help_home_appearance">Imposta la tinta del vetro sulla schermata Home.</string>
+</resources>

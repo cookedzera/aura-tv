@@ -210,7 +210,7 @@ public class WallpaperStuckFixesTest {
     @Test
     public void stepRefreshesFromDiskAfterGalleryDownloadsAndStartUpgradesFallback() throws Exception {
         Backdrop b = new Backdrop(c);
-        Backdrop.Wallpaper aurora = new Backdrop.Wallpaper(new JSONObject().put("file", "aurora.webp"));
+        Backdrop.Wallpaper aurora = new Backdrop.Wallpaper(new JSONObject().put("file", "lake.webp"));
         @SuppressWarnings("unchecked")
         List<Backdrop.Wallpaper> walls = field(b, "walls");
         walls.clear();
@@ -250,13 +250,13 @@ public class WallpaperStuckFixesTest {
         // Now step(1) sees the changed wallStamp and accepts the step instead of staying stuck on 1 wall.
         Assert.assertTrue("step(1) switches once new Gallery photos exist on disk", b.step(1));
 
-        // And start() while stuck on fallback aurora.webp immediately marks stale + nextAt=0.
+        // And start() while stuck on fallback lake.webp immediately marks stale + nextAt=0.
         b.stop();
         set(b, "stale", false);
         set(b, "nextAt", SystemClock.uptimeMillis() + 90_000L);
         b.start();
-        Assert.assertEquals("start() marks fallback aurora.webp stale once disk photos exist", true, field(b, "stale"));
-        Assert.assertEquals("start() schedules immediate upgrade off fallback aurora.webp", 0L, (long) (Long) field(b, "nextAt"));
+        Assert.assertEquals("start() marks fallback lake.webp stale once disk photos exist", true, field(b, "stale"));
+        Assert.assertEquals("start() schedules immediate upgrade off fallback lake.webp", 0L, (long) (Long) field(b, "nextAt"));
         b.release();
     }
 
@@ -274,8 +274,8 @@ public class WallpaperStuckFixesTest {
         Assert.assertTrue("Light mode retry schedules restFrame even when stillSince == -1", main.hasCallbacks(restFrame));
 
         // stop() finishing an in-flight crossfade must reset nextAt into the future instead of leaving it expired.
-        Backdrop.Wallpaper w1 = new Backdrop.Wallpaper(new JSONObject().put("file", "aurora.webp"));
-        Backdrop.Wallpaper w2 = new Backdrop.Wallpaper(new JSONObject().put("file", "aurora.webp"));
+        Backdrop.Wallpaper w1 = new Backdrop.Wallpaper(new JSONObject().put("file", "lake.webp"));
+        Backdrop.Wallpaper w2 = new Backdrop.Wallpaper(new JSONObject().put("file", "lake.webp"));
         set(b, "current", newSlide(w1));
         set(b, "incoming", newSlide(w2));
         set(b, "nextAt", 0L);

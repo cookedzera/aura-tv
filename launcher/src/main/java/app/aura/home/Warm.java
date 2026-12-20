@@ -109,7 +109,7 @@ final class Warm {
     }
 
     @SuppressWarnings("deprecation")
-    private static int version(Context c) {
+    static int version(Context c) {
         try {
             return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode;
         } catch (Exception e) {

@@ -1,8 +1,9 @@
-# (Re)install Aura on the TV and make it the home screen and screensaver.
+# (Re)install Aura, request Home and grant the optional TV integrations.
 # Use after a factory reset or if Android ever hands Home back to Google TV.
 param(
     [string]$Tv = $env:AURA_TV,
     [switch]$DisableGoogleHome,  # also retire the Google TV home + its setup fallback (reversible)
+    [switch]$Screensaver,       # only change the TV screensaver when explicitly requested
     [switch]$NearbyWifi          # turn on location services so Control Center can list nearby Wi-Fi
 )
 if (-not $Tv) { throw "Pass the TV's address, e.g. -Tv 192.168.1.50:5555, or set `$env:AURA_TV." }
@@ -50,6 +51,10 @@ if ($sdk -ge 23) {
     Grant-BestEffort "location" { & $adb -s $Tv shell pm grant app.aura.home android.permission.ACCESS_FINE_LOCATION }
     Grant-BestEffort "record audio" { & $adb -s $Tv shell pm grant app.aura.home android.permission.RECORD_AUDIO }
 }
+# some TVs end apps in standby and switch their services off with them; the last two are TCL's and Xiaomi's own
+if ($sdk -ge 23) {
+    Grant-BestEffort "after standby" { & $adb -s $Tv shell "dumpsys deviceidle whitelist +app.aura.home; for o in AUTO_START APP_AUTO_START; do appops set app.aura.home `$o allow; done" }
+}
 # force-lock only: lets the Standby button and sleep timer turn the TV off
 Grant-BestEffort "device admin" { & $adb -s $Tv shell dpm set-active-admin --user 0 app.aura.home/.SleepAdmin }
 # usage history for Habit Stage (read on the TV only) and a full ahead-of-time compile for speed
@@ -89,10 +94,12 @@ if ($sdk -ge 26) {
 # within a minute and Wi-Fi dropped each time, so that TV keeps it off (the sheet still toggles Wi-Fi,
 # disconnects/reconnects, and hands "Other networks" to the system picker).
 if ($NearbyWifi) { & $adb -s $Tv shell cmd location set-location-enabled true }
-& $adb -s $Tv shell settings put secure screensaver_components app.aura.home/.Ambient
-& $adb -s $Tv shell settings put secure screensaver_enabled 1
-& $adb -s $Tv shell settings put secure screensaver_activate_on_sleep 1
-& $adb -s $Tv shell settings put secure screensaver_activate_on_dock 1
+if ($Screensaver) {
+    & $adb -s $Tv shell settings put secure screensaver_components app.aura.home/.Ambient
+    & $adb -s $Tv shell settings put secure screensaver_enabled 1
+    & $adb -s $Tv shell settings put secure screensaver_activate_on_sleep 1
+    & $adb -s $Tv shell settings put secure screensaver_activate_on_dock 1
+}
 if ($DisableGoogleHome -and -not $homeSet) {
     "Google TV's home was left on: Android didn't accept Aura as Home, and with both off the TV would have none."
 } elseif ($DisableGoogleHome) {
@@ -102,7 +109,7 @@ if ($DisableGoogleHome -and -not $homeSet) {
 & $adb -s $Tv shell input keyevent KEYCODE_HOME
 $homeApp = (& $adb -s $Tv shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME) | Select-Object -Last 1
 if ("$homeApp" -match '^app\.aura\.home/') {
-    "Aura is set up. Home resolves to: $homeApp"
+    "Home resolves to $homeApp. Open another app and press Home to check the remote."
 } else {
-    "Aura is installed, but Home still opens $homeApp. On Google TV and Fire TV, open Aura and use Settings, Set up on this TV, to finish."
+    "Aura is installed. Home resolves to $homeApp. On the TV, open Aura > Settings > Home button and switch it on (a Fire TV always needs this), then test Home from another app."
 }

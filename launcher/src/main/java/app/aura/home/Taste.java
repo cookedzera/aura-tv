@@ -152,8 +152,20 @@ final class Taste {
             this.s = s;
         }
 
+        /**
+         * Until 8.0 a title's key dropped every letter outside a-z ("müller" was "mller"), and choices made
+         * then are still kept that way. Only for a title mostly in those letters: less says too little.
+         */
+        private static String beforeAccents(String key) {
+            String old = key.replaceAll("[^a-z0-9]", "");
+            return old.length() < key.length() && old.length() >= 3 && old.length() * 3 >= key.length() * 2 ? old : null;
+        }
+
         boolean declined(String key) {
-            return key != null && s.declined.contains(key);
+            if (key == null || key.isEmpty()) return false;
+            if (s.declined.contains(key)) return true;
+            String old = beforeAccents(key);
+            return old != null && s.declined.contains(old);
         }
 
         /** Shown on many visits, never opened, and still within its rest. */
@@ -192,8 +204,7 @@ final class Taste {
     /** True when {@code title} is, loosely, one of {@code keys} (a show's name inside an episode's title, or the other way). */
     static boolean matches(String title, List<String> keys) {
         String t = Continue.key(title);
-        if (t.length() < 3) return false;
-        for (String k : keys) if (k.length() >= 3 && (t.startsWith(k) || k.startsWith(t))) return true;
+        for (String k : keys) if (Continue.sameSeries(k, t)) return true;
         return false;
     }
 }

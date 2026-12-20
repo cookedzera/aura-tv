@@ -38,6 +38,8 @@ final class Bloom extends View implements Backdrop.Tick {
     private float strength = 1f, cx = 0.25f, cy = 0.75f, breath = 1f;
     private long last, now;
     private ValueAnimator colorAnim, strengthAnim, moveAnim;
+    private float fromX, fromY, toX, toY, fromStrength, toStrength;
+    private int fromColor, toColor;
 
     Bloom(Context c) {
         super(c);
@@ -116,74 +118,75 @@ final class Bloom extends View implements Backdrop.Tick {
 
     /** Glides the light to a point given as fractions of the screen. */
     void moveTo(float x, float y, long ms) {
-        if (moveAnim != null) {
-            moveAnim.cancel();
-            moveAnim = null;
-        }
-        if (getVisibility() == GONE) {
+        if (moveAnim != null) moveAnim.cancel();
+        if (getVisibility() == GONE || Ui.reduceMotion || ms <= 0) {
             cx = x;
             cy = y;
+            if (getVisibility() != GONE) place();
             return;
         }
-        final float x0 = cx, y0 = cy;
-        moveAnim = ValueAnimator.ofFloat(0f, 1f);
+        if (cx == x && cy == y) return;
+        fromX = cx;
+        fromY = cy;
+        toX = x;
+        toY = y;
+        if (moveAnim == null) {
+            moveAnim = ValueAnimator.ofFloat(0f, 1f);
+            moveAnim.setInterpolator(Ui.EMPHASIZED);
+            moveAnim.addUpdateListener(a -> {
+                float t = a.getAnimatedFraction();
+                cx = fromX + (toX - fromX) * t;
+                cy = fromY + (toY - fromY) * t;
+                place();
+            });
+        }
         moveAnim.setDuration(ms);
-        moveAnim.setInterpolator(Ui.EMPHASIZED);
-        moveAnim.addUpdateListener(a -> {
-            float t = (float) a.getAnimatedValue();
-            cx = x0 + (x - x0) * t;
-            cy = y0 + (y - y0) * t;
-            place();
-        });
         moveAnim.start();
     }
 
     void setColor(int to, long ms) {
-        if (colorAnim != null) {
-            colorAnim.cancel();
-            colorAnim = null;
-        }
-        if (getVisibility() == GONE) {
+        if (colorAnim != null) colorAnim.cancel();
+        if (getVisibility() == GONE || Ui.reduceMotion || ms <= 0) {
             color = to;
+            if (getVisibility() != GONE) recolor();
             return;
         }
-        if (ms <= 0) {
-            color = to;
-            recolor();
-            return;
+        if (color == to) return;
+        fromColor = color;
+        toColor = to;
+        if (colorAnim == null) {
+            colorAnim = ValueAnimator.ofFloat(0f, 1f);
+            colorAnim.setInterpolator(Ui.SOFT);
+            colorAnim.addUpdateListener(a -> {
+                int next = (int) argb.evaluate(a.getAnimatedFraction(), fromColor, toColor);
+                if (next != color) {
+                    color = next;
+                    recolor();
+                }
+            });
         }
-        final int from = color;
-        colorAnim = ValueAnimator.ofFloat(0f, 1f);
         colorAnim.setDuration(ms);
-        colorAnim.setInterpolator(Ui.SOFT);
-        colorAnim.addUpdateListener(a -> {
-            color = (int) argb.evaluate(a.getAnimatedFraction(), from, to);
-            recolor();
-        });
         colorAnim.start();
     }
 
     void setStrength(float to, long ms) {
-        if (strengthAnim != null) {
-            strengthAnim.cancel();
-            strengthAnim = null;
-        }
-        if (getVisibility() == GONE) {
+        if (strengthAnim != null) strengthAnim.cancel();
+        if (getVisibility() == GONE || Ui.reduceMotion || ms <= 0) {
             strength = to;
+            if (getVisibility() != GONE) recolor();
             return;
         }
-        if (ms <= 0) {
-            strength = to;
-            recolor();
-            return;
+        fromStrength = strength;
+        toStrength = to;
+        if (strengthAnim == null) {
+            strengthAnim = ValueAnimator.ofFloat(0f, 1f);
+            strengthAnim.setInterpolator(Ui.SOFT);
+            strengthAnim.addUpdateListener(a -> {
+                strength = fromStrength + (toStrength - fromStrength) * a.getAnimatedFraction();
+                recolor();
+            });
         }
-        strengthAnim = ValueAnimator.ofFloat(strength, to);
-        strengthAnim.setDuration(Math.max(1, ms));
-        strengthAnim.setInterpolator(Ui.SOFT);
-        strengthAnim.addUpdateListener(a -> {
-            strength = (float) a.getAnimatedValue();
-            recolor();
-        });
+        strengthAnim.setDuration(ms);
         strengthAnim.start();
     }
 

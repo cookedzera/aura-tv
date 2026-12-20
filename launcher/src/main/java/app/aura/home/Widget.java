@@ -9,7 +9,7 @@ import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 /** A glass dashboard card. Focused, it lifts a little and gains a bright rim; OK runs its action. */
-final class Widget extends GlassFrame {
+final class Widget extends GlassFrame implements Lit {
     Runnable onClick, onLongClick;
     private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint focusSheen = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -20,6 +20,29 @@ final class Widget extends GlassFrame {
     private int lastRingKey;
     private float focus, focusFrom, focusTo;
     private boolean longFired;
+    private int auroraColor;
+    private Paint aurora;
+
+    /** Opaque, local to this card. The background doesn't move with the photo. */
+    void aurora(int color) {
+        if (auroraColor == color) return;
+        auroraColor = color;
+        syncAurora(getWidth(), getHeight());
+        invalidate();
+    }
+
+    boolean followsWallpaper() {
+        return auroraColor == 0;
+    }
+
+    private void syncAurora(int w, int h) {
+        if (auroraColor == 0 || w <= 0 || h <= 0) {
+            aurora = null;
+            return;
+        }
+        if (aurora == null) aurora = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
+        aurora.setShader(AuroraTiles.surface(w, h, auroraColor));
+    }
 
     Widget(Context c, Backdrop b) {
         super(c, b, 26, 0.42f);
@@ -34,6 +57,25 @@ final class Widget extends GlassFrame {
             focus = focusFrom + (focusTo - focusFrom) * a.getAnimatedFraction();
             invalidate();
         });
+    }
+
+    private boolean lit;
+
+    @Override
+    public void keepLit(boolean on) {
+        if (lit == on) return;
+        lit = on;
+        if (!on && !isFocused() && focusTo == 1f) glow(false);
+    }
+
+    @Override
+    public float corner() {
+        return radius;
+    }
+
+    @Override
+    public float litEdge() {
+        return ring.getStrokeWidth() + Ui.dpf(1f);
     }
 
     private void syncRing(int h) {
@@ -56,6 +98,7 @@ final class Widget extends GlassFrame {
     @Override
     protected void onSizeChanged(int w, int h, int ow, int oh) {
         super.onSizeChanged(w, h, ow, oh);
+        syncAurora(w, h);
         syncRing(h);
         if (w > 0 && h > 0) {
             focusSheen.setShader(new android.graphics.LinearGradient(0, 0, w * 0.55f, h,
@@ -74,7 +117,8 @@ final class Widget extends GlassFrame {
                 && ((SmartStack) getChildAt(0)).coversOpaque()) {
             return;
         }
-        super.onDraw(c);
+        if (aurora != null) c.drawRoundRect(0, 0, getWidth(), getHeight(), radius, radius, aurora);
+        else super.onDraw(c);
     }
 
     @Override
@@ -102,6 +146,10 @@ final class Widget extends GlassFrame {
     protected void onFocusChanged(boolean gained, int direction, Rect previous) {
         super.onFocusChanged(gained, direction, previous);
         if (!gained) removeCallbacks(hold);
+        if (gained || !lit) glow(gained);
+    }
+
+    private void glow(boolean gained) {
         boolean low = Ui.light;
         anim.cancel();
         focusFrom = focus;

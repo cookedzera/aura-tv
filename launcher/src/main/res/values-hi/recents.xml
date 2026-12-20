@@ -1,0 +1,8 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="recents_clear_all">सभी बंद करें</string>
+    <string name="recents_browse">"◀ ▶ चुनें · OK खोलें"</string>
+    <string name="recents_close">"▲ ऐप बंद करें · ▼ सभी बंद करें"</string>
+    <string name="recents_remove">"▲ हाल के ऐप्स से हटाएँ · ▼ सभी बंद करें"</string>
+    <string name="recents_clear_hint">"▲ ऐप्स पर लौटें · OK सभी बंद करें"</string>
+</resources>

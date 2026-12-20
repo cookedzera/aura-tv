@@ -30,7 +30,6 @@ final class BatchBar extends GlassFrame {
 
     final TextView count;
     final Pad folderBtn, dockBtn, hideBtn, doneBtn;
-    private final TextView dockText;
     private final GlassFrame.Way way;
     private boolean open;
     private final Runnable gone = () -> {
@@ -69,18 +68,16 @@ final class BatchBar extends GlassFrame {
         dl.rightMargin = Ui.dp(10);
         row.addView(div, dl);
 
-        TextView[] holder = new TextView[1];
-        folderBtn = pill(c, R.drawable.ic_add, R.string.batch_folder, false, null, () -> {
+        folderBtn = pill(c, R.drawable.ic_add, R.string.batch_folder, false, () -> {
             if (listener != null) listener.toFolder();
         });
-        dockBtn = pill(c, R.drawable.ic_star, R.string.batch_dock, false, holder, () -> {
+        dockBtn = pill(c, R.drawable.ic_star, R.string.batch_dock, false, () -> {
             if (listener != null) listener.pinDock();
         });
-        dockText = holder[0];
-        hideBtn = pill(c, R.drawable.ic_hide, R.string.batch_hide, false, null, () -> {
+        hideBtn = pill(c, R.drawable.ic_hide, R.string.batch_hide, false, () -> {
             if (listener != null) listener.hideSelected();
         });
-        doneBtn = pill(c, R.drawable.ic_check, R.string.batch_done, true, null, () -> {
+        doneBtn = pill(c, R.drawable.ic_check, R.string.batch_done, true, () -> {
             if (listener != null) listener.done();
         });
 
@@ -125,7 +122,7 @@ final class BatchBar extends GlassFrame {
         return lp;
     }
 
-    private static Pad pill(Context c, int iconRes, int labelRes, boolean primary, TextView[] labelOut, Runnable onClick) {
+    private static Pad pill(Context c, int iconRes, int labelRes, boolean primary, Runnable onClick) {
         Pad p = new Pad(c, null, 17, 0f);
         p.plainColor = primary ? 0x3834C77B : 0x1EFFFFFF;
         p.edgeLight = false;
@@ -144,7 +141,6 @@ final class BatchBar extends GlassFrame {
         LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tl.leftMargin = Ui.dp(7);
         r.addView(t, tl);
-        if (labelOut != null) labelOut[0] = t;
         p.addView(r, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
         p.onClick = onClick;
         return p;
@@ -157,10 +153,6 @@ final class BatchBar extends GlassFrame {
         folderBtn.setAlpha(a);
         dockBtn.setAlpha(a);
         hideBtn.setAlpha(a);
-    }
-
-    void setDockLabel(int resId) {
-        dockText.setText(resId);
     }
 
     @Override

@@ -31,11 +31,13 @@ import android.text.TextUtils;
 final class Continue {
     static final class Item {
         String title, sub, kicker, pkg, desc;
+        // Only populated for the text-first library. Never persisted.
+        String posterUri, localArt, episode, decodedFrom;
         volatile Bitmap art;
         Intent intent;
         float progress;
         long leftMin;
-        boolean nowPlaying, posterCard;
+        boolean nowPlaying, posterCard, appOnly;
 
         /** The same item (and the same picture), to change without changing anyone else's. */
         Item copy() {
@@ -45,12 +47,17 @@ final class Continue {
             c.kicker = kicker;
             c.pkg = pkg;
             c.desc = desc;
+            c.posterUri = posterUri;
+            c.localArt = localArt;
+            c.episode = episode;
+            c.decodedFrom = decodedFrom;
             c.art = art;
-            c.intent = intent;
+            c.intent = intent != null ? new Intent(intent) : null;
             c.progress = progress;
             c.leftMin = leftMin;
             c.nowPlaying = nowPlaying;
             c.posterCard = posterCard;
+            c.appOnly = appOnly;
             return c;
         }
     }
@@ -168,7 +175,16 @@ final class Continue {
         }
     }
 
+    /** One-shot text-only listing for My Shows. Never waits on artwork or the artwork lock. */
+    static List<Item> listings(Context c, int max) {
+        return read(c, max, false);
+    }
+
     private static List<Item> read(Context c, int max) {
+        return read(c, max, true);
+    }
+
+    private static List<Item> read(Context c, int max, boolean art) {
         List<Item> out = new ArrayList<>();
         List<String> pictures = new ArrayList<>();
         // the Watch Next list arrived with Android 8
@@ -192,18 +208,18 @@ final class Continue {
                 it.pkg = cur.getString(9);
                 // a kids' profile doesn't see what it hides, not even its half-watched shows
                 if (!HomeKeys.allowed(c, it.pkg)) continue;
-                try {
-                    it.intent = Intent.parseUri(intentUri, Intent.URI_INTENT_SCHEME);
-                } catch (java.net.URISyntaxException e) {
-                    // one app's malformed row doesn't cost every other app's
-                    continue;
-                }
-                it.intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                it.intent = parseTvIntent(c, intentUri, it.pkg);
+                if (it.intent == null) continue;
                 long pos = cur.getLong(6), dur = cur.getLong(7);
                 if (dur > 0 && pos > 0 && pos / (float) dur > 0.95f) continue;
                 it.progress = progressOf(pos, dur);
                 it.desc = cleanDesc(it.title, cur.getString(10));
                 it.sub = subline(it, cur.getString(2), cur.getString(3), cur.getString(1), pos, dur, null, null);
+                if (!art) {
+                    it.posterUri = cur.getString(4);
+                    if (it.posterUri == null || it.posterUri.isEmpty()) it.posterUri = cur.getString(5);
+                    it.episode = cur.getString(1);
+                }
                 rows.add(new Row(it, cur.getString(5) != null ? cur.getString(5) : cur.getString(4), touched));
             }
         } catch (Exception ignored) {
@@ -218,9 +234,10 @@ final class Continue {
             // an app listing the same show twice (to continue, and its next episode): the newer one
             if (!titles.add(r.item.pkg + "/" + key(r.item.title))) continue;
             out.add(r.item);
+            if (art) r.item.decodedFrom = r.picture;
             pictures.add(r.picture);
         }
-        loadAll(c, out, pictures);
+        if (art) loadAll(c, out, pictures);
         return out;
     }
 
@@ -315,10 +332,7 @@ final class Continue {
             gen = cacheGen;
         }
         boolean ytMusic = "com.google.android.youtube.tvmusic".equals(pkg);
-        boolean ytClient = "io.gh.reisxd.tizentube.cobalt".equals(pkg)
-                || "com.liskovsoft.smarttubetv".equals(pkg)
-                || "com.liskovsoft.smarttubetv.beta".equals(pkg)
-                || "com.amazon.firetv.youtube".equals(pkg);
+        boolean ytClient = PlayerApps.isYoutube(pkg) && !"com.google.android.youtube.tv".equals(pkg);
         java.util.Set<Long> musicChannels = ytMusic ? youtubeMusicChannels(c) : Collections.emptySet();
         String[] cols = {TvContract.PreviewPrograms.COLUMN_TITLE, TvContract.PreviewPrograms.COLUMN_SHORT_DESCRIPTION,
                 TvContract.PreviewPrograms.COLUMN_POSTER_ART_URI, TvContract.PreviewPrograms.COLUMN_THUMBNAIL_URI,
@@ -333,19 +347,20 @@ final class Continue {
         // take a package to read one app's rows only; YouTube's clients also show YouTube's rows
         Uri uri = ytMusic || ytClient ? TvContract.PreviewPrograms.CONTENT_URI
                 : TvContract.PreviewPrograms.CONTENT_URI.buildUpon().appendQueryParameter("package", pkg).build();
-        try (Cursor cur = shown(c, uri, cols, null)) {
+        try (Cursor cur = previewCursor(c, uri, cols)) {
             if (cur == null) return out;
             while (cur.moveToNext()) {
                 if (removed(cur, cols.length)) continue;
-                String intentUri = cur.getString(4), title = cur.getString(0), rowPkg = cur.getString(5);
-                String art = cur.getString(3) != null ? cur.getString(3) : cur.getString(2);
-                long pos = cur.getLong(6), dur = cur.getLong(7);
-                float progress = progressOf(pos, dur);
-                if (intentUri == null || title == null || (art == null && progress <= 0f)
-                        || rowPkg == null || !HomeKeys.allowed(c, rowPkg)) continue;
+                String rowPkg = cur.getString(5);
                 boolean direct = pkg.equals(rowPkg);
                 boolean fromYt = (ytMusic || ytClient) && "com.google.android.youtube.tv".equals(rowPkg);
-                if (!direct && !fromYt) continue;
+                if ((!direct && !fromYt) || !HomeKeys.allowed(c, rowPkg)) continue;
+                String intentUri = cur.getString(4), title = cur.getString(0);
+                String art = cur.getString(3);
+                if (android.text.TextUtils.isEmpty(art)) art = cur.getString(2);
+                long pos = cur.getLong(6), dur = cur.getLong(7);
+                float progress = progressOf(pos, dur);
+                if (intentUri == null || title == null || (art == null && progress <= 0f)) continue;
                 long channelId = cur.getLong(10);
                 String desc = cur.getString(1), author = cur.getString(11);
                 boolean musicRow = direct || (ytMusic && (musicChannels.contains(channelId) || looksLikeMusic(title, desc, author)));
@@ -353,16 +368,12 @@ final class Continue {
                 it.title = title;
                 it.pkg = pkg;
                 it.desc = cleanDesc(title, desc);
-                try {
-                    it.intent = Intent.parseUri(intentUri, Intent.URI_INTENT_SCHEME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                } catch (java.net.URISyntaxException e) {
-                    // one malformed row doesn't cost the app's others (it used to end the whole read)
-                    continue;
-                }
+                it.intent = parseTvIntent(c, intentUri, rowPkg);
+                if (it.intent == null) continue;
                 if (ytClient && !direct) {
                     // open YouTube's preview video inside TizenTube / SmartTube
-                    it.intent.setComponent(null);
-                    it.intent.setPackage(pkg);
+                    it.intent = retargetYoutube(c, it.intent, pkg);
+                    if (it.intent == null) continue;
                 }
                 it.progress = progress;
                 it.sub = subline(it, cur.getString(8), cur.getString(9), null, pos, dur, desc, author);
@@ -551,12 +562,8 @@ final class Continue {
                     if (had.progress > 0f || !partway && rank <= bestRank.get(pkg)) continue;
                 }
                 Item it = new Item();
-                try {
-                    it.intent = Intent.parseUri(intentUri, Intent.URI_INTENT_SCHEME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                } catch (java.net.URISyntaxException e) {
-                    // one malformed row doesn't cost the rest
-                    continue;
-                }
+                it.intent = parseTvIntent(c, intentUri, pkg);
+                if (it.intent == null) continue;
                 it.title = title;
                 it.pkg = pkg;
                 it.progress = progress;
@@ -615,17 +622,157 @@ final class Continue {
     static int rank(String rowName) {
         String n = rowName.toLowerCase(Locale.ROOT);
         if (n.contains("continue") || n.contains("resume") || n.contains("keep watching") || n.contains("watch next")
-                || n.contains("in progress")) return 3;
+                || n.contains("in progress") || n.contains("next up") || n.contains("on deck")) return 3;
         if (n.contains("my list") || n.contains("watchlist") || n.contains("watch list") || n.contains("subscription")
-                || n.contains("saved") || n.contains("favourite") || n.contains("favorite") || n.contains("library")) return 2;
+                || n.contains("saved") || n.contains("favourite") || n.contains("favorite") || n.contains("library")
+                || n.contains("watch history") || n.contains("viewing history")) return 2;
         if (n.contains("for you") || n.contains("top picks") || n.contains("recommended") || n.contains("because you")
                 || n.contains("picked for") || n.contains("your ")) return 1;
         return 0;
     }
 
+    private static final int GRANT_FLAGS = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION;
+
+    /**
+     * Parses a TvProvider {@code COLUMN_INTENT_URI} or persisted card intent safely: strips selectors,
+     * ClipData and URI grant flags, blocks Aura's own internal activities and hidden kids-profile apps,
+     * and scopes bare URIs (like {@code vlclauncher://} or {@code https://www.hotstar.com/...}) to
+     * {@code rowPkg} so Android opens the owning app directly rather than a browser or chooser.
+     */
+    static Intent parseTvIntent(Context c, String intentUri, String rowPkg) {
+        if (c == null || intentUri == null) return null;
+        String raw = intentUri.trim();
+        if (raw.isEmpty()) return null;
+        Intent i;
+        try {
+            i = Intent.parseUri(raw, Intent.URI_INTENT_SCHEME);
+        } catch (java.net.URISyntaxException | RuntimeException e) {
+            return null;
+        }
+        i.setSelector(null);
+        i.setClipData(null);
+        i.setFlags((i.getFlags() & ~GRANT_FLAGS) | Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (AppRepo.targetsPicker(i)) return null;
+        String self = c.getPackageName();
+        String target = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
+        if (target != null) {
+            if (target.equals(self) || !HomeKeys.allowed(c, target)) return null;
+            return i;
+        }
+        android.content.pm.PackageManager pm = c.getPackageManager();
+        if (rowPkg != null && !rowPkg.isEmpty()) {
+            if (rowPkg.equals(self) || !HomeKeys.allowed(c, rowPkg)) return null;
+            Intent scoped = new Intent(i).setPackage(rowPkg);
+            if (resolveActivitySafe(pm, scoped) != null) return scoped;
+            android.content.pm.ResolveInfo ri = resolveActivitySafe(pm, i);
+            if (ri != null && ri.activityInfo != null && ri.activityInfo.packageName != null) {
+                String resolvedPkg = ri.activityInfo.packageName;
+                if (resolvedPkg.equals(self) || !HomeKeys.allowed(c, resolvedPkg)) return null;
+                // Android's "Open with" list or a web browser isn't where the card came from: kept to
+                // its own app, which opens at its start when it doesn't take the link
+                if (!"android".equals(resolvedPkg) && !isBrowser(pm, i, resolvedPkg)) return i;
+            }
+            return scoped;
+        }
+        android.content.pm.ResolveInfo ri = resolveActivitySafe(pm, i);
+        if (ri != null && ri.activityInfo != null && ri.activityInfo.packageName != null) {
+            String resolvedPkg = ri.activityInfo.packageName;
+            if (resolvedPkg.equals(self) || !HomeKeys.allowed(c, resolvedPkg)) return null;
+        }
+        return i;
+    }
+
+    /** {@code pkg} opens this web link as it would any other. */
+    private static boolean isBrowser(android.content.pm.PackageManager pm, Intent link, String pkg) {
+        String scheme = link.getScheme();
+        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) return false;
+        return resolveActivitySafe(pm, new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com/"))
+                .addCategory(Intent.CATEGORY_BROWSABLE).setPackage(pkg)) != null;
+    }
+
+    /**
+     * Rewrites a YouTube Watch Next / Preview intent to open inside an alternate TV YouTube client
+     * (SmartTube, TizenTube, Fire TV YouTube). Falls back to a clean {@code youtube.com/watch?v=}
+     * URI if the raw rewritten intent does not resolve in {@code targetPkg}.
+     */
+    static Intent retargetYoutube(Context c, Intent src, String targetPkg) {
+        if (src == null || targetPkg == null || targetPkg.isEmpty()) return null;
+        if (c != null && !HomeKeys.allowed(c, targetPkg)) return null;
+        Intent out = new Intent(src);
+        out.setSelector(null);
+        out.setClipData(null);
+        out.setComponent(null);
+        out.setPackage(targetPkg);
+        out.setFlags((out.getFlags() & ~GRANT_FLAGS) | Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (c != null && resolveActivitySafe(c.getPackageManager(), out) == null) {
+            String ytId = AuraLink.extractYoutubeId(src.getDataString());
+            if (ytId != null) {
+                Intent clean = youtubeVideoIntent(c, targetPkg, ytId);
+                if (clean != null) return clean;
+            }
+        }
+        return out;
+    }
+
+    /** True when {@code id} has the exact 11-character YouTube video ID shape. */
+    static boolean isYoutubeVideoId(String id) {
+        if (id == null || id.length() != 11) return false;
+        for (int i = 0; i < 11; i++) {
+            char ch = id.charAt(i);
+            boolean ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                    || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /** Direct watch intent for a YouTube video ID scoped to {@code pkg}, or null if unresolvable/disallowed. */
+    static Intent youtubeVideoIntent(Context c, String pkg, String videoId) {
+        if (c == null || pkg == null || !isYoutubeVideoId(videoId) || !HomeKeys.allowed(c, pkg)) return null;
+        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=" + videoId))
+                .setPackage(pkg)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return resolveActivitySafe(c.getPackageManager(), i) != null ? i : null;
+    }
+
+    private static android.content.pm.ResolveInfo resolveActivitySafe(android.content.pm.PackageManager pm, Intent i) {
+        if (pm == null || i == null) return null;
+        try {
+            return pm.resolveActivity(i, 0);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
     /** A title as compared across sources: lower case, letters and digits only. */
     static String key(String title) {
-        return title == null ? "" : title.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
+        if (title == null) return "";
+        String text = java.text.Normalizer.normalize(title.toLowerCase(Locale.ROOT), java.text.Normalizer.Form.NFC);
+        StringBuilder result = new StringBuilder(text.length());
+        for (int i = 0; i < text.length();) {
+            int cp = text.codePointAt(i);
+            int type = Character.getType(cp);
+            if (Character.isLetterOrDigit(cp) || type == Character.NON_SPACING_MARK
+                    || type == Character.COMBINING_SPACING_MARK || type == Character.ENCLOSING_MARK)
+                result.appendCodePoint(cp);
+            i += Character.charCount(cp);
+        }
+        // Keep existing ASCII IDs intact. An old empty key carries no information about its
+        // original title and must never be treated as a wildcard or migrated by guesswork.
+        return result.length() == 0 && !text.trim().isEmpty() ? "symbol:" + text.trim() : result.toString();
+    }
+
+    private static final java.util.regex.Pattern EPISODE_SUFFIX = java.util.regex.Pattern.compile(
+            "(?:season[0-9]+(?:episode[0-9]+)?|s[0-9]+e[0-9]+|episode[0-9]+)");
+    static boolean sameSeries(String a, String b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty()) return false;
+        if (a.equals(b)) return true;
+        String shorter = a.length() < b.length() ? a : b;
+        String longer = shorter == a ? b : a;
+        return longer.startsWith(shorter) && EPISODE_SUFFIX.matcher(longer.substring(shorter.length())).matches();
     }
 
     /** Cache identity for the active profile (and a kids' profile's hidden-app set). */
@@ -833,6 +980,36 @@ final class Continue {
         return b;
     }
 
+    /** Borrow Home art first. A negative decode bound caps both axes for the
+     * visible library slots without creating a second in-memory poster cache. */
+    static Bitmap shelfPicture(Context c, String uri, String local, int edge) {
+        if (edge <= 0) return null;
+        try {
+            if (local != null && !local.isEmpty()) {
+                File file = new File(local);
+                Bitmap hit = kept("file:" + local + "@" + file.lastModified());
+                return hit != null ? hit : decode(c, file, null, -edge);
+            }
+            if (uri == null || uri.isEmpty()) return null;
+            String scheme = Uri.parse(uri).getScheme();
+            if (!"https".equals(scheme) && !"http".equals(scheme)
+                    && !"content".equals(scheme) && !"android.resource".equals(scheme)) return null;
+            // Watch Next also supplies content URIs, which are not kept in the web LRU.
+            // Borrow only the exact address from a fresh Home listing for this profile.
+            String profile = profileKey(c);
+            synchronized (CACHE_LOCK) {
+                if (cached != null && profile.equals(cachedFor)
+                        && android.os.SystemClock.elapsedRealtime() - cachedAt < 60_000) {
+                    for (Item item : cached)
+                        if (uri.equals(item.decodedFrom) && item.art != null && !item.art.isRecycled())
+                            return item.art;
+                }
+            }
+            Bitmap hit = uri.startsWith("http") ? kept(uri) : null;
+            return hit != null ? hit : fetch(c, uri, -edge);
+        } catch (RuntimeException | OutOfMemoryError unavailable) { return null; }
+    }
+
     private static Bitmap fetch(Context c, String uri, int maxPx) {
         try {
             if (uri.startsWith("http")) {
@@ -874,6 +1051,20 @@ final class Continue {
         if (o.outWidth <= 0) return null;
         o.inJustDecodeBounds = false;
         o.inSampleSize = 1;
+        if (maxPx < 0) {
+            int edge = Math.max(o.outWidth, o.outHeight);
+            while (edge / (o.inSampleSize * 2) >= -maxPx) o.inSampleSize *= 2;
+            o.inPreferredConfig = Bitmap.Config.RGB_565;
+            Bitmap b = file != null ? BitmapFactory.decodeFile(file.getPath(), o)
+                    : BitmapFactory.decodeByteArray(data, 0, data.length, o);
+            if (b == null || Math.max(b.getWidth(), b.getHeight()) <= -maxPx) return b;
+            // Unlike Home's opportunistic shrink, the visible slots have a hard edge limit.
+            float scale = -maxPx / (float) Math.max(b.getWidth(), b.getHeight());
+            Bitmap bounded = Bitmap.createScaledBitmap(b, Math.max(1, Math.round(scale * b.getWidth())),
+                    Math.max(1, Math.round(scale * b.getHeight())), true);
+            if (bounded != b) b.recycle();
+            return bounded;
+        }
         // half the screen's width is the most a card ever shows of a picture
         android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
         int want = maxPx > 0 ? maxPx : Math.max(480, Math.max(dm.widthPixels, dm.heightPixels) / 2);
@@ -894,7 +1085,7 @@ final class Continue {
      * TV's own home screen (Watch Next, an app's row) stays in the listing with "browsable" at 0. A
      * TV whose listings don't offer that column is read without it, rather than not at all.
      */
-    private static Cursor shown(Context c, Uri uri, String[] cols, String sort) {
+    static Cursor shown(Context c, Uri uri, String[] cols, String sort) {
         String[] with = java.util.Arrays.copyOf(cols, cols.length + 1);
         with[cols.length] = TvContract.PreviewPrograms.COLUMN_BROWSABLE;
         try {
@@ -904,14 +1095,40 @@ final class Continue {
         }
     }
 
+    // Some TV providers reject package-scoped reads or return no rows for them.
+    // The same permission and browsable filters apply on retry. The caller checks each package.
+    private static Cursor previewCursor(Context c, Uri uri, String[] cols) {
+        Uri all = TvContract.PreviewPrograms.CONTENT_URI;
+        if (!all.equals(uri)) {
+            Cursor scoped = null;
+            try {
+                scoped = shown(c, uri, cols, null);
+                if (scoped != null && scoped.getCount() > 0) return scoped;
+            } catch (IllegalArgumentException | android.database.SQLException unsupported) {
+                // Retry without the optional query parameter.
+            } catch (RuntimeException error) {
+                if (scoped != null) scoped.close();
+                throw error;
+            }
+            if (scoped != null) scoped.close();
+        }
+        return shown(c, all, cols, null);
+    }
+
     /** The row was removed from the TV's home screen (see {@link #shown}). */
-    private static boolean removed(Cursor cur, int at) {
+    static boolean removed(Cursor cur, int at) {
         return cur.getColumnCount() > at && !cur.isNull(at) && cur.getInt(at) == 0;
     }
 
-    /** {@code uri} asked over https when it says http; anything else as it is. */
+    /** {@code uri} asked over https when it says http (except local loopback permitted by network_security_config). */
     static String secure(String uri) {
-        return uri.regionMatches(true, 0, "http://", 0, 7) ? "https://" + uri.substring(7) : uri;
+        if (uri == null || !uri.regionMatches(true, 0, "http://", 0, 7)) return uri;
+        String rest = uri.substring(7).toLowerCase(Locale.ROOT);
+        if (rest.startsWith("127.0.0.1:") || rest.startsWith("127.0.0.1/") || rest.equals("127.0.0.1")
+                || rest.startsWith("localhost:") || rest.startsWith("localhost/") || rest.equals("localhost")) {
+            return uri;
+        }
+        return "https://" + uri.substring(7);
     }
 
     /**

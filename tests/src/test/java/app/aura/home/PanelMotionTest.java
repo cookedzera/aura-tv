@@ -100,44 +100,45 @@ public class PanelMotionTest {
         run(48);
         ac.windowFocusChanged(true);
         run(2500);
-        cc = field(a, "cc");
+        cc = a.controlCenter();
         call(a, "openCc", new Class<?>[]{boolean.class}, false);
+        cc.allControls();
         run(800);
     }
 
     @Test
     public void highControlsPopAndEaseOutFromWhereTheyAre() throws Exception {
         openCc(false);
-        Pad settings = field(cc, "settings"), standby = field(cc, "standby");
+        Pad settings = field(cc, "standby"), standby = field(cc, "bt");
         Assert.assertTrue(settings.requestFocus());
         float peak = 0f;
         for (int i = 0; i < 30; i++) {
             run(16);
             peak = Math.max(peak, settings.getScaleX());
         }
-        Assert.assertTrue("pops past its size: " + peak, peak > 1.10f && peak < 1.125f);
-        Assert.assertEquals("and rests at ×1.08", Ui.FOCUS_SCALE_CONTROL, settings.getScaleX(), 0.002f);
+        Assert.assertTrue("pops past its size: " + peak, peak > settings.focusScale + .01f && peak < settings.focusScale * 1.06f);
+        Assert.assertEquals("and rests at its size", settings.focusScale, settings.getScaleX(), 0.002f);
         Assert.assertEquals("lit white", 1f, settings.highlight, 0.001f);
 
         // the focus moves on mid-way and straight back: each move starts where the last got to
         Assert.assertTrue(standby.requestFocus());
         run(64);
         float mid = settings.getScaleX();
-        Assert.assertTrue("easing out: " + mid, mid > 1f && mid < Ui.FOCUS_SCALE_CONTROL);
+        Assert.assertTrue("easing out: " + mid, mid > 1f && mid < settings.focusScale);
         Assert.assertTrue(settings.requestFocus());
         for (int i = 0; i < 8; i++) {
             run(16);
             Assert.assertTrue("never drops back first: " + settings.getScaleX(), settings.getScaleX() >= mid - 0.001f);
         }
         run(500);
-        Assert.assertEquals(Ui.FOCUS_SCALE_CONTROL, settings.getScaleX(), 0.002f);
+        Assert.assertEquals(settings.focusScale, settings.getScaleX(), 0.002f);
         Assert.assertEquals(1f, standby.getScaleX(), 0.002f);
     }
 
     @Test
     public void lowControlsGoStraightThereAndLiftNothing() throws Exception {
         openCc(true);
-        Pad settings = field(cc, "settings");
+        Pad settings = field(cc, "standby");
         Assert.assertFalse("a pad draws its own rounded shape: no clip on LOW", settings.getClipToOutline());
         Assert.assertTrue(settings.requestFocus());
         float peak = 0f;
@@ -146,8 +147,8 @@ public class PanelMotionTest {
             peak = Math.max(peak, settings.getScaleX());
             Assert.assertEquals("nothing lifted off the glass", 0f, settings.getTranslationZ(), 0f);
         }
-        Assert.assertTrue("no pop past its size: " + peak, peak <= Ui.FOCUS_SCALE_CONTROL + 0.0005f);
-        Assert.assertEquals(Ui.FOCUS_SCALE_CONTROL, settings.getScaleX(), 0.002f);
+        Assert.assertTrue("no pop past its size: " + peak, peak <= settings.focusScale + 0.0005f);
+        Assert.assertEquals(settings.focusScale, settings.getScaleX(), 0.002f);
     }
 
     @Test
@@ -157,11 +158,11 @@ public class PanelMotionTest {
         a.closeCc(false);
         run(300);
         call(a, "openCc", new Class<?>[]{boolean.class}, false);
-        Assert.assertEquals("comes in from nothing", 0f, board.getAlpha(), 0.001f);
-        Assert.assertEquals("from ×0.90", 0.9f, board.getScaleX(), 0.001f);
+        cc.allControls();
+        Assert.assertTrue("it slides in from its own side", board.getTranslationX() > 0f);
         run(Ui.CC_OPEN + 100);
         Assert.assertEquals(1f, board.getAlpha(), 0.001f);
-        Assert.assertEquals(1f, board.getScaleX(), 0.001f);
+        Assert.assertEquals(0f, board.getTranslationX(), 0.5f);
         Assert.assertEquals(1f, header.getAlpha(), 0.001f);
         Assert.assertEquals("its layer only while it grows", View.LAYER_TYPE_NONE, board.getLayerType());
         Assert.assertEquals(View.LAYER_TYPE_NONE, header.getLayerType());
@@ -180,8 +181,8 @@ public class PanelMotionTest {
         run(300);
         call(a, "openCc", new Class<?>[]{boolean.class}, false);
         Assert.assertEquals("the frost whole on the first frame", 1f, veil.getAlpha(), 0f);
-        Assert.assertEquals("the home screen beneath stops drawing with it", View.INVISIBLE, home.getVisibility());
-        Assert.assertEquals("the board still fades in", 0f, board.getAlpha(), 0.001f);
+        Assert.assertEquals("Home stays in sight beside it", View.VISIBLE, home.getVisibility());
+        Assert.assertEquals("no extra blended frames on LOW", 1f, board.getAlpha(), 0.001f);
         run(Ui.LOW_CC_OPEN + 100);
         Assert.assertEquals(1f, board.getAlpha(), 0.001f);
 
@@ -199,20 +200,21 @@ public class PanelMotionTest {
         a.closeCc(false);
         run(300);
         call(a, "openCc", new Class<?>[]{boolean.class}, false);
+        cc.allControls();
         Assert.assertEquals(0f, veil.getAlpha(), 0f);
         Assert.assertEquals(View.VISIBLE, home.getVisibility());
         run(ControlCenter.FROST_MS + 100);
         Assert.assertEquals(1f, veil.getAlpha(), 0.001f);
-        Assert.assertEquals(View.INVISIBLE, home.getVisibility());
+        Assert.assertEquals("Home stays in sight beside it", View.VISIBLE, home.getVisibility());
     }
 
-    /** HIGH: the board's modules come up one after another; the last is still on its way as the first has arrived. */
+    /** Even a rapid move to the last control should never focus an invisible button. */
     @Test
-    public void onHighTheModulesArriveOneAfterAnother() throws Exception {
+    public void highBoardHasNoInvisibleCascadeStops() throws Exception {
         openCc(false);
         a.closeCc(false);
         run(300);
-        ViewGroup board = field(cc, "board");
+        ViewGroup board = (ViewGroup) ((ViewGroup) field(cc, "boardScroll")).getChildAt(0);
         View first = null, last = null;
         for (int i = 0; i < board.getChildCount(); i++) {
             View m = board.getChildAt(i);
@@ -223,9 +225,10 @@ public class PanelMotionTest {
         Assert.assertNotNull(first);
         Assert.assertNotSame(first, last);
         call(a, "openCc", new Class<?>[]{boolean.class}, false);
+        cc.allControls();
         run(80);
-        Assert.assertTrue("the first module has begun: " + first.getAlpha(), first.getAlpha() > 0.05f);
-        Assert.assertTrue("the last waits its turn: " + last.getAlpha(), last.getAlpha() < 0.05f);
+        Assert.assertEquals(1f, first.getAlpha(), 0f);
+        Assert.assertEquals(1f, last.getAlpha(), 0f);
         run(700);
         for (int i = 0; i < board.getChildCount(); i++) {
             View m = board.getChildAt(i);
@@ -235,7 +238,7 @@ public class PanelMotionTest {
         }
     }
 
-    /** LOW: the board fades and drops as one; its modules are not staged on their own. */
+    /** LOW: the board arrives whole; its modules are not staged on their own. */
     @Test
     public void onLowTheBoardArrivesWhole() throws Exception {
         openCc(true);
@@ -243,6 +246,7 @@ public class PanelMotionTest {
         run(300);
         ViewGroup board = field(cc, "board");
         call(a, "openCc", new Class<?>[]{boolean.class}, false);
+        cc.allControls();
         run(16);
         for (int i = 0; i < board.getChildCount(); i++) {
             View m = board.getChildAt(i);

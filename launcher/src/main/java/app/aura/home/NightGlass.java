@@ -43,8 +43,11 @@ final class NightGlass {
 
     private NightGlass() { }
 
+    /** As dark as it goes, in percent. */
+    static final int MAX_DIM = 75;
+
     static int clampDim(int dim) {
-        return Math.max(0, Math.min(75, dim));
+        return Math.max(0, Math.min(MAX_DIM, dim));
     }
 
     static int clampWarm(int warm) {
@@ -158,11 +161,12 @@ final class NightGlass {
         applyNow(root.getContext());
     }
 
-    /** Temporarily hides Night Glass (e.g. while pitch-black Screen Off is active). */
+    /** Temporarily hides Night Glass while pitch-black Screen Off is active; the panel's own light goes too where it can. */
     static void setSuppressed(Context c, boolean hide) {
         suppressed = hide;
         if (c == null) return;
         final Context app = c.getApplicationContext();
+        MediaTek.dark(app, hide);
         if (Looper.myLooper() == Looper.getMainLooper()) applyNow(app);
         else main.post(() -> applyNow(app));
     }

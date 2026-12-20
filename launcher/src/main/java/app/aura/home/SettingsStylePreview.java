@@ -2,35 +2,31 @@ package app.aura.home;
 
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.LinearGradient;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.graphics.Shader;
 import android.view.View;
+import android.view.ViewOutlineProvider;
 
-/** A static illustration of the current home layout. */
-final class SettingsStylePreview extends View {
-    private static final float WIDTH = 220f;
-    private static final float HEIGHT = 100f;
+/** A miniature home showing the selected layout. No artwork or app queries. */
+final class SettingsStylePreview extends AuraVista {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Shader sky = new LinearGradient(0, 0, 0, HEIGHT, 0xFF243D55, 0xFF5A7C79, Shader.TileMode.CLAMP);
-    private final Path mountains = new Path();
+    private final Path play = new Path();
+    private static final int[] COLORS = {0xffff827c, 0xff70b5ef, 0xffa09fff, 0xff75d6c3, 0xffffc37f};
     private boolean dock;
 
     SettingsStylePreview(Context context) {
-        super(context);
-        setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        mountains.moveTo(0, 53);
-        mountains.lineTo(38, 31);
-        mountains.lineTo(64, 47);
-        mountains.lineTo(106, 25);
-        mountains.lineTo(138, 46);
-        mountains.lineTo(169, 32);
-        mountains.lineTo(WIDTH, 57);
-        mountains.lineTo(WIDTH, 74);
-        mountains.lineTo(0, 74);
-        mountains.close();
+        super(context, true);
+        setOutlineProvider(new ViewOutlineProvider() {
+            @Override public void getOutline(View v, Outline o) {
+                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), Ui.dpf(12));
+            }
+        });
+        setClipToOutline(true);
+        play.moveTo(-2.5f, -4); play.lineTo(4, 0); play.lineTo(-2.5f, 4); play.close();
     }
+
+    @Override boolean compactPreview() { return true; }
 
     void show(boolean dock) {
         if (this.dock == dock) return;
@@ -38,50 +34,50 @@ final class SettingsStylePreview extends View {
         invalidate();
     }
 
-    @Override
-    protected void onDraw(Canvas canvas) {
-        float scale = Math.min(getWidth() / WIDTH, getHeight() / HEIGHT);
-        canvas.save();
-        canvas.translate((getWidth() - WIDTH * scale) / 2f, (getHeight() - HEIGHT * scale) / 2f);
-        canvas.scale(scale, scale);
-        paint.setColor(0xFFFFFFFF);
-        paint.setShader(sky);
-        canvas.drawRoundRect(0, 0, WIDTH, HEIGHT, 8, 8, paint);
-        paint.setShader(null);
-        paint.setColor(0x805C6574);
-        canvas.drawPath(mountains, paint);
-
+    @Override protected void onDraw(Canvas c) {
+        super.onDraw(c);
+        c.save();
+        c.scale(getWidth() / 220f, getHeight() / 100f);
         if (dock) {
-            rect(canvas, 12, 63, 208, 93, 6, 0x80405061);
-            tiles(canvas, 19, 69, 38, 6, 5);
+            box(c, 9, 62, 211, 93, 9, 0x42ffffff);
+            tiles(c, 16, 68, 38);
         } else {
-            // 4-icon sidebar (2 + hairline divider + 2) matching Aura's live layout
-            rect(canvas, 10, 26, 28, 89, 6, 0x80405061);
-            rect(canvas, 17, 34, 21, 38, 2, 0xBFFFFFFF);
-            rect(canvas, 17, 45, 21, 49, 2, 0xBFFFFFFF);
-            rect(canvas, 14, 56.5f, 24, 57.5f, 0.5f, 0x55FFFFFF);
-            rect(canvas, 17, 64, 21, 68, 2, 0xBFFFFFFF);
-            rect(canvas, 17, 75, 21, 79, 2, 0xBFFFFFFF);
-            // greeting + status pill
-            rect(canvas, 38, 15, 97, 20, 2, 0xDFFFFFFF);
-            rect(canvas, 170, 13, 206, 22, 4.5f, 0x70405061);
-            // calm 2-card editorial split: wide Smart Stack hero + Quick Hub companion
-            rect(canvas, 38, 29, 138, 56, 6, 0xB0577386);
-            rect(canvas, 144, 29, 206, 56, 6, 0x90577386);
-            tiles(canvas, 38, 69, 35, 5, 5);
+            box(c, 9, 27, 26, 85, 8, 0x3affffff);
+            paint.setColor(0xe6ffffff);
+            for (int i = 0; i < 4; i++) c.drawCircle(17.5f, 37 + i * 12.5f, 2, paint);
+            box(c, 36, 16, 88, 21, 3, 0xf4ffffff);
+            box(c, 36, 25, 69, 27, 1, 0x9affffff);
+            box(c, 36, 37, 91, 61, 5, 0xff365a7a);
+            box(c, 96, 37, 151, 61, 5, 0xff825266);
+            box(c, 156, 37, 206, 61, 5, 0xff444763);
+            box(c, 42, 43, 47, 55, 1.5f, 0xffd7ebff);
+            box(c, 50, 43, 55, 55, 1.5f, 0xffd7ebff);
+            box(c, 60, 48, 83, 51, 1.5f, 0x91ffffff);
+            box(c, 102, 45, 136, 48, 1, 0xf2ffffff);
+            box(c, 102, 52, 123, 54, 1, 0xbaffffff);
+            for (int i = 0; i < 6; i++) box(c, 165 + i * 6, 54 - (i * 7) % 13,
+                    168 + i * 6, 56, 1.5f, 0xc7c1d4ff);
+            tiles(c, 36, 69, 35);
         }
-        canvas.restore();
+        c.restore();
     }
 
-    private void tiles(Canvas canvas, float x, float y, float step, float gap, int count) {
-        for (int i = 0; i < count; i++) {
+    private void tiles(Canvas c, float x, float y, int step) {
+        for (int i = 0; i < COLORS.length; i++) {
             float left = x + step * i;
-            rect(canvas, left, y, left + step - gap, y + 18, 4, i == 0 ? 0xC0FFFFFF : 0x707D9BAD);
+            box(c, left, y, left + step - 5, y + 18, 4, Ui.mix(INK, COLORS[i], .35f));
+            c.save();
+            c.translate(left + (step - 5) / 2f, y + 9);
+            paint.setColor(COLORS[i]);
+            if (i == 0) c.drawPath(play, paint);
+            else if (i == 1 || i == 4) c.drawCircle(0, 0, 3.5f, paint);
+            else c.drawRoundRect(-5, -2.5f, 5, 2.5f, 1.5f, 1.5f, paint);
+            c.restore();
         }
     }
 
-    private void rect(Canvas canvas, float left, float top, float right, float bottom, float radius, int color) {
+    private void box(Canvas c, float x, float y, float right, float bottom, float r, int color) {
         paint.setColor(color);
-        canvas.drawRoundRect(left, top, right, bottom, radius, radius, paint);
+        c.drawRoundRect(x, y, right, bottom, r, r, paint);
     }
 }

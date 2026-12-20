@@ -28,7 +28,7 @@ final class Backup {
     /** This TV's own state, never carried to another: its debugging link, crash history, caches and sign-ins. */
     private static final Set<String> LOCAL = new HashSet<>(Arrays.asList(
             "adb_ok", "adb_open", "keys_lag", "keys_healing", "keys_list", "logs_revoked", "crashes", "saver_crashes",
-            "safe_at", "setup_note", "welcome_resume", "news_seen",
+            "safe_at", "setup_note", "welcome_resume", "welcome_resume_perms", "welcome_pc", "news_seen",
             "update_ver", "update_seen", "update_told", "listings_asked", "tmdb_session", "tmdb_account", "tmdb_user", "tmdb_alt",
             "pick_made_for", "pick_count", "pick_at", "geo_at", "geo_way", "wx_at", "wx", "saver_prev", "saver_turn",
             "sleepAt", "sleepVol", "sleepSet", "sleepEnd",
@@ -37,9 +37,10 @@ final class Backup {
             "bedtime_prev_profile", "bedtime_switched_to", "shield_prev_mode", "shield_prev_host",
             "wall", "daily_seen", "wall_deck", "wall_known", "wall_recent",
             "focus_key", "focus_at", "focus_time", "speed_asked", "warm_at", "warm_n", "warm_self",
-            "watched", "wx_json", "wx_temp", "wx_code", "wx_day", "wx_f", "tidied_76", "widgets_80",
+            "watched", "wx_json", "wx_temp", "wx_code", "wx_day", "wx_f", Safety.TIDIED, Safety.FREED, "widgets_80",
             "media_pkg", "media_engine", "media_title", "media_by", "media_uri", "media_prog", "media_at",
-            "home_choice_ignored", "retired_home", "debloated", "orig_home",
+            "home_choice_ignored", HomeRole.CONFIRMED, HomeRole.TEST_BOOT, HomeRole.BOOTS, HomeRole.SURVIVED,
+            HomeKeys.NATIVE_VOLUME, "home_takeover", "retired_home", "debloated", "orig_home",
             "companion_peers", "companion_code", "companion_code_at", "companion_code_shown", "companion_night_vol",
             "dlna_uuid", "trouble_starts", "trouble_exit_seen", "trouble_bg_kills",
             "gallery_nasa", "gallery_market", "gallery_rr", "photos_keep", "saver_safe_msg"));
@@ -54,12 +55,16 @@ final class Backup {
     }
 
     static String export(Context c) {
+        return export(c, true);
+    }
+
+    static String export(Context c, boolean pin) {
         JSONObject files = new JSONObject();
         try {
             for (String name : files(c)) {
                 JSONObject o = new JSONObject();
                 for (Map.Entry<String, ?> e : c.getSharedPreferences(name, Context.MODE_PRIVATE).getAll().entrySet()) {
-                    if (LOCAL.contains(e.getKey())) continue;
+                    if (LOCAL.contains(e.getKey()) || !pin && e.getKey().equals(Profiles.PIN)) continue;
                     Object v = e.getValue();
                     String t = v instanceof Boolean ? "b" : v instanceof Integer ? "i" : v instanceof Long ? "l"
                             : v instanceof Float ? "f" : v instanceof Set ? "S" : "s";

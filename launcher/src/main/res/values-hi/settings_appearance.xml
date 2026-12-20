@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="home_appearance">ग्लास का रंग</string>
+    <string name="home_appearance_light">लाइट</string>
+    <string name="home_appearance_dark">डार्क</string>
+    <string name="help_home_appearance">अपने होम स्क्रीन पर ग्लास के टिंट को सेट करता है।</string>
+</resources>

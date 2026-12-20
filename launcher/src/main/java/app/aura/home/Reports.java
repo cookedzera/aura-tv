@@ -32,15 +32,23 @@ final class Reports {
         try {
             Object b = Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, service);
             if (!(b instanceof IBinder)) return false;
-            ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
-            ((IBinder) b).dumpAsync(pipe[1].getFileDescriptor(), args);
-            pipe[1].close();
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(new ParcelFileDescriptor.AutoCloseInputStream(pipe[0])))) {
-                for (String s; (s = r.readLine()) != null; ) if (!line.take(s)) break;
-            }
+            read((IBinder) b, args, line);
             return true;
         } catch (Throwable e) {
             return false;
+        }
+    }
+
+    /** Both ends of the pipe are closed whatever the service does: one that refuses is asked again and again. */
+    static void read(IBinder service, String[] args, Line line) throws Exception {
+        ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(new ParcelFileDescriptor.AutoCloseInputStream(pipe[0])))) {
+            try {
+                service.dumpAsync(pipe[1].getFileDescriptor(), args);
+            } finally {
+                pipe[1].close();
+            }
+            for (String s; (s = r.readLine()) != null; ) if (!line.take(s)) break;
         }
     }
 }

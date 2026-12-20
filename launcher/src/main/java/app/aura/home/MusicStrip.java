@@ -18,8 +18,6 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import java.util.Locale;
-
 /**
  * The song, in the screensaver: a quiet player under the quote, lined up with it and set in the
  * same type, so the photograph, the words and the music read as one page. The cover, the app and
@@ -220,7 +218,7 @@ final class MusicStrip extends LinearLayout {
             }
         }
         String app = cachedAppLabel != null ? cachedAppLabel : "";
-        kicker.setText((getContext().getString(R.string.now_playing) + (app.isEmpty() ? "" : "  ·  " + app)).toUpperCase(Locale.getDefault()));
+        kicker.setText((getContext().getString(R.string.now_playing) + (app.isEmpty() ? "" : "  ·  " + app)));
         Bitmap b = MediaWatch.extractBitmap(md);
         String uri = MediaWatch.extractArtUri(md);
         Bitmap cached = MediaWatch.cachedArt(uri);

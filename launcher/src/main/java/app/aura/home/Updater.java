@@ -140,7 +140,8 @@ final class Updater {
 
     static String installed(Context c) {
         try {
-            return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName;
+            String version = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName;
+            return version == null || version.isEmpty() ? "0" : version;
         } catch (Exception e) {
             return "0";
         }
@@ -222,7 +223,11 @@ final class Updater {
             if (md != null && !hex(md.digest()).equals(sha256)) throw new IOException("the download doesn't match the release (damaged on the way)");
             answeredAt = 0;
             refused = null;
-            s.commit(PendingIntent.getBroadcast(c, id, new Intent(c, Done.class), PendingIntent.FLAG_UPDATE_CURRENT).getIntentSender());
+            // PackageInstaller fills in status and the user-confirmation intent.
+            // Restrict that mutable callback to our private result receiver.
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (android.os.Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
+            s.commit(PendingIntent.getBroadcast(c, id, new Intent(c, Done.class), flags).getIntentSender());
         } catch (IOException | RuntimeException e) {
             try {
                 pi.abandonSession(id);

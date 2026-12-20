@@ -42,8 +42,11 @@ final class Compat {
      * home screen, screensaver or phone link) is dropped, not thrown back as a crash.
      */
     private static java.util.concurrent.ExecutorService quiet(int threads, java.util.concurrent.ThreadFactory f) {
-        return new java.util.concurrent.ThreadPoolExecutor(threads, threads, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+        java.util.concurrent.ThreadPoolExecutor exec = new java.util.concurrent.ThreadPoolExecutor(
+                threads, threads, 60L, java.util.concurrent.TimeUnit.SECONDS,
                 new java.util.concurrent.LinkedBlockingQueue<>(), f, new java.util.concurrent.ThreadPoolExecutor.DiscardPolicy());
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
     }
 
     /** {@code threads} workers at normal priority, for work someone is waiting on; each a {@link SafeThread}. */
@@ -112,8 +115,33 @@ final class Compat {
     static void keyboard(View v, boolean show) {
         InputMethodManager imm = svc(v.getContext(), InputMethodManager.class);
         if (imm == null) return;
-        if (show) imm.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT);
-        else imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
+        if (!show) {
+            imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
+            return;
+        }
+        boolean shown = imm.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT);
+        // the window has only just let the keyboard in (see keyboardForText): asked again once it has
+        if (!shown) v.postDelayed(() -> {
+            if (v.isFocused() && v.isShown()) imm.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT);
+        }, 120);
+    }
+
+    /**
+     * The window talks to the TV's keyboard only while a text field has focus. Otherwise Android sends
+     * every press of the remote to the keyboard app first, and tells it of every move of focus: about
+     * 10 ms a press at best, and on a 1 GB TV, where that app is often asleep in swap or closed behind
+     * a video, far more.
+     */
+    static void keyboardForText(android.view.Window w, View root) {
+        final int apart = android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+        w.addFlags(apart);
+        root.getViewTreeObserver().addOnGlobalFocusChangeListener((was, now) -> {
+            // between two views: what comes next decides
+            if (now == null) return;
+            boolean text = now.onCheckIsTextEditor(), off = (w.getAttributes().flags & apart) != 0;
+            if (text && off) w.clearFlags(apart);
+            else if (!text && !off) w.addFlags(apart);
+        });
     }
 
     /**
@@ -208,15 +236,5 @@ final class Compat {
         } catch (RuntimeException e) {
             return false;
         }
-    }
-
-    /** Whether a job with this id is waiting; getPendingJob arrived in Android 7. */
-    static boolean pending(JobScheduler js, int id) {
-        if (js == null) return false;
-        try {
-            for (android.app.job.JobInfo j : js.getAllPendingJobs()) if (j.getId() == id) return true;
-        } catch (RuntimeException ignored) {
-        }
-        return false;
     }
 }

@@ -10,18 +10,21 @@ import java.util.List;
  * pressed direction, preferring ones that line up with where you are.
  */
 final class Nav {
-    private static final int[] A = new int[2], B = new int[2];
+    // View coordinates are read only on the UI thread. Reuse the two bounds on held keys.
+    private static final int[] LOC = new int[2];
+    private static final Rect FROM = new Rect(), CANDIDATE = new Rect();
 
     private Nav() { }
 
-    static View next(List<View> items, View from, int direction) {
+    static View next(List<? extends View> items, View from, int direction) {
         if (from == null) return null;
-        Rect f = rect(from, A);
+        Rect f = rect(from, FROM);
         View best = null;
         float bestScore = Float.MAX_VALUE;
-        for (View v : items) {
+        for (int i = 0; i < items.size(); i++) {
+            View v = items.get(i);
             if (v == from || !v.isShown() || !v.isFocusable()) continue;
-            Rect r = rect(v, B);
+            Rect r = rect(v, CANDIDATE);
             float primary, ortho, drift;
             switch (direction) {
                 case View.FOCUS_LEFT:
@@ -62,8 +65,9 @@ final class Nav {
         return Math.max(0, Math.max(a0 - b1, b0 - a1));
     }
 
-    private static Rect rect(View v, int[] loc) {
-        v.getLocationInWindow(loc);
-        return new Rect(loc[0], loc[1], loc[0] + v.getWidth(), loc[1] + v.getHeight());
+    private static Rect rect(View v, Rect out) {
+        v.getLocationInWindow(LOC);
+        out.set(LOC[0], LOC[1], LOC[0] + v.getWidth(), LOC[1] + v.getHeight());
+        return out;
     }
 }

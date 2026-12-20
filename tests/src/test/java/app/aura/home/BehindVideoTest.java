@@ -292,35 +292,35 @@ public class BehindVideoTest {
         Assert.assertTrue("the real list of apps was read", (Boolean) field(a, "appsRead"));
         run(500);
 
-        // twenty apps, five a row: two rows on screen beneath the widgets, the third just below it, the fourth further
+        // twenty-five apps, five a row: two rows on screen beneath the widgets, the third at its edge, the fourth just below it, the fifth further
         List<AppRepo.App> mine = new ArrayList<>();
-        for (int i = 0; i < 20; i++) mine.add(app(c, "com.behind.app" + (char) ('a' + i), 0xFF203040 + i * 0x050403));
+        for (int i = 0; i < 25; i++) mine.add(app(c, "com.behind.app" + (char) ('a' + i), 0xFF203040 + i * 0x050403));
         set(a, "apps", mine);
         call(a, "populate");
         List<Cell> cells = field(a, "cells");
-        Assert.assertEquals(20, cells.size());
+        Assert.assertEquals(25, cells.size());
 
-        Assert.assertTrue("the first screen painted behind the screen", await(cells, 0, 10, true));
+        Assert.assertTrue("the first screen painted behind the screen", await(cells, 0, 15, true));
         Assert.assertEquals("opaque tiles on LOW: 16 bits", Bitmap.Config.RGB_565, cells.get(0).card.art().getConfig());
-        Assert.assertTrue("the row just below painted once the remote rests", await(cells, 10, 15, true));
+        Assert.assertTrue("the row just below painted once the remote rests", await(cells, 10, 20, true));
         run(1000);
-        Assert.assertTrue("rows further away never painted", all(cells, 15, 20, false));
+        Assert.assertTrue("rows further away never painted", all(cells, 20, 25, false));
         long held = Card.heldBytes();
 
         // an app in front: only the first screen keeps its pictures
         ac.pause().stop();
         a.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
-        Assert.assertTrue("the first screen kept", all(cells, 0, 10, true));
-        Assert.assertTrue("the rest let go", all(cells, 10, 20, false));
+        Assert.assertTrue("the first screen kept", all(cells, 0, 15, true));
+        Assert.assertTrue("the rest let go", all(cells, 15, 25, false));
         Assert.assertTrue("what they held let go: " + Card.heldBytes() + " of " + held, Card.heldBytes() < held);
         run(2000);
-        Assert.assertTrue("nothing painted behind the video", all(cells, 10, 20, false));
+        Assert.assertTrue("nothing painted behind the video", all(cells, 15, 25, false));
 
         // back home: what's near the screen is painted again behind it
         ac.restart().start().resume();
-        Assert.assertTrue("painted again on return", await(cells, 10, 15, true));
-        Assert.assertTrue(all(cells, 0, 10, true));
-        Assert.assertTrue(all(cells, 15, 20, false));
+        Assert.assertTrue("painted again on return", await(cells, 10, 20, true));
+        Assert.assertTrue(all(cells, 0, 15, true));
+        Assert.assertTrue(all(cells, 20, 25, false));
         ac.pause().stop().destroy();
         Assert.assertEquals(Trouble.report(c), 0, Trouble.count(c));
     }

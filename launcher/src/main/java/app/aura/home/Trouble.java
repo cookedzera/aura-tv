@@ -106,6 +106,10 @@ final class Trouble {
     private static final Object QUEUE = new Object(), DISK = new Object();
 
     private static void write(String kind, String where, String body) {
+        write(kind, where, body, null);
+    }
+
+    private static void write(String kind, String where, String body, String by) {
         final Context c = app;
         if (c == null) return;
         final String entry;
@@ -114,7 +118,7 @@ final class Trouble {
             b.append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date()))
                     .append("  ").append(kind);
             if (where != null) b.append("  ").append(where);
-            b.append("  (Aura ").append(version(c)).append(", up ").append(minutes(SystemClock.elapsedRealtime())).append(")");
+            b.append("  (Aura ").append(by != null ? by : version(c)).append(", up ").append(minutes(SystemClock.elapsedRealtime())).append(")");
             if (body != null && !body.isEmpty()) b.append('\n').append(body);
             // also in Android's own log, for tools/diagnose.ps1 (adb logcat -s Aura)
             android.util.Log.w("Aura", b.toString());
@@ -262,6 +266,9 @@ final class Trouble {
      * page closed after wrong codes. Those stay in the report for whoever reads it, uncounted.
      */
     static boolean problem(String entry) {
+        // an error from before an update is history, not something this version did: people reported old,
+        // already fixed errors under the new version's name
+        if (!madeBy(entry).isEmpty()) return false;
         int at = entry.indexOf("  ");
         if (at < 0) return true;
         String rest = entry.substring(at + 2);
@@ -271,6 +278,27 @@ final class Trouble {
         String said = nl < 0 ? "" : rest.substring(nl + 1);
         return !(said.contains("(installed)") || said.contains("(asking to confirm)") || said.contains("(cancelled)"));
     }
+
+    /** Marks what Android recorded before Aura was last updated: the version it ran then isn't known. */
+    private static final String EARLIER = "earlier";
+
+    /** The Aura version that noted {@code entry} when it isn't the one installed now, else "". */
+    private static String madeBy(String entry) {
+        Context c = app;
+        int nl = entry.indexOf('\n');
+        String head = nl < 0 ? entry : entry.substring(0, nl);
+        int at = head.lastIndexOf("  (Aura ");
+        if (c == null || at < 0) return "";
+        int end = head.indexOf(", up ", at);
+        if (end < 0) return "";
+        String by = head.substring(at + 8, end);
+        String now = installed;
+        if (now == null || now.equals("?")) installed = now = version(c); // it didn't answer: asked again
+        return by.equals("?") || now == null || now.equals("?") || by.equals(now) ? "" : by;
+    }
+
+    /** The version installed now, read once: it can't change while the process lives. */
+    private static volatile String installed;
 
     private static int problems(List<String> entries) {
         int n = 0;
@@ -282,6 +310,8 @@ final class Trouble {
     static final class Item {
         /** CRASH, CAUGHT, FREEZE…; where it happened ("" when the kind says it all); when, last; what was said, last. */
         final String kind, where;
+        /** The earlier Aura version it happened in; "" for the one installed now. */
+        final String by;
         String when, detail;
         final boolean problem;
         int times = 1;
@@ -299,6 +329,7 @@ final class Trouble {
             kind = two < 0 ? what : what.substring(0, two);
             where = two < 0 ? "" : what.substring(two + 2);
             problem = Trouble.problem(entry);
+            by = madeBy(entry);
         }
 
         /** The first line of what was said: the error itself, without its trace. */
@@ -438,6 +469,7 @@ final class Trouble {
         b.append(i.when).append("  ").append(i.kind);
         if (!i.where.isEmpty()) b.append("  ").append(i.where);
         if (i.times > 1) b.append("  (").append(i.times).append(" times, this the last)");
+        if (!i.by.isEmpty()) b.append("  (before the update").append(EARLIER.equals(i.by) ? ")" : ", in Aura " + i.by + ")");
         if (i.clockUnset) b.append("  (the TV's clock wasn't set yet)");
         if (!i.detail.isEmpty()) b.append('\n').append(i.detail);
         b.append('\n');
@@ -472,6 +504,8 @@ final class Trouble {
         line(b, "Set up", (Adb.on(c) ? "debugging connected" : "no debugging")
                 + (HomeKeys.wanted(c) ? ", Home button service wanted" + (HomeKeys.live ? " and running" : " but not running") : "")
                 + (HomeRole.held(c) ? ", Aura is the home app" : ""));
+        String own = Prefs.device(c).getString("self_link_last", "");
+        if (!own.isEmpty()) line(b, "Setup on the TV itself", own);
         line(b, "Allowed", (Compat.granted(c, "android.permission.READ_TV_LISTINGS") ? "TV listings" : "no TV listings")
                 + (Habits.granted(c) ? ", usage access" : ", no usage access"));
         line(b, "Up", "TV " + minutes(SystemClock.elapsedRealtime()));
@@ -575,6 +609,11 @@ final class Trouble {
         if (am == null) return;
         SharedPreferences p = Prefs.device(c);
         long seen = p.getLong("trouble_exit_seen", 0), newest = seen;
+        long updated = 0;
+        try {
+            updated = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).lastUpdateTime;
+        } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+        }
         int kills = p.getInt("trouble_bg_kills", 0);
         List<android.app.ApplicationExitInfo> list = am.getHistoricalProcessExitReasons(c.getPackageName(), 0, 12);
         // oldest first, so the log reads in order
@@ -582,24 +621,26 @@ final class Trouble {
             android.app.ApplicationExitInfo x = list.get(i);
             if (x.getTimestamp() <= seen) continue;
             newest = Math.max(newest, x.getTimestamp());
+            // Android's record of a stop before the update, read after it
+            String by = x.getTimestamp() < updated ? EARLIER : null;
             int r = x.getReason();
             boolean onScreen = x.getImportance() <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE;
             String when = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date(x.getTimestamp()));
             String mem = "pss " + (x.getPss() >> 10) + " MB, rss " + (x.getRss() >> 10) + " MB";
             if (r == android.app.ApplicationExitInfo.REASON_ANR) {
                 String trace = mainThread(x.getTraceInputStream());
-                note("NOT RESPONDING", "at " + when + (onScreen ? ", on screen" : ", in the background") + ", " + mem
-                        + (x.getDescription() != null ? "\n" + x.getDescription() : "") + (trace.isEmpty() ? "" : "\n" + trace));
+                write("NOT RESPONDING", null, "at " + when + (onScreen ? ", on screen" : ", in the background") + ", " + mem
+                        + (x.getDescription() != null ? "\n" + x.getDescription() : "") + (trace.isEmpty() ? "" : "\n" + trace), by);
             } else if (r == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE) {
-                note("NATIVE CRASH", "at " + when + ", " + mem + (x.getDescription() != null ? "\n" + x.getDescription() : ""));
+                write("NATIVE CRASH", null, "at " + when + ", " + mem + (x.getDescription() != null ? "\n" + x.getDescription() : ""), by);
             } else if (r == android.app.ApplicationExitInfo.REASON_LOW_MEMORY
                     || r == android.app.ApplicationExitInfo.REASON_SIGNALED && x.getStatus() == 9) {
-                if (onScreen) note("OUT OF MEMORY", "at " + when + ", while on screen, " + mem);
+                if (onScreen) write("OUT OF MEMORY", null, "at " + when + ", while on screen, " + mem, by);
                 else kills++;
             } else if (r == android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE
                     || r == android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE) {
-                note("STOPPED BY ANDROID", "at " + when + ", reason " + r + ", " + mem
-                        + (x.getDescription() != null ? "\n" + x.getDescription() : ""));
+                write("STOPPED BY ANDROID", null, "at " + when + ", reason " + r + ", " + mem
+                        + (x.getDescription() != null ? "\n" + x.getDescription() : ""), by);
             }
         }
         p.edit().putLong("trouble_exit_seen", newest).putInt("trouble_bg_kills", kills).apply();
@@ -628,20 +669,28 @@ final class Trouble {
 
     /** How long the home screen may be unresponsive before it counts as a freeze. */
     private static final long FREEZE_MS = 2500;
+    private static final long WATCH_ACTIVE_MS = 2_000, WATCH_IDLE_MS = 15_000, WATCH_IDLE_AFTER_MS = 30_000;
+    private static final Object WATCH_LOCK = new Object();
     private static Thread dog;
     private static volatile boolean watching, answered;
     private static final Runnable ANSWER = () -> answered = true;
 
     /**
-     * While the home screen is on show: a quiet check every couple of seconds that its main thread
-     * still answers. One that doesn't for {@link #FREEZE_MS} is caught in the act: what it was
-     * doing is noted, and how long it stayed stuck. Costs one tiny message every two seconds.
-     * Home's minutes at rest (see {@link #frames}) are only counted while it's on show, too.
+     * While the home screen is on show: a quiet check that its main thread still answers (every
+     * couple of seconds while active, backing off to 15 s once left untouched). One that doesn't for
+     * {@link #FREEZE_MS} is caught in the act: what it was doing is noted, and how long it stayed
+     * stuck. Home's minutes at rest (see {@link #frames}) are only counted while it's on show, too.
      */
     static synchronized void watchMain(boolean on) {
         if (on != watching) restClock(on);
         watching = on;
-        if (!on || dog != null) return;
+        if (!on) {
+            synchronized (WATCH_LOCK) {
+                WATCH_LOCK.notifyAll();
+            }
+            return;
+        }
+        if (dog != null) return;
         final Handler main = new Handler(Looper.getMainLooper());
         final Thread ui = Looper.getMainLooper().getThread();
         dog = new SafeThread(() -> {
@@ -653,7 +702,9 @@ final class Trouble {
                     main.post(ANSWER);
                     StackTraceElement[] stuck = null;
                     while (watching && !answered && SystemClock.uptimeMillis() - asked < 20_000) {
-                        Thread.sleep(200);
+                        synchronized (WATCH_LOCK) {
+                            if (watching && !answered) WATCH_LOCK.wait(200);
+                        }
                         if (stuck == null && !answered && SystemClock.uptimeMillis() - asked >= FREEZE_MS) stuck = ui.getStackTrace();
                     }
                     long held = SystemClock.uptimeMillis() - asked;
@@ -663,7 +714,11 @@ final class Trouble {
                         // unanswered: past the 20 s wait, or the home screen left while it was still stuck
                         stuck(stuck, answered ? held + " ms" : watching ? "over " + held / 1000 + " s" : "at least " + held + " ms");
                     }
-                    Thread.sleep(2000);
+                    long idleFor = SystemClock.uptimeMillis() - HomeActivity.lastKeyAt;
+                    long waitMs = idleFor > WATCH_IDLE_AFTER_MS ? WATCH_IDLE_MS : WATCH_ACTIVE_MS;
+                    synchronized (WATCH_LOCK) {
+                        if (watching) WATCH_LOCK.wait(waitMs);
+                    }
                 }
             } catch (InterruptedException ignored) {
             } finally {
@@ -730,12 +785,16 @@ final class Trouble {
     private static final long REST_MS = 15_000, BURST_GAP_MS = 1_000, BURST_TAIL_MS = 600;
     /** Frames home has drawn while on show; the count and the time when the minute being counted began (-1: none). Main thread only. */
     private static long drawn, restMark, restFrom = -1;
+    static long wallDrifts, wallFades;
+    private static long driftMark, fadeMark;
+    private static volatile long restDrifts, restFades;
     /** Frames in the last whole minute home was left alone (-1 before there's been one), and when it ended. */
     private static volatile long lastRest = -1, lastRestAt;
     /** The last D-pad burst's frame times in µs, its latest 120 at most; it guards the fields after it. */
     private static final int[] burst = new int[120];
     private static int burstN;
-    private static long arrowAt, burstAt, burstTimed, burstEnd;
+    private static volatile long arrowAt;
+    private static long burstAt, burstTimed, burstEnd;
     private static Handler mainHandler;
     private static final ViewTreeObserver.OnDrawListener DREW = () -> {
         if (watching) drawn++;
@@ -753,10 +812,14 @@ final class Trouble {
             // counting began after the last press settled: the minute was untouched throughout
             if (restFrom >= from) {
                 lastRest = drawn - restMark;
+                restDrifts = wallDrifts - driftMark;
+                restFades = wallFades - fadeMark;
                 lastRestAt = now;
             }
             restFrom = now;
             restMark = drawn;
+            driftMark = wallDrifts;
+            fadeMark = wallFades;
             mainHandler().postDelayed(this, 60_000);
         }
     };
@@ -811,6 +874,8 @@ final class Trouble {
     private static final class FrameTimes implements Window.OnFrameMetricsAvailableListener {
         @Override
         public void onFrameMetricsAvailable(Window w, FrameMetrics m, int dropped) {
+            long at = arrowAt;
+            if (at == 0 || SystemClock.uptimeMillis() - at > BURST_TAIL_MS) return;
             frameTook(m.getMetric(FrameMetrics.TOTAL_DURATION));
         }
     }
@@ -867,7 +932,9 @@ final class Trouble {
             end = burstEnd;
         }
         if (t.length == 0) return;
-        line(b, "D-pad frames", "p50 " + ms(pct(t, 50)) + " ms, p90 " + ms(pct(t, 90)) + " ms over the last burst's "
+        line(b, "Home wallpaper ticks", restDrifts + " drift, " + restFades + " transitions");
+        line(b, "D-pad frames", "p50 " + ms(pct(t, 50)) + " ms, p90 " + ms(pct(t, 90))
+                + " ms, p95 " + ms(pct(t, 95)) + " ms over the last burst's "
                 + t.length + " frames, " + minutes(now - end) + " ago");
     }
 

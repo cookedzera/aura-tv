@@ -2,7 +2,7 @@ package app.aura.home;
 
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
+
 import android.graphics.Bitmap;
 
 import org.json.JSONArray;
@@ -13,7 +13,6 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -33,16 +32,9 @@ final class Watched {
     private static final String KEY = "watched", DIR = "watched";
     private static final long KEEP_MS = 4 * 86_400_000L, MIN_LENGTH = 12 * 60_000L;
     private static final int KEEP = 12;
-    /** Apps whose long sessions are albums, podcasts and books, not something you're watching. */
-    private static final Set<String> LISTENING = new HashSet<>(Arrays.asList(
-            "com.spotify.tv.android", "com.spotify.music", "com.google.android.youtube.tvmusic",
-            "com.amazon.mp3", "com.apple.android.music", "com.jio.media.jiobeats", "com.gaana",
-            "com.bsbportal.music", "com.pandora.android", "com.deezer.android.tv", "com.aspiro.tidal",
-            "com.soundcloud.android", "com.audible.application", "com.amazon.kindle", "tunein.player",
-            "com.google.android.apps.podcasts", "com.pocketcasts.android"));
-    /** A music or spoken-word app (by this list, or as the app files itself): what it plays is listened to, not watched. */
+    /** A music or spoken-word app (by {@link PlayerApps}, or as the app files itself): listened to, not watched. */
     static boolean listening(Context c, String pkg) {
-        return pkg != null && (LISTENING.contains(pkg) || "music".equals(Categories.kind(c, pkg)));
+        return pkg != null && (PlayerApps.isMusic(pkg) || "music".equals(Categories.kind(c, pkg)));
     }
 
     private static final ExecutorService IO = Compat.background("watched", android.os.Process.THREAD_PRIORITY_BACKGROUND);
@@ -58,9 +50,10 @@ final class Watched {
      * the picture are written behind it.
      */
     static synchronized void note(Context ctx, MediaWatch.Playing p, long length, long position) {
-        if (ctx == null || p == null || p.title == null || p.title.trim().isEmpty() || p.pkg == null) return;
+        if (ctx == null || p == null || p.pkg == null || PlayerApps.isPlaceholderTitle(p.pkg, p.title)) return;
         if (length < MIN_LENGTH || position <= 0 || listening(ctx, p.pkg) || p.pkg.equals(ctx.getPackageName())) return;
-        String key = p.pkg + "|" + Continue.key(p.title);
+        String owner = Profiles.current(ctx);
+        String key = owner + "|" + p.pkg + "|" + Continue.key(p.title);
         long now = System.currentTimeMillis();
         boolean partway = Continue.progressOf(position, length) > 0f;
         // a minute apart at most while it plays: enough to resume within a minute of where you were,
@@ -71,8 +64,11 @@ final class Watched {
         lastPartway = partway;
         final Context c = ctx.getApplicationContext();
         final String pkg = p.pkg, title = p.title.trim(), by = p.by;
+        final String mediaId = PlayerApps.isYoutube(pkg) && Continue.isYoutubeVideoId(p.mediaId) ? p.mediaId : null;
         final Bitmap art = p.art;
-        IO.execute(() -> write(c, pkg, title, by, length, position, now, art));
+        IO.execute(() -> {
+            if (owner.equals(Profiles.current(c))) write(c, owner, pkg, title, by, mediaId, length, position, now, art);
+        });
     }
 
     /**
@@ -81,27 +77,33 @@ final class Watched {
      */
     private static final Object FILE = new Object();
 
-    private static void write(Context c, String pkg, String title, String by, long length, long position,
+    private static void write(Context c, String owner, String pkg, String title, String by, String mediaId, long length, long position,
                               long at, Bitmap art) {
         synchronized (FILE) {
-            writeNow(c, pkg, title, by, length, position, at, art);
+            if (Profiles.exists(c, owner)) writeNow(c, owner, pkg, title, by, mediaId, length, position, at, art);
         }
     }
 
-    private static void writeNow(Context c, String pkg, String title, String by, long length, long position,
+    private static void writeNow(Context c, String owner, String pkg, String title, String by, String mediaId, long length, long position,
                                  long at, Bitmap art) {
         try {
-            JSONArray old = list(c), out = new JSONArray();
+            JSONArray old = list(c, owner), out = new JSONArray();
             String key = pkg + "|" + Continue.key(title);
             String pic = null;
+            String oldVid = null;
             for (int i = 0; i < old.length(); i++) {
                 JSONObject o = old.getJSONObject(i);
-                if (key.equals(o.optString("pkg") + "|" + Continue.key(o.optString("title")))) pic = o.optString("art", null);
+                if (key.equals(o.optString("pkg") + "|" + Continue.key(o.optString("title")))) {
+                    pic = o.optString("art", null);
+                    oldVid = o.optString("vid", null);
+                }
             }
-            if (art != null && pic == null) pic = savePicture(c, key, art);
+            if (art != null && pic == null) pic = savePicture(c, owner, key, art);
+            String vid = mediaId != null ? mediaId : oldVid;
             JSONObject e = new JSONObject().put("pkg", pkg).put("title", title).put("by", by != null ? by : "")
                     .put("length", length).put("position", position).put("at", at);
             if (pic != null) e.put("art", pic);
+            if (vid != null && !vid.isEmpty()) e.put("vid", vid);
             out.put(e);
             Set<String> kept = new HashSet<>();
             kept.add(key);
@@ -110,17 +112,21 @@ final class Watched {
                 String k = o.optString("pkg") + "|" + Continue.key(o.optString("title"));
                 if (kept.add(k) && at - o.optLong("at") < KEEP_MS) out.put(o);
             }
-            prefs(c).edit().putString(KEY, out.toString()).apply();
-            tidy(c, out);
+            Prefs.of(c, owner).edit().putString(KEY, out.toString()).apply();
+            tidy(c, owner, out);
         } catch (JSONException e) {
             Trouble.caught("watched", e);
         }
     }
 
     /** A small copy of the picture: wide enough for a stack card, kept beside the list. */
-    private static String savePicture(Context c, String key, Bitmap art) {
+    private static File pictures(Context c, String owner) {
+        return new File(c.getFilesDir(), Profiles.MAIN.equals(owner) ? DIR : DIR + "_" + owner);
+    }
+
+    private static String savePicture(Context c, String owner, String key, Bitmap art) {
         if (art.isRecycled() || art.getWidth() <= 0 || art.getHeight() <= 0) return null;
-        File dir = new File(c.getFilesDir(), DIR);
+        File dir = pictures(c, owner);
         if (!dir.isDirectory() && !dir.mkdirs()) return null;
         File f = new File(dir, Integer.toHexString(key.hashCode()) + ".jpg");
         File part = new File(f.getPath() + ".part");
@@ -143,8 +149,8 @@ final class Watched {
     }
 
     /** Pictures of titles no longer on the list go. */
-    private static void tidy(Context c, JSONArray list) {
-        File[] files = new File(c.getFilesDir(), DIR).listFiles();
+    private static void tidy(Context c, String owner, JSONArray list) {
+        File[] files = pictures(c, owner).listFiles();
         if (files == null) return;
         Set<String> keep = new HashSet<>();
         for (int i = 0; i < list.length(); i++) {
@@ -155,13 +161,21 @@ final class Watched {
         for (File f : files) if (!keep.contains(f.getName())) f.delete();
     }
 
-    private static SharedPreferences prefs(Context c) {
-        return Prefs.device(c);
+    static void dropProfile(Context c, String owner) {
+        if (Profiles.MAIN.equals(owner) || !owner.matches("[a-zA-Z0-9_-]+")) return;
+        Context app = c.getApplicationContext();
+        IO.execute(() -> {
+            synchronized (FILE) {
+                if (Profiles.exists(app, owner)) return;
+                Prefs.of(app, owner).edit().remove(KEY).apply();
+                tidy(app, owner, new JSONArray());
+            }
+        });
     }
 
-    private static JSONArray list(Context c) {
+    private static JSONArray list(Context c, String owner) {
         try {
-            return new JSONArray(prefs(c).getString(KEY, "[]"));
+            return new JSONArray(Prefs.of(c, owner).getString(KEY, "[]"));
         } catch (JSONException e) {
             return new JSONArray();
         }
@@ -178,8 +192,13 @@ final class Watched {
 
     /** The same, for one app only ({@code only}), or every app (null). */
     static List<Continue.Item> recent(Context c, Set<String> skip, int max, String only) {
+        return recent(c, skip, max, only, true);
+    }
+
+    static List<Continue.Item> recent(Context c, Set<String> skip, int max, String only, boolean artwork) {
         List<Continue.Item> out = new ArrayList<>();
-        JSONArray a = list(c);
+        String owner = Profiles.current(c);
+        JSONArray a = list(c, owner);
         long now = System.currentTimeMillis();
         for (int i = 0; i < a.length() && out.size() < max; i++) {
             JSONObject o = a.optJSONObject(i);
@@ -192,13 +211,16 @@ final class Watched {
             float progress = Continue.progressOf(position, length);
             // just started, or as good as watched: not something to come back to
             if (progress <= 0f) continue;
-            Intent open = c.getPackageManager().getLeanbackLaunchIntentForPackage(pkg);
+            Intent deep = PlayerApps.isYoutube(pkg) ? Continue.youtubeVideoIntent(c, pkg, o.optString("vid", null)) : null;
+            Intent open = deep;
+            if (open == null) open = c.getPackageManager().getLeanbackLaunchIntentForPackage(pkg);
             if (open == null) open = c.getPackageManager().getLaunchIntentForPackage(pkg);
             if (open == null) continue;
             Continue.Item it = new Continue.Item();
             it.title = title;
             it.pkg = pkg;
             it.intent = open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            it.appOnly = deep == null;
             it.progress = progress;
             long left = Math.max(1, (length - position) / 60_000);
             it.leftMin = left;
@@ -206,12 +228,38 @@ final class Watched {
             if (by != null) it.desc = by;
             it.sub = (by != null ? by + "  ·  " : "") + Continue.timeLeft(left);
             String pic = o.optString("art", "");
-            if (!pic.isEmpty()) {
-                it.art = Continue.picture(new File(new File(c.getFilesDir(), DIR), pic).getPath(), 320);
+            if (!artwork && !pic.isEmpty() && pic.equals(new File(pic).getName()))
+                it.localArt = new File(pictures(c, owner), pic).getPath();
+            if (artwork && !pic.isEmpty()) {
+                it.art = Continue.picture(new File(pictures(c, owner), pic).getPath(), 320);
             }
             out.add(it);
         }
         return out;
+    }
+
+    private static final java.util.regex.Pattern EPISODE =
+            java.util.regex.Pattern.compile("\\bS\\s*0*(\\d+)\\W{0,5}E\\s*0*(\\d+)\\b", java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    private static String episode(String text) {
+        java.util.regex.Matcher m = text == null ? null : EPISODE.matcher(text);
+        return m != null && m.find() ? m.group(1) + "x" + m.group(2) : null;
+    }
+
+    /**
+     * {@code heard} is an episode {@code listed} already has: some players (SonyLIV) name only the episode
+     * while they play, "S21 E16 Power Tower", and list it under its show in Watch Next.
+     */
+    static boolean alreadyListed(Continue.Item heard, List<Continue.Item> listed) {
+        String one = episode(heard.title);
+        if (one == null) return false;
+        for (Continue.Item it : listed) {
+            if (heard.pkg == null || !heard.pkg.equals(it.pkg)) continue;
+            String other = episode(it.title);
+            if (other == null) other = episode(it.sub);
+            if (one.equals(other)) return true;
+        }
+        return false;
     }
 
     /** Settings → forget what was watched (with the stack's other learning). */
@@ -222,8 +270,9 @@ final class Watched {
             lastPartway = false;
         }
         synchronized (FILE) {
-            prefs(c).edit().remove(KEY).apply();
-            tidy(c, new JSONArray());
+            String owner = Profiles.current(c);
+            Prefs.of(c, owner).edit().remove(KEY).apply();
+            tidy(c, owner, new JSONArray());
         }
     }
 }

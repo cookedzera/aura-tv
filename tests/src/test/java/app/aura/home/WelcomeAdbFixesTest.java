@@ -83,13 +83,10 @@ public class WelcomeAdbFixesTest {
                 "0 of " + steps.length + ", not: [" + steps[0][0] + "]", got.get());
     }
 
-    /** Wireless pairing that throws on its thread: the next code from the phone is let in, and the page says to try again. */
-    @Test
-    public void pairingThatBreaksLetsTheNextCodeIn() throws Exception {
-        Activity act = Robolectric.buildActivity(Activity.class).create().get();
-        Welcome w = new Welcome(act, new Backdrop(act), new Welcome.Host() {
+    private Welcome welcome(Activity act) {
+        return new Welcome(act, new Backdrop(act), new Welcome.Host() {
             @Override
-            public List<AppRepo.App> sample() {
+            public List<AppRepo.App> sample(int n) {
                 return new ArrayList<>();
             }
 
@@ -105,6 +102,126 @@ public class WelcomeAdbFixesTest {
             public void homeHint(String text) {
             }
         });
+    }
+
+    private static Field field(String name) throws Exception {
+        Field f = Welcome.class.getDeclaredField(name);
+        f.setAccessible(true);
+        return f;
+    }
+
+    @Test
+    public void fireSetupHasAnExitAndAPcPathAndKeepsConnectionErrors() throws Exception {
+        shadowOf(c.getPackageManager()).setSystemFeature("amazon.hardware.fire_tv", true);
+        Activity act = Robolectric.buildActivity(Activity.class).create().get();
+        Ui.init(act);
+        Welcome w = welcome(act);
+        w.open(4);
+        List<?> choices = (List<?>) field("targets").get(w);
+        Assert.assertTrue(choices.size() >= 3);
+        w.key(android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+        w.key(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+        Assert.assertEquals(6, field("page").getInt(w));
+        w.key(android.view.KeyEvent.KEYCODE_BACK);
+        w.key(android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+        w.key(android.view.KeyEvent.KEYCODE_DPAD_RIGHT);
+        w.key(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+        Assert.assertEquals(5, field("page").getInt(w));
+        TextView status = (TextView) field("setupStatus").get(w);
+        field("setupError").setBoolean(w, true);
+        status.setText("Connection failed");
+        Method refresh = Welcome.class.getDeclaredMethod("refreshSetup");
+        refresh.setAccessible(true);
+        refresh.invoke(w);
+        Assert.assertEquals("Connection failed", status.getText().toString());
+        field("connecting").setBoolean(w, true);
+        field("setupBusy").setBoolean(w, true);
+        w.key(android.view.KeyEvent.KEYCODE_BACK);
+        Assert.assertEquals(4, field("page").getInt(w));
+        Assert.assertFalse(field("setupBusy").getBoolean(w));
+        w.key(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+        Assert.assertEquals(-1, field("page").getInt(w));
+    }
+
+    @Test
+    public void aComputerGrantWaitsForExplicitHomeOnBothPages() throws Exception {
+        Activity act = Robolectric.buildActivity(Activity.class).create().get();
+        Ui.init(act);
+        HomeKeys.setTakeover(act, false);
+        Method refresh = Welcome.class.getDeclaredMethod("refreshSetup");
+        refresh.setAccessible(true);
+        Welcome w = welcome(act);
+        w.open(6);
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(android.Manifest.permission.WRITE_SECURE_SETTINGS);
+        refresh.invoke(w);
+        refresh.invoke(w);
+        Assert.assertFalse(HomeKeys.on(act));
+        Assert.assertFalse(HomeKeys.takeover(act));
+        Assert.assertEquals(act.getString(R.string.home_grant_ready), ((TextView) field("setupStatus").get(w)).getText());
+        Assert.assertEquals("the highlight is on Enable Home", 1, field("at").getInt(w));
+        w.key(android.view.KeyEvent.KEYCODE_BACK);
+        Assert.assertFalse(HomeKeys.takeover(act));
+        w = welcome(act);
+        w.open(5);
+        field("grantReady").setBoolean(w, false);
+        field("at").setInt(w, 3);
+        refresh.invoke(w);
+        Assert.assertEquals("from the phone or computer button to Enable Home", 2, field("at").getInt(w));
+        Assert.assertFalse(HomeKeys.takeover(act));
+        w.key(android.view.KeyEvent.KEYCODE_BACK);
+        w = welcome(act);
+        w.open(6);
+        Assert.assertEquals("already allowed: Enable Home is first", 1, field("at").getInt(w));
+        w.key(android.view.KeyEvent.KEYCODE_DPAD_CENTER);
+        Assert.assertTrue(field("setupDone").getBoolean(w));
+        Assert.assertTrue(HomeRole.held(act) || HomeKeys.on(act) && HomeKeys.takeover(act));
+    }
+
+    @Test
+    @Config(qualifiers = "w640dp-h360dp-xhdpi")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void compactFireSetupButtonsStayOnScreen() throws Exception {
+        shadowOf(c.getPackageManager()).setSystemFeature("amazon.hardware.fire_tv", true);
+        for (String lang : new String[]{"en", "de", "es", "fr", "hi", "it", "pt", "th", "tr"}) {
+            org.robolectric.RuntimeEnvironment.setQualifiers("+" + lang);
+            fireSetupFits(Robolectric.buildActivity(Activity.class).create().get(), lang);
+        }
+    }
+
+    private void fireSetupFits(Activity act, String lang) throws Exception {
+        Ui.init(act);
+        for (int page : new int[]{4, 5, 6}) {
+            Welcome w = welcome(act);
+            w.open(page);
+            int width = Ui.dp(640), height = Ui.dp(360);
+            w.measure(android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
+                    android.view.View.MeasureSpec.makeMeasureSpec(height, android.view.View.MeasureSpec.EXACTLY));
+            w.layout(0, 0, width, height);
+            for (Object item : (List<?>) field("targets").get(w)) {
+                android.view.View v = (android.view.View) item;
+                android.graphics.Rect r = WelcomeFirstInstallTest.onScreen(v, w);
+                Assert.assertTrue(lang + " " + page + " " + r, r.width() > Ui.dp(70) && r.height() > Ui.dp(24)
+                        && r.left >= 0 && r.right <= width && r.top >= 0 && r.bottom <= height);
+            }
+        }
+    }
+
+    @Test
+    public void externalInstallOffersExitWithoutTryingHomeSetup() throws Exception {
+        Activity act = Robolectric.buildActivity(Activity.class).create().get();
+        Ui.init(act);
+        act.getApplicationInfo().flags |= android.content.pm.ApplicationInfo.FLAG_EXTERNAL_STORAGE;
+        Assert.assertEquals(act.getString(R.string.move_aura_internal), HomeRole.make(act));
+        Welcome w = welcome(act);
+        w.open(4);
+        Assert.assertEquals(1, ((List<?>) field("targets").get(w)).size());
+    }
+
+    /** Wireless pairing that throws on its thread: the next code from the phone is let in, and the page says to try again. */
+    @Test
+    public void pairingThatBreaksLetsTheNextCodeIn() throws Exception {
+        Activity act = Robolectric.buildActivity(Activity.class).create().get();
+        Welcome w = welcome(act);
         TextView status = new TextView(act);
         Field page = Welcome.class.getDeclaredField("page"), setupStatus = Welcome.class.getDeclaredField("setupStatus"),
                 pairing = Welcome.class.getDeclaredField("pairing");

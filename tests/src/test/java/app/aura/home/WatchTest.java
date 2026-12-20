@@ -241,12 +241,12 @@ public class WatchTest {
         Assert.assertEquals("Film 8", name.getText().toString());
         Assert.assertEquals("its score beside its dial", "7.8", score.getText().toString());
         Assert.assertEquals("2018", line.getText().toString());
-        Assert.assertEquals("its kind and genre over its name", "FILM  ·  DRAMA", kicker.getText().toString());
+        Assert.assertEquals("its kind and genre over its name", "Film  ·  Drama", kicker.getText().toString());
         Assert.assertTrue("it grows in focus", posters[8].getScaleX() > 1.05f);
         Assert.assertTrue("the one just passed stays, faint", posters[7].getAlpha() < 0.4f && posters[7].getAlpha() > 0.1f);
         Assert.assertEquals("left is the title before it", posters[7].getId(), posters[8].getNextFocusLeftId());
         TextView headName = field(pane, "headName"), headCount = field(pane, "headCount");
-        Assert.assertEquals("the genre on show, over the row", c.getString(R.string.watch_anything).toUpperCase(), headName.getText().toString());
+        Assert.assertEquals("the genre on show, over the row", c.getString(R.string.watch_anything), headName.getText().toString());
         Assert.assertEquals("09 / 09", headCount.getText().toString());
         ViewGroup row = (ViewGroup) posters[0].getParent();
         Assert.assertEquals("the row has glided so the focus stays where it was", -8f * a.getResources().getDisplayMetrics().density * WatchScreen.STEP,

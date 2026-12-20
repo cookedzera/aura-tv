@@ -9,6 +9,7 @@ import android.content.pm.ResolveInfo;
 import android.provider.Settings;
 import android.text.TextUtils;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -49,6 +50,7 @@ final class Safety {
                 }
             } catch (Throwable ignored) {
             }
+            MediaTek.lightOn(c);
             if (before != null) before.uncaughtException(t, e);
         });
     }
@@ -75,7 +77,9 @@ final class Safety {
         boolean disabledMusic = false;
         for (Profiles.Profile pr : Profiles.all(c)) {
             SharedPreferences sp = Prefs.of(c, pr.id);
-            SharedPreferences.Editor ed = sp.edit().putString(Prefs.SAVER, "photos");
+            SharedPreferences.Editor ed = sp.edit();
+            // a profile that switched it off keeps it off
+            if (!"off".equals(sp.getString(Prefs.SAVER, "auto"))) ed.putString(Prefs.SAVER, "photos");
             if (fromMusic) {
                 if (Prefs.on(sp, Prefs.SCENES) || Prefs.on(sp, Prefs.BEAT)) disabledMusic = true;
                 ed.putBoolean(Prefs.SCENES, false).putBoolean(Prefs.BEAT, false);
@@ -150,8 +154,10 @@ final class Safety {
             // every profile's, not just the one in use: a crash on switching profiles is a crash too
             for (Profiles.Profile pr : Profiles.all(c)) {
                 String file = Profiles.MAIN.equals(pr.id) ? "aura" : "aura_" + pr.id;
-                c.getSharedPreferences(file, Context.MODE_PRIVATE).edit()
-                        .putBoolean(Prefs.PARALLAX, false).putBoolean(Prefs.TOP_SHELF, false).putString(Prefs.SAVER, "photos").apply();
+                SharedPreferences sp = c.getSharedPreferences(file, Context.MODE_PRIVATE);
+                SharedPreferences.Editor ed = sp.edit().putBoolean(Prefs.PARALLAX, false).putBoolean(Prefs.TOP_SHELF, false);
+                if (!"off".equals(sp.getString(Prefs.SAVER, "auto"))) ed.putString(Prefs.SAVER, "photos");
+                ed.apply();
             }
             Previews.set(c, false);
             // a heal cut short would otherwise switch it straight back on at the next start
@@ -238,27 +244,104 @@ final class Safety {
         return out;
     }
 
+    /** The version that last tidied up, and how many bytes it let go of (What's new says so). */
+    static final String TIDIED = "tidied", FREED = "tidied_freed";
+    /** Settings only versions before 7.6 read: the flyovers', the paintings' and the wind map's. */
+    private static final String[] OLD_KEYS = {"daily_tried", "fly_at", "fly_next", "museum_room", "wind_at", "wind_field", "wind_lat0", "wind_lon0", "tidied_76"};
+    private static final long UNFINISHED_MS = 60 * 60_000L;
+
     /**
-     * Once, after updating from 7.5 or earlier: the screensaver's flyover videos and museum
-     * paintings (scenes 7.6 no longer has) are deleted, so they don't keep filling the TV's storage.
-     * Off the main thread.
+     * Once for each version, as it first starts: what earlier versions left on the TV and nothing
+     * reads any more is deleted, with downloads that never finished and the web pictures cached
+     * before the update. Only what's named here goes. Photographs, the pictures chosen for apps, My
+     * list, the apps' saved banners (they make the first start quick) and every setting in use stay,
+     * and each of those keeps its own limits. Off the main thread, behind everything on screen.
      */
     static void tidy(Context ctx) {
         final Context c = ctx.getApplicationContext();
-        if (Prefs.device(c).getBoolean("tidied_76", false)) return;
-        new SafeThread(() -> {
-            for (String dir : new String[]{"flyovers", "museum"}) wipe(new java.io.File(c.getFilesDir(), dir));
-            Prefs.device(c).edit().putBoolean("tidied_76", true).apply();
-        }, "tidy").start();
+        final int version = Warm.version(c);
+        if (Prefs.device(c).getInt(TIDIED, 0) == version) return;
+        SafeThread t = new SafeThread(() -> {
+            long freed = tidyNow(c);
+            Prefs.device(c).edit().putInt(TIDIED, version).putLong(FREED, freed).apply();
+        }, "tidy");
+        t.setPriority(Thread.MIN_PRIORITY);
+        t.start();
     }
 
-    private static void wipe(java.io.File f) {
-        java.io.File[] kids = f.listFiles();
-        if (kids != null) for (java.io.File k : kids) wipe(k);
-        if (f.exists() && !f.delete()) f.deleteOnExit();
+    /** The tidying itself: how many bytes it freed. */
+    static long tidyNow(Context c) {
+        File files = c.getFilesDir();
+        long freed = 0, now = System.currentTimeMillis(), updated = 0;
+        // 7.4's screensaver videos (hundreds of megabytes) and paintings, the quotes once fetched, 7.0 to 7.4's picks
+        for (String dir : new String[]{"flyovers", "museum", "sayings"}) freed += wipe(new File(files, dir));
+        freed += wipe(new File(files, "picks/picks.json"));
+        // the list made under the old rules, which only served until there was a new one
+        if (new File(files, "fresh/fresh3.json").isFile()) freed += wipe(new File(files, "fresh/fresh2.json"));
+        freed += unfinished(files, now - UNFINISHED_MS, 3);
+        try {
+            updated = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).lastUpdateTime;
+        } catch (PackageManager.NameNotFoundException ignored) {
+        }
+        freed += older(c.getCacheDir(), updated);
+        android.app.job.JobScheduler jobs = Compat.svc(c, android.app.job.JobScheduler.class);
+        if (jobs != null) jobs.cancel(DailyJob.OLD_FLYOVER_JOB);
+        SharedPreferences.Editor e = Prefs.device(c).edit();
+        for (String k : OLD_KEYS) e.remove(k);
+        e.apply();
+        return freed;
+    }
+
+    /** Deletes a file, or a folder and everything in it; how many bytes that was. */
+    private static long wipe(File f) {
+        long was = 0;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) was += wipe(k);
+        else was = f.length();
+        return f.delete() ? was : 0;
+    }
+
+    /** Downloads cut off before they finished, by the power or by the update. One still running is newer. */
+    private static long unfinished(File dir, long before, int deep) {
+        long freed = 0;
+        File[] all = dir.listFiles();
+        if (all != null) for (File f : all) {
+            if (f.isDirectory()) freed += deep > 0 ? unfinished(f, before, deep - 1) : 0;
+            else if ((f.getName().endsWith(".part") || f.getName().endsWith(".tmp")) && f.lastModified() < before) freed += wipe(f);
+        }
+        return freed;
+    }
+
+    /** Cached files from before {@code when}; what this version has cached since stays. */
+    private static long older(File dir, long when) {
+        long freed = 0;
+        File[] all = dir != null ? dir.listFiles() : null;
+        if (all != null) for (File f : all) {
+            if (f.isDirectory()) freed += older(f, when);
+            else if (f.lastModified() < when) freed += wipe(f);
+        }
+        return freed;
     }
 
     static final String GOOGLE_TV_HOME ="com.google.android.apps.tv.launcherx", GOOGLE_TV_SETUP = "com.google.android.tungsten.setupwraith";
+
+    /** Google TV's own home screen came with this TV and is switched off, or removed for this user. */
+    static boolean googleHomeOff(Context c) {
+        try {
+            ApplicationInfo ai = c.getPackageManager().getApplicationInfo(GOOGLE_TV_HOME, PackageManager.GET_UNINSTALLED_PACKAGES);
+            return !ai.enabled || (ai.flags & ApplicationInfo.FLAG_INSTALLED) == 0;
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
+    }
+
+    static boolean installed(Context c, String pkg) {
+        try {
+            return c.getPackageManager().getApplicationInfo(pkg, 0).enabled;
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
+    }
 
     /** Google TV's own home screen is on this TV, switched on or off. */
     static boolean hasGoogleTvHome(Context c) {

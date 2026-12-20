@@ -61,12 +61,12 @@ public class RestingArtTest {
 
     @Test
     @Config(qualifiers = "w960dp-h540dp-tvdpi")
-    public void controlCentersPickPosterIsReadAtTwiceItsViewNotWhole() throws Exception {
+    public void aSmallPosterIsReadAtTwiceItsViewNotWhole() throws Exception {
         Context c = RuntimeEnvironment.getApplication();
         Ui.init(c);
         File f = jpeg("pick.jpg", 680, 1000);
         Picks.Pick pick = new Picks.Pick(new JSONObject().put("name", "A show").put("poster", f.getPath()));
-        int vw = Ui.dp(ControlCenter.POSTER_W), vh = Ui.dp(ControlCenter.POSTER_H);
+        int vw = Ui.dp(50), vh = Ui.dp(74);
         Bitmap b = Picks.poster(pick, vw * 2, vh * 2);
         Assert.assertNotNull(b);
         // it covers the view twice over (the view crops it to fill), and no more than about that

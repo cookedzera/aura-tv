@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="horizon_no_inputs">No inputs available</string>
+    <string name="horizon_at_end">When playback ends</string>
+    <string name="horizon_cancel">Cancel timer · %1$s left</string>
+    <string name="horizon_end_lost">Playback end unavailable · Timer unchanged</string>
+    <string name="settings_apps_widgets">Apps &amp; widgets</string>
+    <string name="settings_profile_weather">Profile &amp; weather</string>
+    <string name="settings_remote_devices">Remote &amp; devices</string>
+    <string name="settings_view_speed">Display &amp; speed</string>
+    <string name="settings_tv">This TV</string>
+    <string name="settings_about">About Aura</string>
+    <string name="settings_enter">↑ ↓ Browse   ·   OK Options</string>
+    <string name="settings_controls">← → Change value   ·   OK Select   ·   Back Return</string>
+    <string name="settings_try_tiles">← → Preview a tile style   ·   OK Try next style</string>
+    <string name="settings_apply_tiles">← → Preview   ·   OK Apply   ·   Back Cancel</string>
+    <string name="settings_manage">Manage</string>
+    <string name="settings_connections">Phone &amp; devices</string>
+    <string name="kodi_subtitles">Subtitles</string>
+    <string name="kodi_audio">Audio</string>
+</resources>

@@ -29,6 +29,7 @@ final class Ui {
     static volatile boolean reduceMotion;
     /** Current wallpaper RGB accent when adaptive tint is active in HIGH mode, else 0. */
     static volatile int ambientTint;
+    static volatile int horizonTint;
     static volatile int screenWdp = 960, screenHdp = 540, insetLeft, insetTop, insetRight, insetBottom;
     static Typeface thin, lightFace, regular, medium, semibold, bold, heavy;
 
@@ -76,7 +77,7 @@ final class Ui {
     /** dp: a focused item leans this far toward the way focus travelled; an app's label rides this far down as the tile grows. */
     static final float FOCUS_NUDGE = 2f, LABEL_OFFSET = 7f;
 
-    static final float DIM_MENU = 0.6f, DIM_OTHER_ROWS = 0.6f, LOW_MENU_ROWS = 0.55f;
+    static final float DIM_OTHER_ROWS = 0.6f, LOW_MENU_ROWS = 0.55f;
     /** Every window over a playing app: opaque glass, nothing sampled from the video behind it. */
     static final int GLASS_OVERLAY = 0xEB161617;
 
@@ -175,6 +176,35 @@ final class Ui {
         }
     }
 
+    /**
+     * Aura is drawn for a 960 x 540 dp screen, which is what TVs have: 1080p at 320 dpi, 720p at 213.
+     * Some boxes use another density (1080p at 280 or 240), and Home kept its size there and stood at
+     * the left with the rest of the screen empty. This is the density at which it fills the screen, or
+     * 0 where the TV's own is right, and on a phone or anything upright.
+     */
+    static int fitDpi(Context c) {
+        android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
+        int w = dm.widthPixels, h = dm.heightPixels;
+        if (w <= h || dm.densityDpi <= 0) return 0;
+        // a side bar or a soft keyboard's strip doesn't count: the screen must be roomier both ways
+        int want = Math.round(Math.min(w / 960f, h / 540f) * 160);
+        return want > dm.densityDpi * 1.02f ? want : 0;
+    }
+
+    /** {@code base}, at the density Aura fills the screen with (see {@link #fitDpi}). */
+    static Context fit(Context base) {
+        try {
+            int dpi = fitDpi(base);
+            if (dpi == 0) return base;
+            android.content.res.Configuration own = new android.content.res.Configuration();
+            own.fontScale = 0; // not ours to say: a new Configuration would set it to 1
+            own.densityDpi = dpi;
+            return base.createConfigurationContext(own);
+        } catch (RuntimeException e) {
+            return base;
+        }
+    }
+
     static void init(Context c) {
         android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
         density = dm.density;
@@ -187,14 +217,18 @@ final class Ui {
                     android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
         }
         if (heavy != null) return;
-        // the screensaver's clock: a hairline display cut
-        thin = inter(c, 220, 32);
         lightFace = inter(c, 300, 28);
         regular = inter(c, 400, 16);
         medium = inter(c, 500, 16);
         semibold = inter(c, 600, 14);
         bold = inter(c, 700, 16);
         heavy = inter(c, 800, 32);
+    }
+
+    /** Hairline display cut, loaded only by surfaces that use it (the cover clock). */
+    static Typeface thin(Context c) {
+        if (thin == null && c != null) thin = inter(c, 220, 32);
+        return thin;
     }
 
     private static Typeface inter(Context c, int weight, int opsz) {
@@ -237,11 +271,16 @@ final class Ui {
     }
 
     /** Small, widely tracked capitals used for kickers, dates and labels. */
+    /** A small label over something: plain words, never spaced capitals. {@code sp} is measured as capitals were. */
     static TextView caps(Context c, float sp, int color, float tracking) {
-        TextView t = text(c, sp, bold, color);
-        t.setLetterSpacing(tracking);
+        TextView t = text(c, sp < 7f ? 9.5f : sp < 8f ? 10.5f : sp * 1.2f, semibold, color);
         lift(t, 6);
         return t;
+    }
+
+    /** With its first letter a capital: some languages write their days and months without. */
+    static String sentence(String s) {
+        return s == null || s.isEmpty() ? "" : s.substring(0, 1).toUpperCase(java.util.Locale.getDefault()) + s.substring(1);
     }
 
     static View rule(Context c, int color) {
@@ -260,12 +299,15 @@ final class Ui {
         if (t != null) t.setFontFeatureSettings("tnum");
     }
 
+    private static final Paint FIT_SINGLE_PAINT = new Paint();
+
     /** Shrinks a single-line headline until it fits the given width. */
     static void fit(TextView t, CharSequence s, float maxWidthPx, float maxSp, float minSp) {
         float scale = textScale > 1f ? Math.min(textScale, 1.25f) : 1f;
         float hi = maxSp * scale;
         float lo = scale > 1f ? Math.min(hi, minSp * Math.min(scale, 1.15f)) : minSp;
-        Paint p = new Paint(t.getPaint());
+        Paint p = FIT_SINGLE_PAINT;
+        p.set(t.getPaint());
         float sp = hi;
         while (sp > lo) {
             p.setTextSize(sp * scaled);
@@ -282,7 +324,8 @@ final class Ui {
             sp = Math.max(sp, minSp);
         }
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
-        t.setText(s);
+        // the same words again would still lay the screen out and tell every accessibility service
+        if (s instanceof android.text.Spanned || !android.text.TextUtils.equals(t.getText(), s)) t.setText(s);
     }
 
     private static final android.text.TextPaint FIT_PAINT = new android.text.TextPaint();
@@ -520,6 +563,13 @@ final class Ui {
         m.postTranslate(-reach, -reach + drop);
         p.setAlpha(alpha);
         c.drawBitmap(shadow, m, p);
+    }
+
+    /** Short on memory: drop cached shadow alpha masks; panes rebuild them on demand. */
+    static void trim() {
+        synchronized (SHADOWS) {
+            SHADOWS.clear();
+        }
     }
 
     /** A hardware layer is only safe to build once the view is attached, visible, hardware-accelerated, and has non-zero bounds. */

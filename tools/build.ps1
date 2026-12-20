@@ -1,10 +1,11 @@
 # Build Aura.apk with the Android SDK tools directly (aapt2 -> javac -> d8 -> zipalign -> apksigner).
 # Targets API 28 on purpose: from 29 Android only lets system apps join, leave or toggle Wi-Fi,
 # which Control Center's Wi-Fi sheet needs. It runs from Android 5.1 (API 22, minSdk) and is tested on Android 11.
+# (WifiApproval hands those changes to the TV's own Settings if this ever goes to 29 or above.)
 # Compat.java and version checks keep newer calls off older TVs; features with no 5.1 counterpart switch off.
 # -TestPackage builds a copy under another package name (app.aura.home.test), installed beside the
 # real Aura: a first install to test from scratch without wiping anyone's settings
-param([int]$VersionCode = 201, [string]$VersionName = "8.0", [switch]$TestPackage)
+param([int]$VersionCode = 202, [string]$VersionName = "8.0.1", [switch]$TestPackage)
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -74,7 +75,8 @@ Get-ChildItem $assets -Recurse -File | ForEach-Object {
 }
 $zip.Dispose()
 
-Step "zipalign" { & "$bt\zipalign.exe" -p -f 4 "$out\unsigned.apk" "$out\aligned.apk" }
+# -z packs the same bytes tighter (Zopfli, about 45 KB less): nothing inside changes, and it unpacks as before
+Step "zipalign" { & "$bt\zipalign.exe" -p -f -z 4 "$out\unsigned.apk" "$out\aligned.apk" }
 $ks = Join-Path $proj "aura.keystore"
 if (-not (Test-Path $ks)) {
     Step "keytool" { & keytool -genkeypair -keystore $ks -alias aura -keyalg RSA -keysize 2048 -validity 10000 -storepass auraaura -keypass auraaura -dname "CN=Aura Home" }

@@ -148,7 +148,7 @@ public class JackpotHunt80Test {
     public void wallLogoReappearsAfterTopShelfHideAndClearsOnNonTmdbPhoto() throws Exception {
         Prefs.of(c).edit().putString(Prefs.LAYOUT, "tvos").commit();
         HomeActivity a = startHome();
-        // Freeze background wallpaper rotation so built-in aurora.webp doesn't overwrite the test TMDB logo mid-test.
+        // Freeze background wallpaper rotation so built-in lake.webp doesn't overwrite the test TMDB logo mid-test.
         ((Backdrop) field(a, "backdrop")).stop();
 
         File png = new File(c.getCacheDir(), "jackpot_logo.png");
@@ -443,7 +443,7 @@ public class JackpotHunt80Test {
     }
 
     @Test
-    public void miniPillStaysHiddenOnTvosIntroAndMediaArtCappedAndAllAppsTracksLook() throws Exception {
+    public void mediaArtCappedAndAllAppsTracksLook() throws Exception {
         // 1. MediaWatch.capArt caps 1600x1600 inline cover art to <= Continue.COVER_PX.
         Bitmap huge = Bitmap.createBitmap(1600, 1600, Bitmap.Config.ARGB_8888);
         Bitmap capped = MediaWatch.capArt(huge);
@@ -453,18 +453,10 @@ public class JackpotHunt80Test {
         huge.recycle();
         if (capped != huge) capped.recycle();
 
-        // 2. tvOS playIntro keeps miniPill at alpha 0 (doesn't float alone beside Top Shelf).
         Prefs.of(c).edit().putString(Prefs.LAYOUT, "tvos").commit();
         HomeActivity a = startHome();
-        // Freeze background wallpaper rotation so built-in aurora.webp doesn't overwrite the test TMDB logo mid-test.
+        // Freeze background wallpaper rotation so built-in lake.webp doesn't overwrite the test TMDB logo mid-test.
         ((Backdrop) field(a, "backdrop")).stop();
-        View miniPill = field(a, "miniPill");
-        miniPill.setVisibility(View.VISIBLE);
-        miniPill.setAlpha(0f);
-        call(a, "playIntro", new Class<?>[]{});
-        run(900);
-        Assert.assertEquals("miniPill stays hidden during tvOS intro", 0f, miniPill.getAlpha(), 0.01f);
-
         // 3. AllApps appearanceKey changes when tileStyle or lightHomeGlass changes.
         AllApps allApps = field(a, "allApps");
         String k1 = (String) call(allApps, "appearanceKey", new Class<?>[]{});

@@ -31,14 +31,14 @@ final class TvUtilityMarks {
     }
 
     private static final class Marks {
-        static final Tiles.Painter DOWNLOADER = GlassAppMark.centered(downloader(), 0.65f);
+        static final Tiles.Painter DOWNLOADER = GlassAppMark.centered(TvUtilityMarks::downloader, 0.65f);
         static final Tiles.Painter SILK = GlassAppMark.wordmark("silk", "sans-serif", Typeface.BOLD, 0.35f);
-        static final Tiles.Painter AMAZON_MUSIC = GlassAppMark.centered(amazonMusic(), 0.70f);
-        static final Tiles.Painter GEFORCE_NOW = GlassAppMark.centered(nvidiaEye(), 0.75f);
-        static final Tiles.Painter STEAM_LINK = GlassAppMark.centered(steamLink(), 0.66f);
-        static final Tiles.Painter JELLYFIN = GlassAppMark.centered(jellyfin(), 0.66f);
-        static final Tiles.Painter TIVIMATE = GlassAppMark.centered(guideScreen(), 0.72f);
-        static final Tiles.Painter SMART_TUBE = GlassAppMark.centered(smartTube(), 0.70f);
+        static final Tiles.Painter AMAZON_MUSIC = GlassAppMark.centered(TvUtilityMarks::amazonMusic, 0.70f);
+        static final Tiles.Painter GEFORCE_NOW = GlassAppMark.centered(TvUtilityMarks::nvidiaEye, 0.75f);
+        static final Tiles.Painter STEAM_LINK = GlassAppMark.centered(TvUtilityMarks::steamLink, 0.66f);
+        static final Tiles.Painter JELLYFIN = GlassAppMark.centered(TvUtilityMarks::jellyfin, 0.66f);
+        static final Tiles.Painter TIVIMATE = GlassAppMark.centered(TvUtilityMarks::guideScreen, 0.72f);
+        static final Tiles.Painter SMART_TUBE = GlassAppMark.centered(TvUtilityMarks::smartTube, 0.70f);
     }
 
     private static Path downloader() {

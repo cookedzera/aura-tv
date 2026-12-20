@@ -6,7 +6,6 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -26,13 +25,15 @@ import android.widget.TextView;
 import java.util.Calendar;
 
 /**
- * Control Center and Inputs directly over whatever app is playing, in a translucent window of its
- * own: the app behind never stops ({@code onStop} is never called on it), so a film, a match or a
- * song carries on beneath the smoked glass, and Back hands the remote straight back in an instant
- * without restarting the app. On Android 12 and newer (HIGH) the compositor blurs the live video
- * behind the glass; Screen off dims the room pitch black while the app's sound keeps playing.
+ * A narrow, solid panel in a translucent window. The player decides whether losing focus pauses
+ * playback. No preview or compositor blur is needed to show the app underneath.
  */
 public class LivePanel extends Activity implements ControlCenter.Host {
+    @Override
+    protected void attachBaseContext(Context base) {
+        super.attachBaseContext(Ui.fit(base));
+    }
+
     private static volatile LivePanel showing;
 
     static boolean isShowing() {
@@ -47,12 +48,32 @@ public class LivePanel extends Activity implements ControlCenter.Host {
             c.startActivity(new Intent(c, LivePanel.class)
                     .putExtra("inputs", inputs)
                     .putExtra("toggle", toggle)
+                    .putExtra("pressed", SystemClock.uptimeMillis())
                     .putExtra("over", over)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
             return true;
         } catch (RuntimeException e) {
             return false;
         }
+    }
+
+    /** The whole board over the app in front, asked for from the layer above it ({@link QuickLayer}). */
+    static boolean full(Context c, boolean inputs) {
+        try {
+            c.startActivity(new Intent(c, LivePanel.class)
+                    .putExtra("inputs", inputs)
+                    .putExtra("full", true)
+                    .putExtra("over", HomeKeys.lastApp != null ? HomeKeys.lastApp : "")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    @Override
+    public boolean lean() {
+        return true;
     }
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -69,6 +90,9 @@ public class LivePanel extends Activity implements ControlCenter.Host {
     private boolean closing;
     private boolean awaitingPermission;
     private String overPkg = "";
+    /** When the panel first came on screen; a press sooner than {@link #SEEN_MS} after it was made before it could be seen. */
+    private long seenAt;
+    private static final long SEEN_MS = 300;
 
     static void expectPermission(Activity a) {
         if (a instanceof LivePanel) ((LivePanel) a).awaitingPermission = true;
@@ -81,7 +105,8 @@ public class LivePanel extends Activity implements ControlCenter.Host {
     };
 
     private final Runnable mediaChanged = () -> runOnUiThread(() -> {
-        if (!isDestroyed() && cc != null) cc.music(MediaWatch.now(this));
+        if (!isDestroyed() && !closing && !quietScreen && seenAt > 0 && showing == this)
+            cc.music(MediaWatch.now(this));
     });
 
     private final BroadcastReceiver clockReceiver = new BroadcastReceiver() {
@@ -103,18 +128,12 @@ public class LivePanel extends Activity implements ControlCenter.Host {
         showing = this;
         Ui.init(this);
         Ui.light = Perf.light(this);
-        applyWindowBlur();
 
         root = HomeActivity.flat(this);
         root.setClipChildren(false);
 
         cc = new ControlCenter(this, this);
-        cc.top(Prefs.tvos(this));
         root.addView(cc.panel, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        ask = new Ask(this, null);
-        ask.onCancel = this::restorePinFocus;
-        root.addView(ask, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         quietVeil = new View(this) {
             @Override
@@ -127,31 +146,25 @@ public class LivePanel extends Activity implements ControlCenter.Host {
         quietVeil.setVisibility(View.GONE);
         root.addView(quietVeil, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        buildHud();
         NightGlass.attachWindow(root);
         setContentView(root);
-        applyIntent(getIntent(), true);
-    }
-
-    @android.annotation.TargetApi(31)
-    private void applyWindowBlur() {
-        if (Build.VERSION.SDK_INT < 31) return;
-        try {
-            if (Ui.light) {
-                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
-                WindowManager.LayoutParams lp = getWindow().getAttributes();
-                lp.setBlurBehindRadius(0);
-                getWindow().setAttributes(lp);
-                return;
+        Compat.keyboardForText(getWindow(), root);
+        root.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                root.getViewTreeObserver().removeOnPreDrawListener(this);
+                // posted past this frame: the moment the panel is there to be seen
+                handler.post(() -> {
+                    seenAt = SystemClock.uptimeMillis();
+                    QuickLayer.hide();
+                    // A cold media service can block on another process. The
+                    // remote and first frame shouldn't have to wait for it.
+                    if (MediaWatch.onChange == mediaChanged) mediaChanged.run();
+                });
+                return true;
             }
-            WindowManager wm = Compat.svc(this, WindowManager.class);
-            if (wm == null || !wm.isCrossWindowBlurEnabled()) return;
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
-            WindowManager.LayoutParams lp = getWindow().getAttributes();
-            lp.setBlurBehindRadius(Ui.dp(28));
-            getWindow().setAttributes(lp);
-        } catch (RuntimeException ignored) {
-        }
+        });
+        applyIntent(getIntent(), true);
     }
 
     private void buildHud() {
@@ -196,15 +209,18 @@ public class LivePanel extends Activity implements ControlCenter.Host {
             quietVeil.animate().cancel();
             quietVeil.setAlpha(0f);
             quietVeil.setVisibility(View.GONE);
-            applyWindowBlur();
         }
         if (intent.getBooleanExtra("quiet", false)) {
             quietScreen();
             return;
         }
         if (!fresh && intent.getBooleanExtra("toggle", false) && !closing) {
-            if (intent.getBooleanExtra("inputs", false) && !cc.isInputsOpen() && cc.hasInputs()) {
-                cc.showInputs();
+            // Pressed again because nothing had come up yet (a small TV can take seconds over a video):
+            // that asks for the panel, it doesn't close it.
+            if (seenAt == 0 || intent.getLongExtra("pressed", Long.MAX_VALUE) < seenAt + SEEN_MS) return;
+            if (intent.getBooleanExtra("inputs", false) && !cc.isInputsOpen()) {
+                if (cc.hasInputs()) cc.showInputs();
+                else cc.open(true);
                 return;
             }
             dismiss(true);
@@ -212,8 +228,9 @@ public class LivePanel extends Activity implements ControlCenter.Host {
         }
         closing = false;
         cc.top(Prefs.tvos(this));
-        cc.music(MediaWatch.now(this));
-        cc.open(intent.getBooleanExtra("inputs", false));
+        if (intent.getBooleanExtra("full", false) && !intent.getBooleanExtra("inputs", false)) cc.openFull();
+        else cc.open(intent.getBooleanExtra("inputs", false));
+        if (!fresh) QuickLayer.hide();
     }
 
     @Override
@@ -236,7 +253,8 @@ public class LivePanel extends Activity implements ControlCenter.Host {
             registerReceiver(clockReceiver, f);
             clockRegistered = true;
         }
-        cc.tick(Calendar.getInstance());
+        // open() already set the clock and queued the playback deadline.
+        if (seenAt > 0) cc.tick(Calendar.getInstance());
     }
 
     @Override
@@ -244,9 +262,8 @@ public class LivePanel extends Activity implements ControlCenter.Host {
         super.onResume();
         awaitingPermission = false;
         showing = this;
-        MediaWatch.ensureWatching(this);
         MediaWatch.onChange = mediaChanged;
-        cc.music(MediaWatch.now(this));
+        if (seenAt > 0) mediaChanged.run();
     }
 
     @Override
@@ -372,17 +389,19 @@ public class LivePanel extends Activity implements ControlCenter.Host {
         if (e.getAction() == KeyEvent.ACTION_DOWN) {
             boolean first = e.getRepeatCount() == 0;
             if (first && (code == KeyEvent.KEYCODE_TV_INPUT || e.getScanCode() == 0xc006b)) {
-                if (!cc.isInputsOpen() && cc.hasInputs()) cc.showInputs();
-                else dismiss(true);
+                if (cc.isInputsOpen()) dismiss(true);
+                else if (cc.hasInputs()) cc.showInputs();
+                else cc.open(true);
                 return true;
             }
+            if (code == KeyEvent.KEYCODE_MENU && (!first || cc.expandQuickControls())) return true;
             if (first && (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_SETTINGS
                     || code == KeyEvent.KEYCODE_INFO || code == KeyEvent.KEYCODE_NOTIFICATION)) {
                 dismiss(true);
                 return true;
             }
             View before = getCurrentFocus();
-            if (cc.handleKey(code, before)) {
+            if (cc.handleKey(code, before, !first)) {
                 if (getCurrentFocus() != before) navTick(code);
                 return true;
             }
@@ -436,7 +455,7 @@ public class LivePanel extends Activity implements ControlCenter.Host {
     }
 
     private void showHud(int icon, String text, long ms) {
-        if (hud == null) return;
+        if (hud == null) buildHud();
         handler.removeCallbacks(hideHud);
         hudIcon.setImageResource(icon);
         hudText.setText(text);
@@ -487,6 +506,12 @@ public class LivePanel extends Activity implements ControlCenter.Host {
         if (!Profiles.kids(this) || !Profiles.hasPin(this) || SystemClock.uptimeMillis() < unlockedUntil) {
             then.run();
             return;
+        }
+        if (ask == null) {
+            ask = new Ask(this, null);
+            ask.onCancel = this::restorePinFocus;
+            root.addView(ask, root.indexOfChild(quietVeil), new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
         pinFrom = getCurrentFocus();
         cc.panel.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
@@ -540,7 +565,6 @@ public class LivePanel extends Activity implements ControlCenter.Host {
     @Override
     public void gameModeChanged(boolean on) {
         Ui.light = Perf.light(this);
-        applyWindowBlur();
     }
 
     /** While the screen is off: awake only while the sound plays, so the TV still sleeps after it. */
@@ -564,7 +588,6 @@ public class LivePanel extends Activity implements ControlCenter.Host {
         try {
             WindowManager.LayoutParams lp = getWindow().getAttributes();
             lp.screenBrightness = 0.01f;
-            if (Build.VERSION.SDK_INT >= 31) lp.setBlurBehindRadius(0);
             getWindow().setAttributes(lp);
         } catch (RuntimeException ignored) {
         }
@@ -587,6 +610,12 @@ public class LivePanel extends Activity implements ControlCenter.Host {
         }
         finish();
         overridePendingTransition(0, 0);
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == WifiApproval.REQUEST && cc != null) cc.wifiResult(result, data);
     }
 
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {

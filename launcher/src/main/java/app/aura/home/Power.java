@@ -23,6 +23,24 @@ final class Power {
     private static final int NOTE_ID = 77;
     private static final String CHANNEL_ID = "aura_sleep";
 
+    /** Only ask at the point a person enables a timer. A denial must not cancel the timer. */
+    static void offerWarnings(Context c) {
+        // a build targeting Android 12 or older is asked by Android itself
+        if (android.os.Build.VERSION.SDK_INT < 33 || c.getApplicationInfo().targetSdkVersion < 33
+                || !(c instanceof android.app.Activity)
+                || Profiles.kids(c) || Compat.granted(c, android.Manifest.permission.POST_NOTIFICATIONS)) return;
+        android.app.Activity activity = (android.app.Activity) c;
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        android.content.SharedPreferences device = Prefs.device(c);
+        if (device.getBoolean("timer_notifications_asked", false)) return;
+        try {
+            activity.requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 43);
+            device.edit().putBoolean("timer_notifications_asked", true).apply();
+        } catch (RuntimeException unsupported) {
+            // Some TV builds omit the runtime permission activity.
+        }
+    }
+
     private static volatile long cachedSleepAt = -1;
     private static volatile long lastPendingCheckAt;
 
