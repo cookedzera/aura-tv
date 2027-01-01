@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_appearance">玻璃颜色</string>
+    <string name="home_appearance_light">浅色</string>
+    <string name="home_appearance_dark">深色</string>
+    <string name="help_home_appearance">设置主屏幕上玻璃的色调。</string>
+</resources>
