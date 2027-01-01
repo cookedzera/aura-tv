@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="horizon_no_inputs">没有可用的输入源</string>
+    <string name="horizon_at_end">播放结束时</string>
+    <string name="horizon_cancel">取消定时 · 还剩 %1$s</string>
+    <string name="horizon_end_lost">无法获取播放结束时间 · 定时未变</string>
+    <string name="settings_apps_widgets">应用与小组件</string>
+    <string name="settings_profile_weather">资料与天气</string>
+    <string name="settings_remote_devices">遥控器与设备</string>
+    <string name="settings_view_speed">显示与速度</string>
+    <string name="settings_tv">本机</string>
+    <string name="settings_about">关于 Aura</string>
+    <string name="settings_enter">↑ ↓ 浏览   ·   OK 选项</string>
+    <string name="settings_controls">← → 更改值   ·   OK 选择   ·   返回键 返回</string>
+    <string name="settings_try_tiles">← → 预览磁贴样式   ·   OK 尝试下一种样式</string>
+    <string name="settings_apply_tiles">← → 预览   ·   OK 应用   ·   返回键 取消</string>
+    <string name="settings_manage">管理</string>
+    <string name="settings_connections">手机与设备</string>
+    <string name="kodi_subtitles">字幕</string>
+    <string name="kodi_audio">音频</string>
+</resources>
